@@ -102,6 +102,30 @@ export interface LiveDeps {
 }
 
 /** `GET /api/hosts` gains this per host whose agent has connected since the hub started. */
+/** The Node policy's floor (CONTRACT.md section 5, PHASE1.md section 16). */
+export const NODE_FLOOR = '26.15.0';
+
+/**
+ * Lenient version parse: optional leading `v`, then 1 to 3 numeric parts
+ * (missing ones are 0); anything after them (`-nightly…`, `+build`) is ignored.
+ * null when it does not start like a version.
+ */
+export function parseVersion(v: unknown): [number, number, number] | null {
+  if (typeof v !== 'string') return null;
+  const m = /^\s*v?(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?(?:[-+.\s].*)?$/i.exec(v);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2] ?? 0), Number(m[3] ?? 0)];
+}
+
+/** Section 16: `system_node`, else `node`, compared with NODE_FLOOR; undefined when unknown or unparseable. */
+export function nodeOk(systemNode: string | null | undefined, node: string | null | undefined): boolean | undefined {
+  const v = parseVersion(typeof systemNode === 'string' ? systemNode : node);
+  const floor = parseVersion(NODE_FLOOR)!;
+  if (!v) return undefined;
+  for (let i = 0; i < 3; i++) if (v[i] !== floor[i]) return v[i] > floor[i];
+  return true;
+}
+
 export interface AgentInfo {
   connected: boolean;
   /** When the agent connected, or when it went away. */
@@ -111,6 +135,12 @@ export interface AgentInfo {
   tmux: string | null;
   claude: string | null;
   caps: string[];
+  /** 1.4: only when the agent sent them. */
+  runtime?: { name: string; version: string };
+  system_node?: string | null;
+  terminal_kind?: string | null;
+  /** 1.4: absent when no Node version is known or it cannot be parsed. */
+  node_ok?: boolean;
 }
 
 export interface SessionLinks {
@@ -290,7 +320,10 @@ export class Live {
 
   agentInfo(host: string): AgentInfo | undefined {
     const r = this.records.get(host.toLowerCase());
-    return r ? { ...r, caps: [...r.caps] } : undefined;
+    if (!r) return undefined;
+    const out: AgentInfo = { ...r, caps: [...r.caps] };
+    if (r.runtime) out.runtime = { ...r.runtime };
+    return out;
   }
 
   sessionLinks(s: Pick<Session, 'host' | 'label' | 'cwd'>): SessionLinks {
@@ -511,6 +544,10 @@ export class Live {
       tmux: h.tmux,
       claude: h.claude,
       caps: [...h.caps],
+      ...(h.runtime !== undefined ? { runtime: { ...h.runtime } } : {}),
+      ...(h.system_node !== undefined ? { system_node: h.system_node } : {}),
+      ...(h.terminal_kind !== undefined ? { terminal_kind: h.terminal_kind } : {}),
+      ...((ok) => (ok === undefined ? {} : { node_ok: ok }))(nodeOk(h.system_node, h.node)),
     });
     send(conn.ws, {
       t: 'welcome',

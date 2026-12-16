@@ -70,14 +70,27 @@ sets the visual tone.
   screen from a blank terminal. A raw replay of everything ever printed is
   not acceptable for a long session; keep a terminal model per session (for
   example `@xterm/headless` with its serialize addon) or an equivalent.
+  **Timing rule, stricter than it sounds:** every byte you pass to `onData`
+  after `snapshot()` is *called* is sent after the snapshot, so it must not
+  already be in the snapshot. Take the picture at the moment of the call
+  (serialise synchronously), or hold output back until it is taken. Getting
+  this wrong loses or doubles output silently.
+- **The provider interface is documented in the library's README**
+  (`E:\src\joev\bridge\agent\README.md`, "Writing a provider"), including the
+  optional members (`available`, `version`, `onSnapshot`) and the time limits
+  the agent applies to your provider (10 s for `open` plus first snapshot,
+  `list`, `setMode`). That README is the reference; the contract is the intent.
 - **The library runs in Electron's main process, on Electron's Node.** It has
   no native modules. Report `process.versions.node` and
   `process.versions.electron` in your write-up. Pass
   `runtime: { name: "electron", version: process.versions.electron }`.
 - **Installing the library.** Build a tarball from the Bridge checkout
-  (`npm pack` in `E:\src\joev\bridge\agent`, after `npm ci && npm run build`)
+  (`npm pack` in `E:\src\joev\bridge\agent`, after `npm ci && npm run build`;
+  it produces `bridge-agent-0.2.0.tgz`, about 50 KB, `dist/` only)
   and install agent-shell against that file (for example
-  `vendor/bridge-agent-<version>.tgz` referenced as a `file:` dependency).
+  `vendor/bridge-agent-0.2.0.tgz` referenced as a `file:` dependency).
+  Building it needs the system Node (26.15.0 on fyre, which `engine-strict`
+  in that folder requires); running it inside Electron does not.
   The package's `engines` field asks for Node 26 because of the daemon; it
   does not apply to the library, and agent-shell must not set
   `engine-strict`. Make sure the packaged app (`electron-builder`, asar)
@@ -102,6 +115,12 @@ sets the visual tone.
    terminals running a plain echo (a tiny Node script that writes back what
    it reads), and runs `runProviderConformance(provider, { name })` from the
    library against your real provider. Every check must pass on Windows.
+   The harness ends the terminal by typing Ctrl-D (byte 0x04) to check that
+   exit is reported: make the echo script exit when it reads that byte, or
+   pass your own `end` function in the options.
+   Known gap: nothing in the library has run on Windows on a real machine
+   yet. Its tests pass on Windows in CI (GitHub's `windows-latest`), but you
+   are the first real Windows host. Expect to find something, and report it.
 3. By hand, with agent-shell running:
    - `https://bridge.8ty20.net/api/hosts` (signed in) shows fyre with
      `"agent":{"connected":true, …, "terminal_kind":"shell"}`.

@@ -288,7 +288,7 @@ test('inventory merge: terminal and transcript per session, pushed on the SSE st
     assert.equal(feng.transcript, false);
     const ph = last.hosts.find((h: any) => h.host === 'pyra');
     assert.equal(ph.agent.connected, true);
-    assert.deepEqual(Object.keys(ph.agent), ['connected', 'since', 'version', 'node', 'tmux', 'claude', 'caps']);
+    assert.deepEqual(Object.keys(ph.agent), ['connected', 'since', 'version', 'node', 'tmux', 'claude', 'caps', 'node_ok']);
     assert.ok(!('agent' in last.hosts.find((h: any) => h.host === 'feng')));
 
     // By cwd (label does not match): one Claude process in a pane.

@@ -48,6 +48,13 @@ export interface FakeAgentOptions {
   tickMs?: number;
   /** Subprotocol to offer; default bridge-agent.v1. `null` offers none. */
   protocol?: string | null;
+  /** 1.4 hello fields (section 15.4), sent only when given. `node` overrides the version the agent claims to run on. */
+  node?: string;
+  runtime?: { name: string; version: string } | null;
+  systemNode?: string | null;
+  terminalKind?: string | null;
+  /** Extra keys added to hello as-is (to test tolerance of unknown fields). */
+  helloExtra?: Record<string, unknown>;
   /** Do not send hello (to test the hub's hello time-out). */
   noHello?: boolean;
   log?: (line: string) => void;
@@ -160,11 +167,15 @@ export class FakeAgent {
       v: 1,
       host: this.opts.helloHost ?? this.opts.host,
       agent_version: '0.0.0-fake',
-      node: process.version,
+      node: this.opts.node ?? process.version,
       os: { platform: process.platform, release: 'fake' },
       tmux: '3.4',
       claude: '2.0.0 (fake)',
       caps: this.opts.caps ?? ['inventory', 'transcripts', 'terminals', 'keys'],
+      ...(this.opts.runtime !== undefined ? { runtime: this.opts.runtime } : {}),
+      ...(this.opts.systemNode !== undefined ? { system_node: this.opts.systemNode } : {}),
+      ...(this.opts.terminalKind !== undefined ? { terminal_kind: this.opts.terminalKind } : {}),
+      ...(this.opts.helloExtra ?? {}),
     });
   }
 

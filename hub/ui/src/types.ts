@@ -57,6 +57,15 @@ export interface HostAgent {
   tmux?: string | null;
   claude?: string | null;
   caps?: string[];
+  // 1.4 (PHASE1.md 16), all optional.
+  /** The runtime the agent runs in when embedded, e.g. Electron. */
+  runtime?: { name: string; version?: string };
+  /** The host's own Node, when the agent knows it (preferred over `node`). */
+  system_node?: string;
+  /** What the host's terminals are: 'tmux' or 'shell'. */
+  terminal_kind?: string;
+  /** Node is at least the 26.15.0 floor; absent when unknown. */
+  node_ok?: boolean;
 }
 
 export interface HostSeen {

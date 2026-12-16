@@ -48,3 +48,50 @@ jobs:
           # the terminal round trip must still pass.
           node dist/main.js doctor --offline | tee doctor.txt || true
           grep -q '^ok      terminal round trip:' doctor.txt
+
+  # The library (dist/embed.js) must run on Node 22 and later and on Windows,
+  # where agent-shell embeds it. engines + engine-strict ask for Node 26, so
+  # `npm ci` and the build run on Node 26 first; then the compiled library
+  # tests (*.lib.test.js: no tmux, no POSIX tools) run on the other Node,
+  # with `ws` already in node_modules.
+  library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: ubuntu-latest, node: 24 }
+          - { os: windows-latest, node: 26 }
+          - { os: windows-latest, node: 22 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node 26 for npm ci and the build
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          check-latest: true
+          cache: npm
+          cache-dependency-path: agent/package-lock.json
+
+      - name: Build
+        working-directory: agent
+        run: |
+          npm ci
+          npm run build
+
+      - name: Node ${{ matrix.node }} for the library tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+
+      - name: Library tests on Node ${{ matrix.node }}
+        working-directory: agent
+        run: |
+          node --version
+          node --test --test-concurrency=1 "dist/**/*.lib.test.js"

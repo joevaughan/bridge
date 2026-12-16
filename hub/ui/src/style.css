@@ -80,6 +80,8 @@ button { font: inherit; color: inherit; }
 .hosts li[data-up="1"] { color: var(--text2); }
 .hosts li[data-up="1"] .hd { background: var(--green); box-shadow: 0 0 0 3px #34D39922; }
 .hosts .ha { color: var(--muted); }
+/* 1.4: the host's Node is below the floor. A caution, not a need: muted red, not amber. */
+.hosts .hwarn { flex: none; margin-left: -2px; color: var(--red-text); opacity: .85; }
 .conn { display: flex; align-items: center; gap: 7px; font: 12px var(--font-mono); color: var(--muted); white-space: nowrap; }
 .conn .led { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .conn[data-state="live"] { color: var(--text2); }

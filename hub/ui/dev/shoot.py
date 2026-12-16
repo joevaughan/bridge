@@ -34,6 +34,7 @@ BASE = 'http://localhost:8790'
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else '/tmp/bridge-ui-shots')
 OUT_AUTH = Path(os.environ.get('SHOTS_AUTH', '/tmp/bridge-ui-shots-12'))
 OUT_13 = Path(os.environ.get('SHOTS_13', '/tmp/bridge-ui-shots-13'))
+OUT_14 = Path(os.environ.get('SHOTS_14', '/tmp/bridge-ui-shots-14'))
 SCENARIOS = ['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror']
 SIZES = [(1600, 1000), (1280, 800), (400, 900)]
 
@@ -272,6 +273,7 @@ def term_checks(browser):
     pyra = page.eval_on_selector('.hosts li:has(.hn:text-is("pyra"))', 'e => e.title')
     fyre = page.eval_on_selector('.hosts li:has(.hn:text-is("fyre"))', 'e => e.title')
     assert 'agent connected · v0.1.0' in pyra, f'pyra tooltip: {pyra}'
+    assert 'feng' in page.eval_on_selector('.hosts li:has(.hn:text-is("feng"))', 'e => e.title')
     assert fyre.endswith('no agent'), f'fyre tooltip: {fyre}'
     page.screenshot(path=str(OUT_13 / 'cards-1600.png'))
     page.locator('.lane-working').screenshot(path=str(OUT_13 / 'working-rows-1600.png'))
@@ -530,11 +532,66 @@ def term_checks(browser):
     post('/__dev/term?reset=1')
 
 
+# ---- increment 1.4: Node and runtime in the host list ---------------------------------
+
+def host_checks_14(browser):
+    """PHASE1.md 16: Node version and runtime in the host tooltips, the caution mark for a
+    Node below the floor, and the terminal chip's title from terminal_kind."""
+    OUT_14.mkdir(parents=True, exist_ok=True)
+    post('/__dev/term?reset=1')
+    want = {
+        'pyra': 'agent connected · v0.1.0 · Node 24.11.1 is below 26.15.0',
+        'feng': 'agent connected · v0.2.0 · Node 26.15.0 in Electron 45.7.0',
+        'fyre': 'no agent',
+    }
+    for (w, h) in [(1600, 1000), (1280, 800)]:
+        tag = f'hosts14-{w}'
+        ctx = browser.new_context(viewport={'width': w, 'height': h}, device_scale_factor=2)
+        page = ctx.new_page()
+        watch(page, tag)
+        page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=signedin')
+        settle(page)
+        until(page, 'document.querySelector(".hosts li .hwarn") !== null', 5000)
+        for host, tail in want.items():
+            li = f'.hosts li:has(.hn:text-is("{host}"))'
+            title = page.eval_on_selector(li, 'e => e.title')
+            label = page.eval_on_selector(li, 'e => e.getAttribute("aria-label")')
+            assert title == label and title.endswith(tail), f'{host} tooltip: {title!r}'
+        marks = page.eval_on_selector_all('.hosts li:has(.hwarn) .hn', 'els => els.map(e => e.textContent)')
+        assert marks == ['pyra'], f'warning marks on {marks}'
+        colour = page.eval_on_selector('.hosts .hwarn', 'e => getComputedStyle(e).color')
+        assert colour != 'rgb(251, 191, 36)', 'the caution mark is amber'
+        page.locator('header.top').screenshot(path=str(OUT_14 / f'header-{w}.png'))
+        page.screenshot(path=str(OUT_14 / f'hosts-{w}.png'), clip={'x': w - 760, 'y': 0, 'width': 760, 'height': 60})
+        check_csp(page, tag)
+        ctx.close()
+    # The terminal chip's title: tmux on pyra, the shell's own terminal on feng.
+    ctx = browser.new_context(viewport={'width': 1600, 'height': 1000})
+    page = ctx.new_page()
+    watch(page, 'chip14')
+    page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=signedin')
+    settle(page)
+    page.wait_for_timeout(500)
+    for sid, title in [('tintean-lead', 'tmux session'), ('aether-tester', 'shell terminal')]:
+        page.click(f'#s-{sid} button[data-open="terminal"]')
+        wait_phase(page, 'watching')
+        got = page.eval_on_selector('.dh-tmux', 'e => e.title')
+        assert got == title, f'{sid} chip title: {got!r}'
+        page.keyboard.press('Escape')
+        page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    check_csp(page, 'chip14')
+    ctx.close()
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     post('/__dev/offline?on=0')
     with sync_playwright() as p:
         browser = p.chromium.launch()
+        if os.environ.get('ONLY') == '14':  # just the 1.4 header checks
+            host_checks_14(browser)
+            browser.close()
+            return finish()
         if os.environ.get('ONLY') == '13':  # just the 1.3 drawer checks
             term_checks(browser)
             browser.close()
@@ -623,6 +680,7 @@ def main():
         ctx.close()
         auth_checks(browser)
         term_checks(browser)
+        host_checks_14(browser)
         browser.close()
     finish()
 
@@ -632,7 +690,7 @@ def finish():
     # 503 on /api/events while offline is expected to log a console error in Chromium.
     real = [x for x in problems if not ('[offline]' in x and ('503' in x or 'EventSource' in x or 'event-stream' in x or 'ERR_INCOMPLETE_CHUNKED_ENCODING' in x))]
     print(json.dumps({'shots': sorted(f.name for f in OUT.glob('*.png')), 'auth_shots': sorted(f.name for f in OUT_AUTH.glob('*.png')),
-                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
+                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'shots_14': sorted(f.name for f in OUT_14.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
     if real:
         sys.exit(1)
 

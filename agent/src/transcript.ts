@@ -19,6 +19,18 @@ export interface Item {
   truncated: boolean;
 }
 
+/**
+ * True when `p` is strictly inside `root` (both already resolved). Uses the
+ * platform's path rules: on Windows that is case-insensitive and a path on
+ * another drive is never inside. `impl` lets tests use path.win32 anywhere.
+ */
+export function isInside(root: string, p: string, impl: typeof path = path): boolean {
+  const rel = impl.relative(root, p);
+  if (rel === "" || impl.isAbsolute(rel)) return false;
+  return rel !== ".." && !rel.startsWith(".." + impl.sep);
+}
+
+/** ~/.claude/projects; on Windows %USERPROFILE%\.claude\projects (os.homedir()). */
 export function defaultProjectsRoot(): string {
   return path.join(os.homedir(), ".claude", "projects");
 }
@@ -44,7 +56,7 @@ export function findTranscript(root: string, sessionId: unknown): string | null 
   }
   let best: { file: string; mtime: number } | null = null;
   for (const d of dirs) {
-    if (d === "." || d === ".." || d.includes("/")) continue;
+    if (d === "." || d === ".." || d.includes("/") || (path.sep === "\\" && d.includes("\\"))) continue;
     const candidate = path.join(realRoot, d, `${sessionId}.jsonl`);
     let real: string;
     let st: fs.Stats;
@@ -54,7 +66,7 @@ export function findTranscript(root: string, sessionId: unknown): string | null 
     } catch {
       continue;
     }
-    if (!real.startsWith(realRoot + path.sep) || !st.isFile()) continue;
+    if (!isInside(realRoot, real) || !st.isFile()) continue;
     if (!best || st.mtimeMs > best.mtime) best = { file: real, mtime: st.mtimeMs };
   }
   return best?.file ?? null;

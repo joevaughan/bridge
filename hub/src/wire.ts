@@ -80,6 +80,10 @@ export interface Hello {
   tmux: string | null;
   claude: string | null;
   caps: Cap[];
+  /** 1.4 (section 15.4), optional: present only when the agent sent them. */
+  runtime?: { name: string; version: string };
+  system_node?: string | null;
+  terminal_kind?: string | null;
 }
 
 export interface Pane {
@@ -261,7 +265,7 @@ export function parseAgentFrame(raw: string): AgentFrame | null {
       if (tmux === false || claude === false) return null;
       if (!Array.isArray(o.caps) || o.caps.length > 16 || !o.caps.every((c) => str(c, 32))) return null;
       const caps = KNOWN_CAPS.filter((c) => (o.caps as string[]).includes(c));
-      return {
+      const hello: Hello = {
         t: 'hello',
         v: 1,
         host: o.host,
@@ -272,6 +276,21 @@ export function parseAgentFrame(raw: string): AgentFrame | null {
         claude,
         caps,
       };
+      // 1.4 optional fields. Present with a wrong shape: the hello is malformed. `runtime: null` counts as absent.
+      if (o.runtime !== undefined && o.runtime !== null) {
+        if (!isObj(o.runtime) || !str(o.runtime.name, 32, 1) || !str(o.runtime.version, 64, 1)) return null;
+        hello.runtime = { name: o.runtime.name, version: o.runtime.version };
+      }
+      if (o.system_node !== undefined) {
+        if (o.system_node !== null && !str(o.system_node, 64, 1)) return null;
+        hello.system_node = o.system_node;
+      }
+      if (o.terminal_kind !== undefined) {
+        if (o.terminal_kind !== null && !str(o.terminal_kind, 32, 1)) return null;
+        hello.terminal_kind = o.terminal_kind;
+      }
+      // Unknown keys are ignored: the frame is rebuilt from the known ones.
+      return hello;
     }
     case 'inventory': {
       if (o.same === true) return { t: 'inventory', same: true };

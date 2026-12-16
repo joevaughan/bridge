@@ -6,10 +6,11 @@ import { CloseButton, DrawerShell, DrawerTitle } from './Drawer';
 import { binaryString, inputFrames, openFrame, parseFrame, resizeFrame, snapshotBytes, TERM_PROTOCOL, terminalUrl } from './frames';
 import { canType, HINT_WATCHING, holdsKeys, initial, modeLabel, step, type TermEvent, type TermState } from './termstate';
 import type { TermView } from './xtermView';
+import { terminalKindTitle } from './model';
 
 const RESIZE_DEBOUNCE_MS = 150;
 
-export function TerminalDrawer({ s, onClose }: { s: Session; onClose: () => void }) {
+export function TerminalDrawer({ s, onClose, terminalKind }: { s: Session; onClose: () => void; terminalKind?: string }) {
   const host = s.terminal?.host || s.host;
   const [st, setSt] = useState<TermState>(() => initial(host, s.terminal?.tmux || s.label));
   const stRef = useRef(st);
@@ -226,7 +227,7 @@ export function TerminalDrawer({ s, onClose }: { s: Session; onClose: () => void
       <header class="dh">
         <div class="dh-row">
           <DrawerTitle s={s} host={st.host} />
-          <code class="dh-tmux" title="tmux session">
+          <code class="dh-tmux" title={terminalKindTitle(terminalKind) || undefined}>
             {tmux}
           </code>
           <span class="grow" />

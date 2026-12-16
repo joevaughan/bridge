@@ -86,8 +86,160 @@ attached by its id; tmux is always spawned with an argv array, never a shell.
   asked for while in keys mode. Input is sent with `send-keys -H`, at most
   4096 bytes per frame. Releasing the keys restores both flags.
 
+## The library (for embedders such as agent-shell)
+
+The same package is also a library: `require("bridge-agent")` gives
+`dist/embed.js` (types in `dist/embed.d.ts`). It runs on **Node 22 and
+later** and on **Windows** (it is tested on Node 22, 24 and 26, and on
+Windows in CI), has no native modules, and depends on `ws` only. Loading it
+loads no tmux code; that happens only when `TmuxProvider` is used.
+
+### Installing it (in the embedding project)
+
+Build a tarball from this folder, then install the embedding project against
+that file:
+
+```sh
+cd <repo>/agent
+npm ci && npm run build
+npm pack                      # writes bridge-agent-<version>.tgz here
+# in the embedding project, e.g. agent-shell:
+#   copy the .tgz to vendor/ and add to package.json:
+#   "dependencies": { "bridge-agent": "file:vendor/bridge-agent-0.1.0.tgz" }
+```
+
+The tarball holds `dist/` (JavaScript and `.d.ts`), `package.json` and this
+README, and no tests or sources. Its `engines` field says `node >=26.15.0`:
+that is the **daemon's** floor (the Node policy for hosts that run
+`dist/main.js`). It does not apply to the library, which runs on the Node an
+app such as Electron carries. npm only warns about `engines` unless the
+installing project sets `engine-strict`, so the embedding project must not
+set it.
+
+### Using it
+
+```ts
+import { createAgent, type TerminalProvider } from "bridge-agent";
+
+const agent = createAgent({
+  url: "wss://bridge.8ty20.net",          // wss, or ws:// for localhost/127.0.0.1 only
+  host: "fyre",
+  token: () => readTokenSomehow(),         // called at every connection attempt; string or Promise<string>
+  allow: { transcripts: true, terminals: true, keys: true },
+  terminals: myProvider,                   // a TerminalProvider, or null for none
+  transcripts: { projectsRoot },           // or false; default ~/.claude/projects (%USERPROFILE%\.claude\projects)
+  runtime: { name: "electron", version: process.versions.electron },
+  log: (line) => console.log(line),        // one line per state change; never secrets, terminal bytes or transcript text
+});
+agent.start();                             // connects, reconnects with back-off 1, 2, 5, 10, 30, then 60 s
+agent.on("state", (s) => {});              // { connected, since, lastError }
+await agent.stop();                        // closes every terminal handle, then the socket
+```
+
+`createAgent` throws (a `ConfigError`) for a `url` that is not `wss://` (or
+`ws://` to localhost), a host name that is not simple, or a `token` that is
+not a function. A failing or odd token function is retried; what it throws
+is never logged. Claude process discovery runs on Linux and macOS only; on
+Windows the inventory's `claude` list is empty.
+
+## Writing a provider
+
+A provider is where terminals come from. The daemon uses `TmuxProvider`;
+agent-shell writes its own over the terminals it owns.
+
+```ts
+interface TerminalProvider {
+  readonly kind: string;                                // "tmux", "shell", ... (sent as terminal_kind)
+  list(): Promise<TerminalInfo[]>;                      // what exists now; feeds the inventory
+  open(name: string, size: { cols: number; rows: number }): Promise<TerminalHandle>;
+  available?(): Promise<boolean>;                       // optional: false = no terminals this connection
+  version?(): Promise<string | null>;                   // optional: sent as `tmux` in hello when kind is "tmux"
+}
+interface TerminalInfo {
+  name: string;                                         // the hub links it to a session whose label equals it
+  id: string;
+  created?: string | null;                              // ISO time
+  attached: number;                                     // local viewers, 0 if unknown
+  panes: { id: string; active: boolean; cwd: string | null; command: string | null;
+           pid: number | null; tty?: string | null; cols: number; rows: number; window?: string | null }[];
+}
+interface TerminalHandle {
+  readonly pane: string;                                // 1 to 32 characters
+  readonly cols: number;                                // the real size now, 1..10000
+  readonly rows: number;
+  snapshot(): Promise<Uint8Array>;                      // repaints the current screen from a blank terminal
+  onData(cb: (bytes: Uint8Array) => void): void;        // output from now on, in order
+  onSize(cb: (cols: number, rows: number) => void): void;
+  onExit(cb: (reason: string) => void): void;           // one lower-case word, e.g. "session_ended"
+  setMode(mode: "watch" | "keys"): Promise<"watch" | "keys">;   // answers the mode now in force
+  input(bytes: Uint8Array): void;                       // called only in keys mode
+  resize(cols: number, rows: number): void;             // only in keys mode; may decline and say so through onSize
+  close(): void;                                        // idempotent; releases everything
+  onSnapshot?(cb: (bytes: Uint8Array) => void): void;   // optional: a repaint the provider made by itself
+}
+```
+
+**Rules your provider must meet**
+
+- Watching must not resize or disturb the real terminal: a handle starts in
+  watch mode, and `open`'s `size` is only a hint (report the real size).
+- `snapshot()`: every byte passed to `onData` **after `snapshot()` is called**
+  is sent after the snapshot, so it must not already be in it. Take the
+  picture when called (e.g. serialise a headless terminal model
+  synchronously), or hold output until it is taken. A full repaint is fine.
+- `close()` leaves nothing running that the provider started for the viewer,
+  and nothing reaches the handle's callbacks after it.
+- `open` may reject with an `Error` whose `code` is one of `no_such_session`,
+  `not_allowed`, `too_many`, `tmux_failed`, `bad_request`, `not_found`; its
+  message (first 200 characters) goes to the hub. Any other failure is
+  reported as `tmux_failed`.
+
+**Rules the agent enforces around any provider** (you cannot get these
+wrong): a name is opened only if it is in the latest `list()`; `input` and
+`resize` are never called outside keys mode; with `allow.keys: false`
+`setMode("keys")` is never called; at most 4 handles are open; every handle
+is closed when the socket drops or the agent stops; output above 1 MB queued
+for a slow hub is dropped and a fresh `snapshot()` sent. `open` plus the first
+`snapshot()` must finish within 10 s (else `term.error` `tmux_failed`, and a
+handle that arrives later is closed); `list`, `setMode` and later snapshots
+get 10 s each. A provider that throws, answers `setMode("keys")` with
+anything but `"keys"`, reports sizes outside 1..10000, a bad pane id, or a
+snapshot that is not a `Uint8Array` is treated as having failed that step;
+exit reasons are reduced to one lower-case word. Entries of `list()` the hub
+would refuse are dropped.
+
+**Checking a provider: the conformance harness**
+
+Start a terminal running a plain echo of its input (`cat` on Unix; elsewhere a
+tiny Node script that writes back what it reads and exits when it reads byte
+0x04), then:
+
+```ts
+import { runProviderConformance } from "bridge-agent";
+
+const result = await runProviderConformance(provider, { name: "my-echo-terminal" });
+// { ok: boolean, checks: { name, ok, detail }[] }
+// Options: end?: () => void | Promise<void>   ends the terminal for the exit check
+//                                             (default: types ^D, byte 0x04, in keys mode)
+//          timeoutMs?: number                 longest wait for one thing (default 5000)
+```
+
+Checks, in order: listing; open and snapshot; output arrives; input in keys
+mode comes back; size reported; watch does not change the size; resize in
+keys mode is applied or declined through `onSize`; close is idempotent (and
+a closed handle receives nothing while another handle types); exit is
+reported when the terminal ends. The last check ends the terminal. It needs
+no test framework and never throws; assert on `result.ok` in your own test
+and print `result.checks` when it fails. `TmuxProvider` passes it in this
+repository's tests.
+
 ## Tests
 
 `npm test` builds and runs unit tests plus integration tests against real
 tmux, each on a private server (`tmux -L <unique> -f /dev/null`) that is
 killed afterwards. They are skipped with a message when tmux is missing.
+
+Files named `*.lib.test.ts` are the **library subset**: no tmux, no POSIX
+tools, safe on Windows and on Node 22/24. After a build with Node 26, run
+them on any Node with `npm run test:lib` or
+`node --test --test-concurrency=1 "dist/**/*.lib.test.js"`.

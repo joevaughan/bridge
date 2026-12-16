@@ -120,6 +120,29 @@ export interface HostDot {
   /** Age text when not up: "3 h 05 min" or "never". */
   age: string;
   label: string;
+  /** The agent reported a Node below the floor (1.4): show the caution mark. */
+  nodeLow: boolean;
+}
+
+/** The Node policy's floor (CONTRACT.md 5), as the hub's `node_ok` uses it. */
+export const NODE_FLOOR = '26.15.0';
+
+/**
+ * The Node part of a host's tooltip (1.4): "Node 26.15.0", "Node 26.15.0 in Electron 45.7.0",
+ * "Node 24.1.0 is below 26.15.0". `system_node` is preferred over `node`. "" when unknown.
+ */
+export function nodeNote(a: HostAgent | undefined): string {
+  if (!a) return '';
+  const v = (a.system_node || a.node || '').replace(/^v/, '');
+  const rt = a.runtime && a.runtime.name && a.runtime.name.toLowerCase() !== 'node' ? `${a.runtime.name}${a.runtime.version ? ' ' + a.runtime.version.replace(/^v/, '') : ''}` : '';
+  if (!v) return rt ? `in ${rt}` : '';
+  if (a.node_ok === false) return `Node ${v} is below ${NODE_FLOOR}` + (rt ? ` (in ${rt})` : '');
+  return `Node ${v}` + (rt ? ` in ${rt}` : '');
+}
+
+/** The drawer chip's title from the host's terminal kind (1.4); "" when unknown. */
+export function terminalKindTitle(kind: string | undefined): string {
+  return kind === 'tmux' ? 'tmux session' : kind === 'shell' ? 'shell terminal' : '';
 }
 
 /**
@@ -130,7 +153,9 @@ export function agentNote(host: string, agents: Record<string, HostAgent> | null
   if (!agents) return '';
   const a = agents[host];
   if (!a || !a.connected) return 'no agent';
-  return a.version ? `agent connected · v${a.version.replace(/^v/, '')}` : 'agent connected';
+  const base = a.version ? `agent connected · v${a.version.replace(/^v/, '')}` : 'agent connected';
+  const node = nodeNote(a);
+  return node ? `${base} · ${node}` : base;
 }
 
 /** Per-host dots: fyre, pyra and feng always, plus any other host heard of. */
@@ -155,7 +180,7 @@ export function hostDots(hosts: HostSeen[], sessions: Session[], now: number, ag
     const withToken = shared.has(host) ? `${base}, shared token` : base;
     const agent = agentNote(host, agents);
     const label = agent ? `${withToken} · ${agent}` : withToken;
-    return { host, up, age: up ? '' : age, label };
+    return { host, up, age: up ? '' : age, label, nodeLow: !!agents?.[host]?.connected && agents[host].node_ok === false };
   });
 }
 
