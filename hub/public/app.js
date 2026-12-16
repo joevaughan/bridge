@@ -129,6 +129,7 @@
       fetch('/api/sessions/' + encodeURIComponent(id) + '/dismiss', {
         method: 'POST', cache: 'no-store', headers: { 'X-Bridge-Action': 'dismiss' }
       }).then(function (r) {
+        if (r.status === 401) unauthorized();
         if (!r.ok) throw new Error('HTTP ' + r.status);
       }).catch(function () {
         b.disabled = false; b.removeAttribute('data-arm'); b.textContent = 'failed';
@@ -297,6 +298,47 @@
     }
   }
 
+  // ---- sign-in (PHASE1.md 1.2, section 9): a 401 sends the browser to sign in ----------
+  // If we were sent there less than 30 s ago and are refused again, say so instead of looping.
+  var GUARD_KEY = 'bridge.signin.redirectAt', GUARD_MS = 30000;
+  var memGuard = null, redirecting = false, signInFailed = false;
+  function readGuard() {
+    try { var v = Number(window.sessionStorage.getItem(GUARD_KEY)); if (isFinite(v) && v > 0) return v; } catch (e) { /* storage blocked */ }
+    return memGuard;
+  }
+  function writeGuard(now) {
+    memGuard = now;
+    try { window.sessionStorage.setItem(GUARD_KEY, String(now)); } catch (e) { /* in-memory copy stays */ }
+  }
+  function loginUrl() {
+    var path = window.location.pathname + window.location.search;
+    if (path.charAt(0) !== '/' || path.indexOf('//') === 0 || path.indexOf('\\') !== -1) path = '/';
+    return '/auth/login?return=' + encodeURIComponent(path);
+  }
+  function unauthorized() {
+    if (redirecting || signInFailed) return;
+    var now = Date.now(), last = readGuard();
+    if (last && now - last >= 0 && now - last < GUARD_MS) {
+      signInFailed = true;
+      var b = $('banner');
+      b.hidden = false;
+      b.textContent = 'Sign-in did not hold. ';
+      var a = el('a', null, 'Try again');
+      a.href = '/auth/login?return=/list/';
+      b.appendChild(a);
+      return;
+    }
+    redirecting = true;
+    writeGuard(now);
+    window.location.assign(loginUrl());
+  }
+  function probeMe() {
+    fetch('/api/me', { cache: 'no-store' }).then(function (r) {
+      if (r.status === 401) unauthorized();
+      else if (r.ok) { try { window.sessionStorage.removeItem(GUARD_KEY); } catch (e) { /* ignore */ } memGuard = null; }
+    }, function () {});
+  }
+
   // ---- connection -------------------------------------------------------------------
   function setConn(kind, text) {
     $('conn').setAttribute('data-state', kind);
@@ -309,10 +351,13 @@
     setConn('down', 'disconnected · retrying');
     var b = $('banner');
     b.hidden = false;
+    if (signInFailed) return;
     b.textContent = 'Lost contact with the hub. Showing the last known state' + (state.got ? '' : ' (none yet)') + '. Retrying automatically.';
     render();
+    // EventSource does not expose the HTTP status, so ask the hub.
+    probeMe();
     fetch('/api/sessions', { cache: 'no-store' }).then(function (r) {
-      if (r.status === 401) $('banner').textContent = 'The hub needs an access token. Open this page once with ?token=<read token> in the address.';
+      if (r.status === 401 && !redirecting && !signInFailed) $('banner').textContent = 'The hub needs an access token. Open this page once with ?token=<read token> in the address.';
     }, function () {});
   }
 

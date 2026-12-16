@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { HostSeen, Registry, Session, StateEvent, TimelineItem } from './types';
 import { mergeTimeline } from './model';
+import { fetchMe, unauthorized } from './auth';
 
 export interface HubState {
   /** A state event has arrived at least once. */
@@ -17,7 +18,9 @@ export interface HubState {
   /** The registry request itself failed (network or HTTP), distinct from registry.error. */
   registryFetchError: string | null;
   timeline: TimelineItem[];
-  /** The hub answered 401: the page needs ?token= once. */
+  /** Per-host token kind from /api/hosts (1.2), for hosts the state event does not describe. */
+  hostTokens: Record<string, string>;
+  /** The hub answered 401 and sign-in is not in use: the page needs ?token= once (older hubs). */
   authNeeded: boolean;
 }
 
@@ -30,6 +33,7 @@ const INITIAL: HubState = {
   registry: null,
   registryFetchError: null,
   timeline: [],
+  hostTokens: {},
   authNeeded: false,
 };
 
@@ -84,7 +88,7 @@ export function useHub(): HubState {
     const loadRegistry = () =>
       fetch('/api/registry', { cache: 'no-store' })
         .then((r) => {
-          if (r.status === 401) patch({ authNeeded: true });
+          if (r.status === 401) denied();
           if (!r.ok) throw new Error('HTTP ' + r.status);
           return r.json();
         })
@@ -98,18 +102,44 @@ export function useHub(): HubState {
 
     const loadTimeline = () =>
       fetch('/api/timeline?limit=200', { cache: 'no-store' })
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
+        .then((r) => {
+          if (r.status === 401) denied();
+          return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status));
+        })
         .then((j: { items?: TimelineItem[] }) => {
           if (isArr<TimelineItem>(j?.items)) patch((s) => ({ timeline: mergeTimeline(s.timeline, j.items as TimelineItem[]) }));
         })
         .catch(() => {});
 
+    // A 401 sends the browser to sign-in; only when the hub is known not to use
+    // sign-in does the old "needs a token" banner stand.
+    const denied = () => {
+      if (unauthorized() === 'ignored') patch({ authNeeded: true });
+    };
+
+    const loadHosts = () =>
+      fetch('/api/hosts', { cache: 'no-store' })
+        .then((r) => {
+          if (r.status === 401) denied();
+          return r.ok ? r.json() : null;
+        })
+        .then((j: { hosts?: HostSeen[] } | null) => {
+          if (!isArr<HostSeen>(j?.hosts)) return;
+          const tokens: Record<string, string> = {};
+          for (const h of j.hosts as HostSeen[]) if (h && typeof h.host === 'string' && typeof h.token === 'string') tokens[h.host] = h.token;
+          patch({ hostTokens: tokens });
+        })
+        .catch(() => {});
+
+    // EventSource does not expose the HTTP status, so on a stream error ask /api/me.
     const onDown = () => {
       patch({ connected: false });
-      fetch('/api/registry', { cache: 'no-store' }).then(
-        (r) => { if (r.status === 401) patch({ authNeeded: true }); },
-        () => {},
-      );
+      void fetchMe().then((m) => {
+        if ((m.kind === 'none' || m.kind === 'unknown') && !stopped) {
+          // Sign-in is off or the hub is older: keep the Phase 1.1 token hint.
+          fetch('/api/registry', { cache: 'no-store' }).then((r) => { if (r.status === 401) denied(); }, () => {});
+        }
+      });
     };
 
     const connect = () => {
@@ -123,6 +153,7 @@ export function useHub(): HubState {
         if (!first || ref.current.got) {
           void loadRegistry();
           void loadTimeline();
+          void loadHosts();
         }
         first = false;
       });
@@ -165,9 +196,12 @@ export function useHub(): HubState {
 
     void loadRegistry();
     void loadTimeline();
+    void loadHosts();
+    const hostsTimer = setInterval(() => void loadHosts(), 60000);
     connect();
     return () => {
       stopped = true;
+      clearInterval(hostsTimer);
       clearTimeout(retryTimer);
       es?.close();
     };

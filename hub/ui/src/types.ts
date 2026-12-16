@@ -42,6 +42,8 @@ export interface HostSeen {
   host: string;
   last_seen: string;
   last_kind: 'event' | 'ping';
+  /** How its latest event was authenticated (1.2); absent on an older hub. */
+  token?: 'own' | 'shared' | 'none';
 }
 
 export interface StateEvent {

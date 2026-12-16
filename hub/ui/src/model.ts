@@ -125,18 +125,23 @@ export interface HostDot {
 /** Per-host dots: fyre, pyra and feng always, plus any other host heard of. */
 export function hostDots(hosts: HostSeen[], sessions: Session[], now: number): HostDot[] {
   const seen = new Map<string, number>();
+  const shared = new Set<string>();
   const note = (h: string, ms: number) => {
     if (!h || !ms) return;
     if (!seen.has(h) || (seen.get(h) ?? 0) < ms) seen.set(h, ms);
   };
-  for (const h of hosts) note(h.host, t(h.last_seen));
+  for (const h of hosts) {
+    note(h.host, t(h.last_seen));
+    if (h.token === 'shared') shared.add(h.host);
+  }
   for (const s of sessions) note(s.host, t(s.last_event_at));
   const names = [...HOSTS_ALWAYS, ...[...seen.keys()].filter((h) => !HOSTS_ALWAYS.includes(h)).sort()];
   return names.map((host) => {
     const ms = seen.get(host);
     const up = !!ms && now - ms < HOST_UP_MS;
     const age = ms ? fmtElapsed(now - ms) : 'never';
-    const label = up ? `${host}: active, last heard ${age} ago` : ms ? `${host}: last heard ${age} ago` : `${host}: never heard from`;
+    const base = up ? `${host}: active, last heard ${age} ago` : ms ? `${host}: last heard ${age} ago` : `${host}: never heard from`;
+    const label = shared.has(host) ? `${base}, shared token` : base;
     return { host, up, age: up ? '' : age, label };
   });
 }

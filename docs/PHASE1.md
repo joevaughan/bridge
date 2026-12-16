@@ -231,3 +231,159 @@ Palette and type are those of Phase 0 section 1.5, which came from the mock-up.
 - `hub/scripts/demo.mjs` is extended with a demo registry so the screen can
   be reviewed without touching real data.
 - The image workflow builds and tests the UI, and the Dockerfile ships it.
+
+---
+
+# Increment 1.2: sign-in
+
+Goal: nobody reads or steers the Bridge without proving who they are. People
+sign in through Authentik (OpenID Connect). Machines (hooks, agent-shell, later
+the host agents) each present their own host token.
+
+**Rule for the whole increment: nothing changes on merge.** With none of the
+new settings present the hub behaves exactly as in 1.1.
+
+## 5. Settings
+
+| Variable | Meaning |
+| --- | --- |
+| `PUBLIC_URL` | The address people use, e.g. `https://bridge.8ty20.net`. Must be `https://`, except `http://localhost[:port]` and `http://127.0.0.1[:port]` for development. No path, no trailing slash. |
+| `OIDC_ISSUER` | Issuer URL, for Authentik `https://authentik.8ty20.net/application/o/<slug>/`. Discovery is read from `<issuer>/.well-known/openid-configuration`. |
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | The Authentik provider's client (confidential client). |
+| `OIDC_ALLOWED_USERS` | Comma-separated. A person is let in when their `preferred_username`, or their `email` (only when `email_verified` is true), matches an entry, ignoring case. |
+| `OIDC_ALLOWED_GROUPS` | Optional, comma-separated. A person is let in when the `groups` claim holds one of these (exact match). |
+| `BRIDGE_HOST_TOKENS` | Comma-separated `host=token` pairs, e.g. `fyre=…,pyra=…`. Host names are compared ignoring case. Each token at least 24 characters. |
+| `BRIDGE_TOKEN` | The Phase 0 shared intake token. Still honoured (see 7). |
+
+**Sign-in mode** is on when `OIDC_ISSUER` is set. Then `PUBLIC_URL`,
+`OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and at least one of
+`OIDC_ALLOWED_USERS` / `OIDC_ALLOWED_GROUPS` are required. If sign-in mode is
+on and the settings are incomplete or invalid, the hub **fails closed**: it
+starts, keeps accepting hook events, answers `/healthz`, logs the exact
+reason once, and answers every page and `/api/*` request with `503` and a
+short plain-text reason (which names the missing variable, never a value).
+
+Secrets (`OIDC_CLIENT_SECRET`, tokens, cookies, codes) are never logged and
+never appear in an error body.
+
+## 6. People: the sign-in flow
+
+Authorization-code flow with PKCE (S256), `state` and `nonce`. Scopes
+`openid profile email`. Redirect URI is exactly `<PUBLIC_URL>/auth/callback`.
+
+- `GET /auth/login?return=<path>`: starts the flow. `return` is kept only if it
+  is a same-site path (starts with a single `/`, no `//`, no `\`, no scheme);
+  anything else becomes `/`. The pending flow (state, nonce, PKCE verifier,
+  return path) lives in a short-lived (10 min) `HttpOnly; Secure; SameSite=Lax`
+  cookie or server-side row; it is single use.
+- `GET /auth/callback`: checks `state`, exchanges the code, validates the ID
+  token (signature against the issuer's JWKS, `iss`, `aud`, `exp`, `nonce`),
+  applies the allow-list, creates a session, redirects to the return path.
+  A person who authenticates but is not on the allow-list gets `403` with a
+  plain page saying the account is not allowed and a "sign out" link; no
+  session is created. Any other failure: `400` with a plain page and a
+  "try again" link. Nothing from the provider's error text is echoed
+  unescaped.
+- `POST /auth/logout` (needs the session and header `X-Bridge-Action: logout`):
+  deletes the session, clears the cookie, answers `{"ok":true,"redirect":"…"}`
+  where redirect is the provider's `end_session_endpoint` when discovery
+  offers one (with `post_logout_redirect_uri=<PUBLIC_URL>/auth/signed-out` and
+  `id_token_hint` is NOT stored or sent), else `/auth/signed-out`.
+- `GET /auth/signed-out`: plain page with a "sign in" link. Open to all.
+- `GET /api/me`: `{"auth":"oidc","user":{"name":…,"username":…,"email":…},"expires_at":…}`
+  for a person; `{"auth":"host","host":"fyre"}` for a host token;
+  `{"auth":"none"}` when sign-in mode is off.
+
+**Session.** Random 32-byte id in cookie `__Host-bridge`
+(`Secure; HttpOnly; SameSite=Lax; Path=/`); only its SHA-256 is stored, in
+SQLite table `auth_sessions` (hash, sub, username, name, email, created_at,
+last_seen_at, expires_at). Lifetime: 30 days absolute, ended earlier after 7
+days without use (`last_seen_at` updated at most once a minute). Expired rows
+are pruned. An open SSE stream is closed when its session ends or expires
+(checked at least once a minute).
+
+**Library.** Use a maintained OpenID Connect client library for discovery,
+the code exchange and ID-token validation rather than hand-rolled JWT checks.
+Check that it installs and runs on Node 26.15.0 with `engine-strict`. Say in
+the README which library and why.
+
+## 7. Machines: host tokens
+
+`Authorization: Bearer <token>`.
+
+- A token from `BRIDGE_HOST_TOKENS` identifies its host. On
+  `POST /hooks/claude` the `X-Bridge-Host` header must equal that host
+  (ignoring case), else `403` with an empty body, and the event is dropped.
+- The shared `BRIDGE_TOKEN`, while set, is still accepted on `/hooks/claude`
+  for any host (migration). Each use is counted per host; `GET /api/hosts`
+  gains `"token":"own"|"shared"|"none"` per host (how its latest event was
+  authenticated) so the screen can show which hosts still use the shared token.
+- With `BRIDGE_HOST_TOKENS` unset and `BRIDGE_TOKEN` unset, intake stays open
+  as in Phase 0 (development only; log a warning at start when sign-in mode is
+  on and intake is open).
+- `BRIDGE_REQUIRE_TOKEN=1` (set by the fawkes stack file) closes that door:
+  with no token configured every event is refused with `401`.
+- All comparisons are constant-time over digests.
+
+## 8. What each route needs when sign-in mode is on
+
+| Route | Needs |
+| --- | --- |
+| `/healthz` | nothing |
+| `POST /hooks/claude` | host token or shared token (7) |
+| `/auth/login`, `/auth/callback`, `/auth/signed-out` | nothing |
+| `GET /api/*` incl. `/api/events` | a person's session **or** a host token |
+| `POST /api/sessions/<id>/dismiss` | a person's session, plus `X-Bridge-Action: dismiss`, plus `Origin` (when sent) equal to `PUBLIC_URL`. Host tokens may not dismiss. |
+| `POST /auth/logout` | a person's session, `X-Bridge-Action: logout`, same `Origin` rule |
+| `/`, `/list/`, assets | a person's session; without one, `GET` of a page (`/`, `/list/`) redirects to `/auth/login?return=<path>`, anything else is `401` |
+
+- An `/api/*` request without credentials: `401 {"error":"unauthorized","login":"/auth/login"}`.
+- A browser request for a page whose `Host` is not the `PUBLIC_URL` host
+  (someone opened `http://fawkes.8ty20.net:8700/`) is redirected to the same
+  path on `PUBLIC_URL`. `/api/*`, `/hooks/claude` and `/healthz` are served on
+  any host name (machines use the LAN address).
+- `BRIDGE_READ_TOKEN` and its `?token=` cookie are ignored in sign-in mode
+  (log one warning at start if it is set).
+- Responses that depend on the session carry `Cache-Control: no-store`.
+  The CSP is unchanged. Add `Referrer-Policy: no-referrer` and
+  `X-Content-Type-Options: nosniff` everywhere, and
+  `Strict-Transport-Security: max-age=31536000` when `PUBLIC_URL` is https.
+- The hub never trusts `X-Forwarded-*` headers; `PUBLIC_URL` is the only
+  source of its own address.
+
+## 9. The screen
+
+- At start the screen reads `/api/me`. For a person it shows the name in the
+  header (right side, before "Plain list") with a "Sign out" control; for
+  `auth: none` it shows nothing new.
+- Any `401` from the API, or the event stream closing with `401` on
+  reconnect, sends the browser to `/auth/login?return=<current path>`. No
+  redirect loop: if the screen arrives back and is still refused, it shows a
+  "sign-in did not hold" message with a retry link instead of redirecting again.
+- Hosts still on the shared token are marked in the host list in the header
+  (a small "shared token" note in the host's tooltip/title is enough).
+- The `/list/` page gets the same `401` handling (redirect to sign-in).
+
+## 10. Tests and delivery for 1.2
+
+- A test OpenID provider (in the tests, standard library plus whatever the
+  chosen library needs) that serves discovery, JWKS, authorize, token and
+  end-session, signs RS256 ID tokens, and can be told to misbehave: wrong
+  `nonce`, wrong `aud`, expired token, bad signature, error redirect.
+- Tests for: the full happy path; each misbehaviour refused; allow-list by
+  username, by verified email, unverified email refused, by group, nobody
+  listed refused; `return` sanitising (open-redirect attempts); state reuse
+  refused; session expiry (absolute and idle) and pruning; SSE closed on
+  logout; every row of the table in 8, with and without credentials; host
+  token bound to its host; shared token still accepted and reported; fail
+  closed on each incomplete configuration; secrets absent from logs and error
+  bodies; sign-in mode off leaves all 1.1 tests passing unchanged.
+- `scripts/dev-oidc.mjs`: the same test provider as a small standalone
+  program (one fixed user, configurable username) so the whole flow can be
+  run by hand and by a headless browser against `http://localhost`.
+- `docs/RUNBOOK-signin.md`: the steps on Authentik, Nginx Proxy Manager,
+  Arcane and each host, every step naming the system, the URL or file, and the
+  exact field. Include the proxy settings the event stream needs (no response
+  buffering, long read timeout) and how to roll back (remove `OIDC_ISSUER`).
+- `deploy/fawkes/bridge.yml` passes the new variables through, each defaulting
+  to empty.

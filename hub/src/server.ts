@@ -16,10 +16,26 @@ const registry = {
 };
 const registrySource = registry.file ? 'file' : registry.repo ? 'github' : 'none';
 
-startApp({ port, dataDir, token, readToken, allowBackdate, uiDir: process.env.UI_DIR || undefined, registry })
+// Increment 1.2 (docs/PHASE1.md section 5). Sign-in mode is on when OIDC_ISSUER is set.
+const hostTokens = process.env.BRIDGE_HOST_TOKENS || undefined;
+const requireToken = process.env.BRIDGE_REQUIRE_TOKEN === '1';
+const signin = {
+  PUBLIC_URL: process.env.PUBLIC_URL,
+  OIDC_ISSUER: process.env.OIDC_ISSUER,
+  OIDC_CLIENT_ID: process.env.OIDC_CLIENT_ID,
+  OIDC_CLIENT_SECRET: process.env.OIDC_CLIENT_SECRET,
+  OIDC_ALLOWED_USERS: process.env.OIDC_ALLOWED_USERS,
+  OIDC_ALLOWED_GROUPS: process.env.OIDC_ALLOWED_GROUPS,
+};
+const signinOn = (process.env.OIDC_ISSUER ?? '').trim() !== '';
+
+startApp({ port, dataDir, token, readToken, allowBackdate, uiDir: process.env.UI_DIR || undefined, registry, hostTokens, requireToken, signin })
   .then((app) => {
+    // Unchanged from 1.1 when none of the 1.2 settings is present.
+    const intake = hostTokens ? (token ? 'host+shared' : 'host') : token ? 'on' : 'off';
+    const extra = signinOn || hostTokens ? ` signin=${signinOn ? 'on' : 'off'}` : '';
     console.log(
-      `bridge hub listening on :${app.port} data=${dataDir} intake-auth=${token ? 'on' : 'off'} read-auth=${readToken ? 'on' : 'off'} registry=${registrySource}`,
+      `bridge hub listening on :${app.port} data=${dataDir} intake-auth=${intake} read-auth=${signinOn ? 'signin' : readToken ? 'on' : 'off'}${extra} registry=${registrySource}`,
     );
     let stopping = false;
     const stop = (sig: string) => {
