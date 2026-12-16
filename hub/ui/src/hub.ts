@@ -94,7 +94,21 @@ export function asAgent(v: unknown): HostAgent | null {
     since: typeof o.since === 'string' ? o.since : undefined,
     version: typeof o.version === 'string' ? o.version : undefined,
     caps: isArr<string>(o.caps) ? o.caps.filter((c) => typeof c === 'string') : undefined,
+    node: str(o.node),
+    system_node: str(o.system_node),
+    terminal_kind: str(o.terminal_kind),
+    node_ok: typeof o.node_ok === 'boolean' ? o.node_ok : undefined,
+    runtime: asRuntime(o.runtime),
   };
+}
+
+const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+
+function asRuntime(v: unknown): HostAgent['runtime'] {
+  if (!v || typeof v !== 'object') return undefined;
+  const o = v as Record<string, unknown>;
+  const name = str(o.name);
+  return name ? { name, version: str(o.version) } : undefined;
 }
 
 export function useHub(): HubState {

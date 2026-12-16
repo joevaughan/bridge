@@ -84,8 +84,11 @@ test("agent: hub unreachable at start, then up: hello with headers, welcome, inv
     assert.equal(hub.upgrades[0].headers["sec-websocket-protocol"], "bridge-agent.v1");
     assert.deepEqual(
       { ...hello, agent_version: "x" },
-      { t: "hello", v: 1, host: "pyra", agent_version: "x", node: process.versions.node, os: { platform: "linux", release: "test" }, tmux: "3.4", claude: "2.1.3", caps: ["inventory", "transcripts", "terminals", "keys"] },
+      { t: "hello", v: 1, host: "pyra", agent_version: "x", node: process.versions.node, os: { platform: "linux", release: "test" }, tmux: "3.4", claude: "2.1.3", caps: ["inventory", "transcripts", "terminals", "keys"],
+        // 1.4: three optional fields at the end (section 15.4).
+        runtime: { name: "node", version: process.versions.node }, system_node: hello.system_node, terminal_kind: "tmux" },
     );
+    assert.ok(hello.system_node === null || /^\d+\.\d+\.\d+/.test(String(hello.system_node)));
     const inv = await hub.next((f) => f.t === "inventory");
     assert.deepEqual(inv.tmux, []);
     assert.deepEqual(inv.claude, []);

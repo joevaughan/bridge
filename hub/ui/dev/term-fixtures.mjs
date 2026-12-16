@@ -35,7 +35,12 @@ export function termFields(s, agentUp) {
 
 export function agentFor(host, agentUp, sinceIso) {
   if (AGENT_HOSTS[host] === undefined) return undefined;
-  return { connected: agentUp, since: sinceIso, version: AGENT_HOSTS[host], node: 'v26.15.0', tmux: '3.5a', claude: '2.4.1', caps: ['inventory', 'transcripts', 'terminals', 'keys'] };
+  const base = { connected: agentUp, since: sinceIso, version: AGENT_HOSTS[host], node: 'v26.15.0', tmux: '3.5a', claude: '2.4.1', caps: ['inventory', 'transcripts', 'terminals', 'keys'] };
+  // 1.4 (PHASE1.md 16): pyra's own Node is below the floor; feng's agent is embedded in
+  // Electron (agent-shell style) and its terminals are the shell's own, not tmux.
+  if (host === 'pyra') return { ...base, node: 'v24.11.1', terminal_kind: 'tmux', node_ok: false };
+  if (host === 'feng') return { ...base, version: '0.2.0', node: '24.9.0', system_node: '26.15.0', runtime: { name: 'Electron', version: '45.7.0' }, terminal_kind: 'shell', tmux: null, node_ok: true };
+  return base;
 }
 
 // ---- transcript -----------------------------------------------------------------

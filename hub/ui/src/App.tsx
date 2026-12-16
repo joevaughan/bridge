@@ -179,6 +179,12 @@ export function App() {
             <li key={h.host} data-up={h.up ? '1' : '0'} title={h.label} aria-label={h.label}>
               <i class="hd" aria-hidden="true" />
               <span class="hn">{h.host}</span>
+              {h.nodeLow && (
+                <svg class="hwarn" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                  <path d="M8 1.8 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+                  <path d="M8 6.2v3.6M8 11.6v.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+                </svg>
+              )}
               {h.age && <span class="ha">{h.age}</span>}
             </li>
           ))}
@@ -302,7 +308,7 @@ export function App() {
           )}
         </aside>
       </div>
-      {drawer && drawerSession && drawer.kind === 'terminal' && <TerminalDrawer key={'t:' + drawer.sid} s={drawerSession} onClose={closeDrawer} />}
+      {drawer && drawerSession && drawer.kind === 'terminal' && <TerminalDrawer key={'t:' + drawer.sid} s={drawerSession} terminalKind={hub.hostAgents?.[drawerSession.terminal?.host || drawerSession.host]?.terminal_kind} onClose={closeDrawer} />}
       {drawer && drawerSession && drawer.kind === 'transcript' && <TranscriptDrawer key={'r:' + drawer.sid} s={drawerSession} onClose={closeDrawer} />}
     </div>
   );

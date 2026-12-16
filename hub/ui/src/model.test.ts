@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agentNote, attachCommand, cardDomId, fmtElapsed, headline, hostDots, lanes, mergeTimeline, ribbonItems, ribbonPhrase, shq, waitingLine } from './model';
+import { agentNote, nodeNote, terminalKindTitle, attachCommand, cardDomId, fmtElapsed, headline, hostDots, lanes, mergeTimeline, ribbonItems, ribbonPhrase, shq, waitingLine } from './model';
 import type { Session, TimelineItem } from './types';
 
 const NOW = Date.parse('2026-12-16T12:00:00Z');
@@ -116,5 +116,35 @@ describe('host agent in the tooltip (1.3)', () => {
     expect(d.find((h) => h.host === 'fyre')!.label).toBe('fyre: never heard from · no agent');
     expect(agentNote('pyra', { pyra: { connected: true } })).toBe('agent connected');
     expect(agentNote('pyra', { pyra: { connected: true, version: 'v2.0.1' } })).toBe('agent connected · v2.0.1');
+  });
+});
+
+describe('host agent Node and runtime in the tooltip (1.4)', () => {
+  const hosts = [{ host: 'pyra', last_seen: ago(1), last_kind: 'event' as const }];
+  it('shows the Node version, preferring system_node', () => {
+    expect(nodeNote({ connected: true, node: 'v26.15.0' })).toBe('Node 26.15.0');
+    expect(nodeNote({ connected: true, node: '24.0.0', system_node: '26.16.1', node_ok: true })).toBe('Node 26.16.1');
+  });
+  it('names an embedding runtime, but not plain Node', () => {
+    expect(nodeNote({ connected: true, node: '24.9.0', system_node: '26.15.0', runtime: { name: 'Electron', version: '45.7.0' } })).toBe('Node 26.15.0 in Electron 45.7.0');
+    expect(nodeNote({ connected: true, node: '26.15.0', runtime: { name: 'node', version: '26.15.0' } })).toBe('Node 26.15.0');
+    expect(nodeNote({ connected: true, runtime: { name: 'Electron' } })).toBe('in Electron');
+  });
+  it('says when Node is below the floor', () => {
+    expect(nodeNote({ connected: true, node: '24.1.0', node_ok: false })).toBe('Node 24.1.0 is below 26.15.0');
+    const d = hostDots(hosts, [], NOW, { pyra: { connected: true, version: '0.2.0', node: '24.1.0', node_ok: false } });
+    const pyra = d.find((h) => h.host === 'pyra')!;
+    expect(pyra.label).toBe('pyra: active, last heard 1 min ago · agent connected · v0.2.0 · Node 24.1.0 is below 26.15.0');
+    expect(pyra.nodeLow).toBe(true);
+  });
+  it('tolerates every 1.4 field being absent', () => {
+    expect(nodeNote(undefined)).toBe('');
+    expect(nodeNote({ connected: true })).toBe('');
+    const d = hostDots(hosts, [], NOW, { pyra: { connected: true, version: '0.1.0' } });
+    expect(d.find((h) => h.host === 'pyra')!).toMatchObject({ label: 'pyra: active, last heard 1 min ago · agent connected · v0.1.0', nodeLow: false });
+    expect(hostDots(hosts, [], NOW).every((h) => !h.nodeLow)).toBe(true);
+  });
+  it('titles the drawer chip from terminal_kind', () => {
+    expect([terminalKindTitle('tmux'), terminalKindTitle('shell'), terminalKindTitle(undefined), terminalKindTitle('screen')]).toEqual(['tmux session', 'shell terminal', '', '']);
   });
 });

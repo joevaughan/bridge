@@ -21,15 +21,15 @@ export function defaultConfigPath(): string {
   return path.join(os.homedir(), ".config", "bridge-agent", "config.json");
 }
 
-export function expandHome(p: string): string {
+export function expandHome(p: string, platform: string = process.platform): string {
   if (p === "~") return os.homedir();
-  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  if (p.startsWith("~/") || (platform === "win32" && p.startsWith("~\\"))) return path.join(os.homedir(), p.slice(2));
   return p;
 }
 
 const TOP_KEYS = new Set(["url", "host", "token_file", "allow"]);
 const ALLOW_KEYS = new Set(["transcripts", "terminals", "keys"]);
-const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+export const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 /** Section 11.1: wss://, or ws:// to localhost / 127.0.0.1 only. */
 export function checkUrl(raw: unknown): string {
@@ -115,8 +115,9 @@ export function readToken(file: string): string {
   return t;
 }
 
-/** Mode bits beyond 0600 on the token file, or null if fine / unknown. */
-export function looseMode(file: string): string | null {
+/** Mode bits beyond 0600 on the token file, or null if fine / unknown. Always null on Windows, where modes mean nothing. */
+export function looseMode(file: string, platform: string = process.platform): string | null {
+  if (platform === "win32") return null;
   try {
     const st = fs.statSync(file);
     if ((st.mode & 0o077) !== 0) return (st.mode & 0o777).toString(8);
