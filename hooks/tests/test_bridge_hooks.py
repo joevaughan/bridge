@@ -269,7 +269,10 @@ class Merge(Base):
             self.assertEqual(bh._arg(ours[0], "--host"), "feng")
             self.assertEqual(bh._arg(ours[0], "--token"), "new-token-9999")
             self.assertEqual([len(g["hooks"]) for g in groups], [len(g["hooks"]) for g in before["hooks"][event]])
-        self.assertNotIn("old", self.path.read_text())
+        text = self.path.read_text()
+        # The first install's values are gone. (Not a bare "old": macOS temp paths contain /var/folders/.)
+        for gone in ("tok-ABCD1234", URL, '"pyra"'):
+            self.assertNotIn(gone, text)
 
     def test_duplicates_collapse(self):
         self.install()

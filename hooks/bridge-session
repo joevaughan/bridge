@@ -26,7 +26,7 @@ need_tmux() {
 
 valid_part() {
   case "$1" in
-    ''|-*|*[!a-z0-9-]*) return 1 ;;
+    ''|-*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;  # no ranges: [a-z] matches capitals in some locales (bash 3.2, macOS)
   esac
   return 0
 }

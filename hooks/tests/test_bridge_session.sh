@@ -19,7 +19,7 @@ exec $(command -v tmux) -L $sock "\$@"
 SH
 cat > "$work/bin/claude" <<SH
 #!/bin/sh
-{ echo "label=\$BRIDGE_LABEL"; echo "pwd=\$(pwd)"; for a in "\$@"; do echo "arg=\$a"; done; } > "$work/claude.out"
+{ echo "label=\$BRIDGE_LABEL"; echo "pwd=\$(pwd -P)"; for a in "\$@"; do echo "arg=\$a"; done; } > "$work/claude.out"
 sleep 60
 SH
 chmod +x "$work/bin/tmux" "$work/bin/claude"
@@ -58,7 +58,12 @@ check "--list hides other sessions" "! echo \"\$list\" | grep -q plainsession"
 
 # attach through a pty: script(1) gives us a terminal; detach with C-b d
 if command -v script >/dev/null 2>&1; then
-  ( sleep 2; printf '\002d' ) | script -qec "$BS tintean dev" /dev/null >"$work/attach.out" 2>&1
+  if script --version 2>/dev/null | grep -q util-linux; then
+    run_in_pty() { script -qec "$*" /dev/null; }   # util-linux (Linux)
+  else
+    run_in_pty() { script -q /dev/null "$@"; }     # BSD (macOS)
+  fi
+  ( sleep 2; printf '\002d' ) | run_in_pty "$BS" tintean dev >"$work/attach.out" 2>&1
   check "attach path ran against existing session" "grep -q 'already exists' '$work/attach.out'"
 fi
 

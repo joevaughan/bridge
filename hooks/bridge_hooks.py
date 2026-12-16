@@ -725,7 +725,7 @@ def build_parser():
     g = i.add_mutually_exclusive_group(required=True)
     g.add_argument("--token", help="intake bearer token")
     g.add_argument("--token-file", help="file holding the token")
-    i.add_argument("--python", help="Python 3 executable the hooks run (default: the one running this installer)")
+    i.add_argument("--python", help="Python 3 executable the hooks run (default: py -3 on Windows, /usr/bin/python3 elsewhere, else the one running this installer)")
     i.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")
     u = sub.add_parser("uninstall", parents=[common], help="remove the Bridge hooks")
     u.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")
