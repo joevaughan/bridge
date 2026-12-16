@@ -75,7 +75,8 @@ def post(opts, body: bytes, env) -> int:
 
 def reason_of(exc: BaseException) -> str:
     if isinstance(exc, urllib.error.HTTPError):
-        hint = {401: " (token does not match the hub's BRIDGE_TOKEN)",
+        hint = {401: " (token does not match what the hub has for this host)",
+                403: " (this token belongs to a different host name than --host)",
                 400: " (hub rejected the event; for a BridgePing: hub older than this script?)"}
         return "HTTP %d%s" % (exc.code, hint.get(exc.code, ""))
     reason = getattr(exc, "reason", None) or exc
