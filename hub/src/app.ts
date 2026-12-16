@@ -2,7 +2,21 @@ import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
-import { Store } from './db';
+import { Store, HostAuth, TokenKind } from './db';
+import { SigninEnv, SigninConfig, parseSignin, parseHostTokens, HostTokens, safeReturn, isAllowed } from './auth-config';
+import { Oidc } from './oidc';
+import {
+  AuthSessions,
+  PendingFlows,
+  SESSION_COOKIE,
+  FLOW_COOKIE,
+  sessionCookie,
+  flowCookie,
+  clearCookie,
+  plainPage,
+  escapeHtml,
+} from './auth';
+import type { AuthSessionRow } from './db';
 import { RegistryLoader, LoaderOptions, RegistryState } from './registry-loader';
 import { projectFields, ProjectFields } from './registry';
 import { Transition, NewTransition, eventTransition, dismissTransition, toItem } from './timeline';
@@ -37,6 +51,18 @@ export interface AppOptions {
   log?: (line: string) => void;
   /** Injectable clock for tests. */
   now?: () => number;
+  /** BRIDGE_HOST_TOKENS (PHASE1.md section 7): `host=token,...`. */
+  hostTokens?: string;
+  /** BRIDGE_REQUIRE_TOKEN=1: never run with open intake. With no token configured, every event is refused (401). */
+  requireToken?: boolean;
+  /** Sign-in settings (PHASE1.md section 5), as found in the environment. Sign-in mode is on when OIDC_ISSUER is set. */
+  signin?: SigninEnv;
+  /** Tests: timeout of requests to the issuer, seconds (default 10). */
+  oidcTimeoutS?: number;
+  /** Tests: discovery back-off. */
+  oidcBackoffMs?: number[];
+  /** How often open event streams are checked against their sign-in session (default 60 s). */
+  sessionCheckMs?: number;
 }
 
 export interface RunningApp {
@@ -52,6 +78,8 @@ const BROADCAST_DELAY_MS = 100;
 const COOKIE = 'bridge_read';
 /** Required on page actions. A cross-site form or simple fetch cannot set it, so it stops CSRF. */
 const ACTION_HEADER = 'x-bridge-action';
+const SESSION_CHECK_MS = 60_000;
+const UNAUTHORIZED = { error: 'unauthorized', login: '/auth/login' };
 
 const TIMELINE_DEFAULT = 50;
 const TIMELINE_MAX = 200;
@@ -139,6 +167,33 @@ function json(res: http.ServerResponse, code: number, body: unknown): void {
   res.end(data);
 }
 
+function text(res: http.ServerResponse, code: number, body: string, extra: Record<string, string> = {}): void {
+  const data = Buffer.from(body.endsWith('\n') ? body : body + '\n');
+  res.writeHead(code, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': String(data.length),
+    'Cache-Control': 'no-store',
+    ...SEC_HEADERS,
+    ...extra,
+  });
+  res.end(data);
+}
+
+function html(res: http.ServerResponse, code: number, body: string, extra: Record<string, string> = {}): void {
+  const data = Buffer.from(body);
+  res.writeHead(code, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': String(data.length),
+    'Cache-Control': 'no-store',
+    ...SEC_HEADERS,
+    ...extra,
+  });
+  res.end(data);
+}
+
+/** Who is asking, in sign-in mode. */
+type Who = { kind: 'person'; row: AuthSessionRow } | { kind: 'host'; host: string } | null;
+
 function logSafe(s: string): string {
   return s.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, '?').slice(0, 80);
 }
@@ -153,6 +208,54 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   for (const s of store.loadSessions()) sessions.set(s.id, s);
   const hosts = new Map<string, HostSeen>();
   for (const h of store.loadHosts()) hosts.set(h.host, h);
+  const hostAuth = new Map<string, Omit<HostAuth, 'host'>>();
+  for (const a of store.loadHostAuth()) hostAuth.set(a.host, { token: a.token, shared_uses: a.shared_uses });
+
+  // ---- 1.2 settings (PHASE1.md sections 5 and 7) ----------------------------
+  const signinSettings = parseSignin(opts.signin ?? {});
+  const hostTokensParse = parseHostTokens(opts.hostTokens);
+  const hostTokens: HostTokens | null = hostTokensParse.state === 'ok' ? hostTokensParse.tokens : null;
+  /** Phase 0 development mode: no host tokens and no shared token. An invalid BRIDGE_HOST_TOKENS never opens intake. */
+  const intakeOpen = hostTokensParse.state === 'unset' && !opts.token && !opts.requireToken;
+  if (opts.requireToken && hostTokensParse.state === 'unset' && !opts.token) {
+    log('config: BRIDGE_REQUIRE_TOKEN is set but neither BRIDGE_HOST_TOKENS nor BRIDGE_TOKEN is; intake refuses every event');
+  }
+  let mode: 'off' | 'on' | 'broken' = signinSettings.mode;
+  let brokenReason = signinSettings.mode === 'broken' ? signinSettings.reason : '';
+  if (hostTokensParse.state === 'invalid') {
+    log(
+      `config: ${hostTokensParse.reason}; host tokens are not accepted${opts.token ? ' (the shared BRIDGE_TOKEN still is)' : ', and with no BRIDGE_TOKEN intake refuses every event'}`,
+    );
+    if (mode === 'on') {
+      mode = 'broken';
+      brokenReason = hostTokensParse.reason;
+    }
+  }
+  const cfg: SigninConfig | null = signinSettings.mode === 'on' && mode === 'on' ? signinSettings.config : null;
+  /** `/api/hosts` gains `token` (and `shared_uses`) only once the 1.2 settings are in use, so 1.1 output is unchanged. */
+  const exposeTokenKind = mode !== 'off' || hostTokensParse.state !== 'unset';
+  if (mode === 'broken') {
+    log(`sign-in: FAILING CLOSED: ${brokenReason}. Pages and /api/* answer 503; hook intake and /healthz keep working.`);
+  }
+  if (mode !== 'off') {
+    if (intakeOpen) log('sign-in: WARNING: hook intake is open (neither BRIDGE_HOST_TOKENS nor BRIDGE_TOKEN is set); for development only');
+    if (opts.readToken) log('sign-in: BRIDGE_READ_TOKEN is set but ignored in sign-in mode');
+  }
+  const authSessions = new AuthSessions(store, now);
+  const flows = new PendingFlows(now);
+  const oidc: Oidc | null = cfg
+    ? new Oidc({
+        issuer: cfg.issuer,
+        clientId: cfg.clientId,
+        clientSecret: cfg.clientSecret,
+        redirectUri: `${cfg.publicUrl}/auth/callback`,
+        postLogoutRedirectUri: `${cfg.publicUrl}/auth/signed-out`,
+        allowInsecure: cfg.insecureIssuer,
+        log,
+        timeoutS: opts.oidcTimeoutS,
+        backoffMs: opts.oidcBackoffMs,
+      })
+    : null;
 
   // The registry: read at start (a file at once, GitHub in the background) and kept fresh.
   const loader = new RegistryLoader({
@@ -172,16 +275,23 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   }
 
   function hostList(): HostSeen[] {
-    return [...hosts.values()].sort((a, b) => a.host.localeCompare(b.host));
+    const list = [...hosts.values()].sort((a, b) => a.host.localeCompare(b.host));
+    if (!exposeTokenKind) return list;
+    return list.map((h) => ({ ...h, ...(hostAuth.get(h.host) ?? { token: 'none', shared_uses: 0 }) }));
   }
 
-  function seen(host: string, ts: string, kind: HostSeen['last_kind']): void {
+  function seen(host: string, ts: string, kind: HostSeen['last_kind'], token: TokenKind = 'none'): void {
     const h: HostSeen = { host, last_seen: ts, last_kind: kind };
+    const prev = hostAuth.get(host);
+    const a = { token, shared_uses: (prev?.shared_uses ?? 0) + (token === 'shared' ? 1 : 0) };
     hosts.set(host, h);
-    store.saveHost(h);
+    hostAuth.set(host, a);
+    store.saveHost(h, a);
   }
 
   const clients = new Set<http.ServerResponse>();
+  /** Event streams opened with a person's session: the session hash, so logout and expiry can close them. */
+  const streamOwner = new Map<http.ServerResponse, string>();
   let lastBroadcast = '';
   let broadcastTimer: NodeJS.Timeout | undefined;
 
@@ -189,6 +299,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const t = now();
     for (const [id, s] of sessions) if (isDropped(s, t)) sessions.delete(id);
     store.prune(t);
+    if (mode !== 'off') authSessions.prune();
   }
   dropAndPrune();
 
@@ -243,6 +354,27 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   }, HEARTBEAT_MS);
   for (const t of [tickTimer, pruneTimer, heartbeatTimer]) t.unref();
 
+  function endStream(res: http.ServerResponse): void {
+    clients.delete(res);
+    streamOwner.delete(res);
+    try {
+      res.end();
+    } catch {
+      /* already gone */
+    }
+  }
+
+  /** Section 6: an open event stream is closed when its session ends or expires. An open stream counts as use. */
+  function checkStreams(): void {
+    if (mode !== 'on') return;
+    authSessions.prune();
+    for (const [res, hash] of streamOwner) {
+      if (!authSessions.byHash(hash, true)) endStream(res);
+    }
+  }
+  const sessionCheckTimer = setInterval(checkStreams, opts.sessionCheckMs ?? SESSION_CHECK_MS);
+  sessionCheckTimer.unref();
+
   // ---- Intake -------------------------------------------------------------
 
   function handleIntake(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -250,8 +382,18 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       req.resume();
       return empty(res, 405, { Allow: 'POST' });
     }
-    if (opts.token) {
-      if (!safeEqual(bearer(req), opts.token)) {
+    // Section 7: a host token identifies its host; the shared BRIDGE_TOKEN is accepted for any host while set.
+    let tokenKind: TokenKind = 'none';
+    let boundHost: string | null = null;
+    if (!intakeOpen) {
+      const tok = bearer(req);
+      const own = hostTokens ? hostTokens.match(tok) : null;
+      if (own) {
+        tokenKind = 'own';
+        boundHost = own;
+      } else if (opts.token && safeEqual(tok, opts.token)) {
+        tokenKind = 'shared';
+      } else {
         req.resume();
         return empty(res, 401);
       }
@@ -260,6 +402,10 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (!host) {
       req.resume();
       return empty(res, 400);
+    }
+    if (boundHost !== null && host.toLowerCase() !== boundHost) {
+      req.resume();
+      return empty(res, 403);
     }
     const label = clean(req.headers['x-bridge-label'], 120);
     let eventTime = '';
@@ -307,7 +453,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         // End-to-end check from bridge_hooks.py status: the host is alive; no session, no event row.
         const ts = eventTime || new Date(now()).toISOString();
         try {
-          seen(host, ts, 'ping');
+          seen(host, ts, 'ping', tokenKind);
           scheduleBroadcast();
         } catch (e) {
           log(`intake error: ${(e as Error).message}`);
@@ -337,7 +483,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         store.saveSession(next);
         store.saveEvent(ts, id, host, name, raw);
         recordTransition(eventTransition(prev, next, ts));
-        seen(host, ts, 'event');
+        seen(host, ts, 'event', tokenKind);
         line = `${ts} ${logSafe(host)} ${logSafe(next.label || next.project || id.slice(0, 8))} ${logSafe(name)} -> ${next.status}`;
         scheduleBroadcast();
       } catch (e) {
@@ -367,12 +513,16 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
 
   // ---- Page actions -----------------------------------------------------------
 
-  /** POST /api/sessions/<id>/dismiss: end a stuck session by hand. Same auth as reading. */
+  /** POST /api/sessions/<id>/dismiss: end a stuck session by hand. Same auth as reading (sign-in mode off). */
   function handleDismiss(req: http.IncomingMessage, res: http.ServerResponse, url: URL, rawId: string): void {
     req.resume();
     if (req.method !== 'POST') return empty(res, 405, { Allow: 'POST' });
     if (!readAuth(req, res, url)) return json(res, 401, { error: 'unauthorized' });
     if (clean(req.headers[ACTION_HEADER], 40) !== 'dismiss') return json(res, 403, { error: 'missing X-Bridge-Action: dismiss' });
+    return dismissNow(res, rawId, '{"by":"page"}');
+  }
+
+  function dismissNow(res: http.ServerResponse, rawId: string, by: string): void {
     let id: string;
     try {
       id = decodeURIComponent(rawId);
@@ -387,7 +537,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const next = dismissSession(prev, ts);
       sessions.set(id, next);
       store.saveSession(next);
-      store.saveEvent(ts, id, next.host, 'BridgeDismiss', '{"by":"page"}');
+      store.saveEvent(ts, id, next.host, 'BridgeDismiss', by);
       recordTransition(dismissTransition(prev, ts));
       scheduleBroadcast();
       log(`${ts} ${logSafe(next.host)} ${logSafe(next.label || next.project || id.slice(0, 8))} BridgeDismiss -> ended`);
@@ -398,20 +548,24 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     return json(res, 200, { ok: true, changed: true });
   }
 
-  function handleEvents(req: http.IncomingMessage, res: http.ServerResponse): void {
+  function handleEvents(req: http.IncomingMessage, res: http.ServerResponse, ownerHash?: string): void {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
+      'Cache-Control': mode === 'off' ? 'no-cache, no-transform' : 'no-store, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
       ...SEC_HEADERS,
     });
     res.write('retry: 3000\n\n');
     clients.add(res);
+    if (ownerHash) streamOwner.set(res, ownerHash);
     const payload = statePayload();
     lastBroadcast = payload;
     sendState(res, payload);
-    req.on('close', () => clients.delete(res));
+    req.on('close', () => {
+      clients.delete(res);
+      streamOwner.delete(res);
+    });
   }
 
   /**
@@ -437,7 +591,15 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       res.writeHead(200, {
         'Content-Type': type,
         'Content-Length': String(st.size),
-        'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+        // In sign-in mode nothing a signed-in person fetched may sit in a shared cache.
+        'Cache-Control':
+          mode === 'off'
+            ? immutable
+              ? 'public, max-age=31536000, immutable'
+              : 'no-cache'
+            : immutable
+              ? 'private, max-age=31536000, immutable'
+              : 'no-store',
         ...SEC_HEADERS,
       });
       const stream = fs.createReadStream(file);
@@ -476,6 +638,45 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     });
   }
 
+  /** The JSON read endpoints shared by both modes. Returns false when `p` is not one of them. */
+  function apiRead(req: http.IncomingMessage, res: http.ServerResponse, url: URL, p: string): boolean {
+    if (p === '/api/sessions') {
+      json(res, 200, { sessions: decorate(visibleSessions(sessions.values(), now())) });
+      return true;
+    }
+    if (p === '/api/waiting') {
+      const list = waitingSessions(sessions.values(), now());
+      const c = countSessions(list);
+      json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: decorate(list) });
+      return true;
+    }
+    if (p === '/api/hosts') {
+      json(res, 200, { hosts: hostList() });
+      return true;
+    }
+    if (p === '/api/registry') {
+      handleRegistry(res);
+      return true;
+    }
+    if (p === '/api/timeline') {
+      handleTimeline(res, url);
+      return true;
+    }
+    return false;
+  }
+
+  /** `/`, `/list/` and the UI assets. */
+  function pages(res: http.ServerResponse, url: URL, p: string): void {
+    // The Phase 0 page lives at /list/; the Bridge screen (ui/dist) at /.
+    if (p === '/list') return empty(res, 302, { Location: '/list/' + url.search });
+    if (p.startsWith('/list/')) return serveStatic(publicDir, p.slice('/list'.length), res);
+    if (p === '/' && !fs.existsSync(path.join(uiDir, 'index.html'))) {
+      // A dev checkout that has not built the UI.
+      return empty(res, 302, { Location: '/list/' });
+    }
+    return serveStatic(uiDir, p, res, true);
+  }
+
   function handler(req: http.IncomingMessage, res: http.ServerResponse): void {
     let url: URL;
     try {
@@ -484,8 +685,14 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return empty(res, 400);
     }
     const p = url.pathname;
+    if (mode !== 'off') {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      if (cfg?.https) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    }
 
     if (p === '/hooks/claude') return handleIntake(req, res);
+    if (mode !== 'off') return signinHandler(req, res, url, p);
     const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
     if (dm) return handleDismiss(req, res, url, dm[1]);
 
@@ -506,28 +713,196 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return empty(res, 302, { Location: loc, ...(setCookie ? { 'Set-Cookie': String(setCookie) } : {}) });
     }
 
-    if (p === '/api/sessions') {
-      return json(res, 200, { sessions: decorate(visibleSessions(sessions.values(), now())) });
-    }
-    if (p === '/api/waiting') {
-      const list = waitingSessions(sessions.values(), now());
-      const c = countSessions(list);
-      return json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: decorate(list) });
-    }
-    if (p === '/api/hosts') return json(res, 200, { hosts: hostList() });
+    if (apiRead(req, res, url, p)) return;
+    if (p === '/api/me') return json(res, 200, { auth: 'none' });
     if (p === '/api/events') return handleEvents(req, res);
-    if (p === '/api/registry') return handleRegistry(res);
-    if (p === '/api/timeline') return handleTimeline(res, url);
     if (p.startsWith('/api/')) return empty(res, 404);
+    return pages(res, url, p);
+  }
 
-    // The Phase 0 page lives at /list/; the Bridge screen (ui/dist) at /.
-    if (p === '/list') return empty(res, 302, { Location: '/list/' + url.search });
-    if (p.startsWith('/list/')) return serveStatic(publicDir, p.slice('/list'.length), res);
-    if (p === '/' && !fs.existsSync(path.join(uiDir, 'index.html'))) {
-      // A dev checkout that has not built the UI.
-      return empty(res, 302, { Location: '/list/' });
+  // ---- Sign-in mode (PHASE1.md sections 6 to 8) ---------------------------------
+
+  function who(req: http.IncomingMessage): Who {
+    const sid = cookieValue(req, SESSION_COOKIE);
+    if (sid) {
+      const row = authSessions.lookup(sid);
+      if (row) return { kind: 'person', row };
     }
-    return serveStatic(uiDir, p, res, true);
+    const tok = bearer(req);
+    if (tok && hostTokens) {
+      const host = hostTokens.match(tok);
+      if (host) return { kind: 'host', host };
+    }
+    return null;
+  }
+
+  /** `Origin`, when sent, must be PUBLIC_URL. */
+  function originOk(req: http.IncomingMessage): boolean {
+    const o = req.headers.origin;
+    return o === undefined || o === cfg!.publicUrl;
+  }
+
+  function isPage(p: string): boolean {
+    return p === '/' || p === '/list' || p.endsWith('/') || p.endsWith('.html');
+  }
+
+  function signinHandler(req: http.IncomingMessage, res: http.ServerResponse, url: URL, p: string): void {
+    const method = req.method ?? 'GET';
+    const isGet = method === 'GET' || method === 'HEAD';
+    if (p === '/healthz') {
+      if (!isGet) {
+        req.resume();
+        return empty(res, 405, { Allow: 'GET, HEAD' });
+      }
+      return json(res, 200, { ok: true });
+    }
+    if (mode === 'broken' || !cfg) {
+      req.resume();
+      return text(res, 503, `Bridge sign-in is misconfigured: ${brokenReason}. See the hub log.`);
+    }
+    // A browser that came in by another name (e.g. the LAN address) is sent to PUBLIC_URL.
+    // Machines use /api/* on any name.
+    if (isGet && !p.startsWith('/api/')) {
+      const h = String(req.headers.host ?? '').toLowerCase();
+      if (h !== cfg.publicHost) return empty(res, 302, { Location: cfg.publicUrl + p + url.search });
+    }
+    if (p.startsWith('/auth/')) {
+      handleAuth(req, res, url, p).catch((e: Error) => {
+        log(`sign-in: internal error on ${logSafe(p)}: ${logSafe(e.name)}`);
+        if (!res.headersSent) text(res, 500, 'Sign-in failed (internal error).');
+        else res.destroy();
+      });
+      return;
+    }
+
+    const w = who(req);
+    const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
+    if (dm) {
+      req.resume();
+      if (method !== 'POST') return empty(res, 405, { Allow: 'POST' });
+      if (!w) return json(res, 401, UNAUTHORIZED);
+      if (w.kind !== 'person') return json(res, 403, { error: 'host tokens may not dismiss' });
+      if (clean(req.headers[ACTION_HEADER], 40) !== 'dismiss') return json(res, 403, { error: 'missing X-Bridge-Action: dismiss' });
+      if (!originOk(req)) return json(res, 403, { error: 'bad origin' });
+      return dismissNow(res, dm[1], JSON.stringify({ by: 'page', user: w.row.username || w.row.sub }));
+    }
+    if (!isGet) {
+      req.resume();
+      return empty(res, 405, { Allow: 'GET, HEAD' });
+    }
+
+    if (p.startsWith('/api/')) {
+      if (!w) return json(res, 401, UNAUTHORIZED);
+      if (p === '/api/me') {
+        if (w.kind === 'host') return json(res, 200, { auth: 'host', host: w.host });
+        return json(res, 200, {
+          auth: 'oidc',
+          user: { name: w.row.name, username: w.row.username, email: w.row.email },
+          expires_at: w.row.expires_at,
+        });
+      }
+      if (p === '/api/events') return handleEvents(req, res, w.kind === 'person' ? w.row.hash : undefined);
+      if (apiRead(req, res, url, p)) return;
+      return empty(res, 404);
+    }
+
+    if (!w || w.kind !== 'person') {
+      if (isPage(p)) {
+        return empty(res, 302, { Location: '/auth/login?return=' + encodeURIComponent(safeReturn(p + url.search)) });
+      }
+      return text(res, 401, 'Sign-in required.');
+    }
+    return pages(res, url, p);
+  }
+
+  function tryAgain(ret: string): string {
+    return `<p><a href="/auth/login?return=${escapeHtml(encodeURIComponent(ret))}">Try again</a></p>`;
+  }
+
+  async function handleAuth(req: http.IncomingMessage, res: http.ServerResponse, url: URL, p: string): Promise<void> {
+    const c = cfg!;
+    const o = oidc!;
+    const method = req.method ?? 'GET';
+    const isGet = method === 'GET' || method === 'HEAD';
+
+    if (p === '/auth/signed-out') {
+      req.resume();
+      if (!isGet) return empty(res, 405, { Allow: 'GET, HEAD' });
+      return html(res, 200, plainPage('Signed out', '<p>You are signed out of the Bridge.</p><p><a href="/auth/login">Sign in</a></p>'));
+    }
+
+    if (p === '/auth/login') {
+      req.resume();
+      if (!isGet) return empty(res, 405, { Allow: 'GET, HEAD' });
+      const ret = safeReturn(url.searchParams.get('return'));
+      const w = who(req);
+      if (w && w.kind === 'person') return empty(res, 302, { Location: ret });
+      if (!o.ready) return text(res, 503, 'The sign-in provider has not been reached yet. Try again in a minute.', { 'Retry-After': '30' });
+      const { url: authUrl, flow } = await o.begin(ret);
+      const id = flows.put(flow);
+      return empty(res, 302, { Location: authUrl, 'Set-Cookie': flowCookie(id) });
+    }
+
+    if (p === '/auth/callback') {
+      req.resume();
+      if (!isGet) return empty(res, 405, { Allow: 'GET, HEAD' });
+      if (!o.ready) return text(res, 503, 'The sign-in provider has not been reached yet. Try again in a minute.', { 'Retry-After': '30' });
+      const clear = { 'Set-Cookie': clearCookie(FLOW_COOKIE) };
+      const flow = flows.take(cookieValue(req, FLOW_COOKIE));
+      if (!flow) {
+        log('sign-in: callback refused: no pending sign-in for this browser (expired, already used, or cookie missing)');
+        return html(res, 400, plainPage('Sign-in failed', '<p>This sign-in has expired or was already used.</p>' + tryAgain('/')), clear);
+      }
+      const fail = (why: string) => {
+        log(`sign-in: callback refused: ${logSafe(why)}`);
+        return html(res, 400, plainPage('Sign-in failed', '<p>The sign-in could not be completed.</p>' + tryAgain(flow.ret)), clear);
+      };
+      if (!safeEqual(url.searchParams.get('state') ?? '', flow.state)) return fail('state does not match');
+      const err = url.searchParams.get('error');
+      if (err !== null) return fail(`provider returned error ${err.slice(0, 40)}`);
+      let person;
+      try {
+        person = await o.finish(new URL(`${c.publicUrl}/auth/callback${url.search}`), flow);
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+      const label = person.username || person.email || person.sub;
+      if (!isAllowed(c, { ...person.claims, sub: person.sub })) {
+        log(`sign-in: ${logSafe(label)} authenticated but is not on the allow-list`);
+        const out = o.endSessionUrl() ?? '/auth/signed-out';
+        return html(
+          res,
+          403,
+          plainPage(
+            'Not allowed',
+            `<p>The account ${escapeHtml(label)} is not allowed to use the Bridge.</p><p><a href="${escapeHtml(out)}">Sign out</a></p>`,
+          ),
+          clear,
+        );
+      }
+      const { id } = authSessions.create(person);
+      log(`sign-in: ${logSafe(label)} signed in`);
+      res.setHeader('Set-Cookie', [clearCookie(FLOW_COOKIE), sessionCookie(id)]);
+      return empty(res, 302, { Location: flow.ret });
+    }
+
+    if (p === '/auth/logout') {
+      req.resume();
+      if (method !== 'POST') return empty(res, 405, { Allow: 'POST' });
+      const w = who(req);
+      if (!w) return json(res, 401, UNAUTHORIZED);
+      if (w.kind !== 'person') return json(res, 403, { error: 'host tokens cannot sign out' });
+      if (clean(req.headers[ACTION_HEADER], 40) !== 'logout') return json(res, 403, { error: 'missing X-Bridge-Action: logout' });
+      if (!originOk(req)) return json(res, 403, { error: 'bad origin' });
+      authSessions.delete(w.row.hash);
+      for (const [s, hash] of streamOwner) if (hash === w.row.hash) endStream(s);
+      log(`sign-in: ${logSafe(w.row.username || w.row.sub)} signed out`);
+      res.setHeader('Set-Cookie', clearCookie(SESSION_COOKIE));
+      return json(res, 200, { ok: true, redirect: o.endSessionUrl() ?? '/auth/signed-out' });
+    }
+
+    req.resume();
+    return empty(res, 404);
   }
 
   const server = http.createServer(handler);
@@ -544,6 +919,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     clearInterval(tickTimer);
     clearInterval(pruneTimer);
     clearInterval(heartbeatTimer);
+    clearInterval(sessionCheckTimer);
+    oidc?.stop();
     loader.stop();
     if (broadcastTimer) clearTimeout(broadcastTimer);
     for (const c of clients) {
@@ -554,6 +931,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       }
     }
     clients.clear();
+    streamOwner.clear();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections();
@@ -564,6 +942,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   return new Promise((resolve, reject) => {
     loader.start();
     server.once('error', (e) => {
+      oidc?.stop();
       loader.stop();
       store.close();
       reject(e);
@@ -571,6 +950,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     server.listen(opts.port, () => {
       const addr = server.address();
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
+      // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
+      oidc?.start();
       resolve({ port, close });
     });
   });

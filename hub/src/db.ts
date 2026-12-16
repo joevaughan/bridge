@@ -6,6 +6,29 @@ import type { NewTransition, Transition } from './timeline';
 
 export const RAW_MAX = 16 * 1024;
 
+export type TokenKind = 'own' | 'shared' | 'none';
+
+export interface HostAuth {
+  host: string;
+  token: TokenKind;
+  shared_uses: number;
+}
+
+export interface AuthSessionRow {
+  hash: string;
+  sub: string;
+  username: string;
+  name: string;
+  email: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+}
+
+function tokenKind(v: unknown): TokenKind {
+  return v === 'own' || v === 'shared' ? v : 'none';
+}
+
 const COLS = [
   'id', 'host', 'label', 'project', 'role', 'cwd', 'title', 'model', 'permission_mode',
   'status', 'status_since', 'detail', 'last_prompt', 'idle', 'subagents',
@@ -61,6 +84,11 @@ export class Store {
         from_status TEXT NOT NULL, to_status TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS transitions_ts ON transitions (ts);
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        hash TEXT PRIMARY KEY,
+        sub TEXT NOT NULL, username TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
+        created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, expires_at TEXT NOT NULL
+      );
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
@@ -69,6 +97,14 @@ export class Store {
     if (!cols.some((c) => c.name === 'need_options')) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN need_options TEXT NOT NULL DEFAULT '[]'");
     }
+    // 1.2: how each host's latest event was authenticated, and how often it used the shared token.
+    const hcols = this.db.prepare('PRAGMA table_info(hosts)').all() as Array<{ name: string }>;
+    if (!hcols.some((c) => c.name === 'token')) {
+      this.db.exec("ALTER TABLE hosts ADD COLUMN token TEXT NOT NULL DEFAULT 'none'");
+    }
+    if (!hcols.some((c) => c.name === 'shared_uses')) {
+      this.db.exec('ALTER TABLE hosts ADD COLUMN shared_uses INTEGER NOT NULL DEFAULT 0');
+    }
     this.upsert = this.db.prepare(
       `INSERT OR REPLACE INTO sessions (${COLS.join(',')}) VALUES (${COLS.map(() => '?').join(',')})`,
     );
@@ -76,7 +112,7 @@ export class Store {
       'INSERT INTO events (ts, session_id, host, event, raw) VALUES (?, ?, ?, ?, ?)',
     );
     this.upsertHost = this.db.prepare(
-      'INSERT OR REPLACE INTO hosts (host, last_seen, last_kind) VALUES (?, ?, ?)',
+      'INSERT OR REPLACE INTO hosts (host, last_seen, last_kind, token, shared_uses) VALUES (?, ?, ?, ?, ?)',
     );
     this.insertTransition = this.db.prepare(
       'INSERT INTO transitions (ts, session_id, host, from_status, to_status, kind, summary) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -87,8 +123,50 @@ export class Store {
     return this.db.prepare('SELECT host, last_seen, last_kind FROM hosts').all() as unknown as HostSeen[];
   }
 
-  saveHost(h: HostSeen): void {
-    this.upsertHost.run(h.host, h.last_seen, h.last_kind);
+  /** 1.2: per host, how its latest event was authenticated (`own`, `shared`, `none`). */
+  loadHostAuth(): HostAuth[] {
+    const rows = this.db.prepare('SELECT host, token, shared_uses FROM hosts').all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({ host: String(r.host), token: tokenKind(r.token), shared_uses: Number(r.shared_uses) || 0 }));
+  }
+
+  saveHost(h: HostSeen, auth: Omit<HostAuth, 'host'> = { token: 'none', shared_uses: 0 }): void {
+    this.upsertHost.run(h.host, h.last_seen, h.last_kind, auth.token, auth.shared_uses);
+  }
+
+  // ---- 1.2: sign-in sessions (only the SHA-256 of the cookie value is stored) ----
+
+  createAuthSession(row: AuthSessionRow): void {
+    this.db
+      .prepare(
+        'INSERT INTO auth_sessions (hash, sub, username, name, email, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(row.hash, row.sub, row.username, row.name, row.email, row.created_at, row.last_seen_at, row.expires_at);
+  }
+
+  getAuthSession(hash: string): AuthSessionRow | null {
+    const r = this.db.prepare('SELECT * FROM auth_sessions WHERE hash = ?').get(hash) as AuthSessionRow | undefined;
+    return r ?? null;
+  }
+
+  touchAuthSession(hash: string, lastSeen: string): void {
+    this.db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE hash = ?').run(lastSeen, hash);
+  }
+
+  deleteAuthSession(hash: string): void {
+    this.db.prepare('DELETE FROM auth_sessions WHERE hash = ?').run(hash);
+  }
+
+  /** Deletes sessions past their absolute end or idle for longer than `idleMs`. Returns how many. */
+  pruneAuthSessions(nowMs: number, idleMs: number): number {
+    const r = this.db
+      .prepare('DELETE FROM auth_sessions WHERE expires_at <= ? OR last_seen_at <= ?')
+      .run(new Date(nowMs).toISOString(), new Date(nowMs - idleMs).toISOString());
+    return Number(r.changes);
+  }
+
+  countAuthSessions(): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS n FROM auth_sessions').get() as { n: number | bigint };
+    return Number(r.n);
   }
 
   loadSessions(): Session[] {

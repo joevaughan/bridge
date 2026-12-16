@@ -8,6 +8,12 @@
 //
 // Pick a scenario per browser with /?scenario=rich|allclear|noregistry|empty|many|regerror
 // (remembered in a cookie). /?freeze=1 stops the slow scripted changes (screenshots).
+// Sign-in (docs/PHASE1.md 1.2) is faked per browser with /?auth=off|signedin|signedout|nohold
+// (cookie `auth`, also accepted on /list/): off = an older hub (/api/me says auth none, no
+// tokens), signedin = Joe Vaughan, signedout = 401 everywhere until /auth/login is visited
+// (which signs in and sends you back), nohold = always 401, even after /auth/login.
+// /auth/logout (needs X-Bridge-Action: logout) signs out; /auth/signed-out is a stub page.
+// /list/ serves hub/public so the plain page can be tried too.
 // Dev-only endpoints: POST /__dev/offline?on=1|0 drops every event stream and refuses
 // new ones, to review the disconnected state.
 import { createServer } from 'node:http';
@@ -19,6 +25,8 @@ import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixt
 const PORT = Number(process.env.PORT || 8790);
 const DEFAULT_SCENARIO = process.env.SCENARIO || 'rich';
 const DIST = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
+const PUBLIC = resolve(fileURLToPath(new URL('../../public/', import.meta.url)));
+const AUTH_MODES = new Set(['off', 'signedin', 'signedout', 'nohold']);
 export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror']);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.json': 'application/json' };
@@ -39,14 +47,16 @@ function world(name) {
 }
 
 const blockingOf = (s) => !s.stale && (s.status === 'needs_permission' || s.status === 'needs_input');
-function stateJson(w) {
+// With sign-in faked, hosts carry the 1.2 `token` field (feng is still on the shared token).
+const withTokens = (hosts, mode) => (mode === 'off' ? hosts : hosts.map((h) => ({ ...h, token: h.host === 'feng' ? 'shared' : 'own' })));
+function stateJson(w, mode = 'off') {
   const open = w.sessions.filter((s) => s.status !== 'ended');
   return JSON.stringify({
     blocking: open.filter(blockingOf).length,
     yourTurn: open.filter((s) => !s.stale && s.status === 'done').length,
     working: open.filter((s) => !s.stale && s.status === 'working').length,
     sessions: w.sessions,
-    hosts: w.hosts,
+    hosts: withTokens(w.hosts, mode),
   });
 }
 
@@ -107,15 +117,19 @@ function scenarioOf(req) {
   const c = cookies(req).scenario;
   return SCENARIOS.has(c) ? c : DEFAULT_SCENARIO;
 }
+function authOf(req) {
+  const c = cookies(req).auth;
+  return AUTH_MODES.has(c) ? c : 'off';
+}
 function json(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
 }
 
-async function serveStatic(req, res, pathname) {
+async function serveStatic(req, res, pathname, root = DIST) {
   let rel = pathname === '/' ? '/index.html' : decodeURIComponent(pathname);
-  const file = normalize(join(DIST, rel));
-  if (!file.startsWith(DIST)) return json(res, 404, { error: 'not found' });
+  const file = normalize(join(root, rel));
+  if (!file.startsWith(root)) return json(res, 404, { error: 'not found' });
   try {
     const st = await stat(file);
     if (!st.isFile()) throw new Error('not a file');
@@ -142,6 +156,39 @@ async function serveStatic(req, res, pathname) {
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
+  const auth = authOf(req);
+  const setAuth = (mode) => res.setHeader('Set-Cookie', `auth=${mode}; Path=/; SameSite=Lax`);
+  if (url.searchParams.has('auth') && AUTH_MODES.has(url.searchParams.get('auth')) && !p.startsWith('/api/')) {
+    setAuth(url.searchParams.get('auth'));
+    req.headers.cookie = (req.headers.cookie || '') + `; auth=${url.searchParams.get('auth')}`;
+  }
+  const mode = authOf(req);
+
+  if (p === '/auth/login') {
+    // A fake sign-in: signs in (except "nohold"), then back to `return`.
+    let back = url.searchParams.get('return') || '/';
+    if (!back.startsWith('/') || back.startsWith('//') || back.includes('\\')) back = '/';
+    // Drop the dev-only ?auth= from the way back, or it would undo the sign-in.
+    try {
+      const u = new URL(back, 'http://x');
+      u.searchParams.delete('auth');
+      back = u.pathname + u.search;
+    } catch {
+      back = '/';
+    }
+    if (mode !== 'nohold') setAuth('signedin');
+    res.writeHead(302, { Location: back, 'Cache-Control': 'no-store', ...(res.getHeader('Set-Cookie') ? { 'Set-Cookie': res.getHeader('Set-Cookie') } : {}) });
+    return res.end();
+  }
+  if (p === '/auth/logout' && req.method === 'POST') {
+    if (req.headers['x-bridge-action'] !== 'logout') return json(res, 403, { error: 'missing X-Bridge-Action' });
+    setAuth('signedout');
+    return json(res, 200, { ok: true, redirect: '/auth/signed-out' });
+  }
+  if (p === '/auth/signed-out') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Security-Policy': CSP });
+    return res.end('Signed out (mock). Open /auth/login to sign in.\n');
+  }
 
   if (p === '/' && (url.searchParams.has('scenario') || url.searchParams.has('freeze'))) {
     const sc = url.searchParams.get('scenario');
@@ -150,7 +197,7 @@ const server = createServer(async (req, res) => {
     const w = world(sc && SCENARIOS.has(sc) ? sc : scenarioOf(req));
     if (url.searchParams.has('freeze')) w.frozen = url.searchParams.get('freeze') !== '0';
     if (url.searchParams.has('reset')) worlds.delete(w.name);
-    if (set.length) res.setHeader('Set-Cookie', set);
+    if (set.length) res.setHeader('Set-Cookie', [...[res.getHeader('Set-Cookie') ?? []].flat(), ...set]);
   }
 
   if (p === '/__dev/offline' && req.method === 'POST') {
@@ -160,10 +207,13 @@ const server = createServer(async (req, res) => {
   }
 
   if (p.startsWith('/api/')) {
+    if (p === '/api/me' && (mode === 'off')) return json(res, 200, { auth: 'none' });
+    if (mode === 'signedout' || mode === 'nohold') return json(res, 401, { error: 'unauthorized', login: '/auth/login' });
+    if (p === '/api/me') return json(res, 200, { auth: 'oidc', user: { name: 'Joe Vaughan', username: 'joe', email: 'joe@example.com' }, expires_at: new Date(Date.now() + 864e5).toISOString() });
     const w = world(scenarioOf(req));
     if (p === '/api/registry' && req.method === 'GET') return json(res, 200, w.registry);
     if (p === '/api/sessions' && req.method === 'GET') return json(res, 200, { sessions: w.sessions });
-    if (p === '/api/hosts' && req.method === 'GET') return json(res, 200, { hosts: w.hosts });
+    if (p === '/api/hosts' && req.method === 'GET') return json(res, 200, { hosts: withTokens(w.hosts, mode) });
     if (p === '/api/timeline' && req.method === 'GET') {
       const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
       const before = Number(url.searchParams.get('before')) || Infinity;
@@ -176,7 +226,7 @@ const server = createServer(async (req, res) => {
         return res.end();
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-      res.write(`event: state\ndata: ${stateJson(w)}\n\n`);
+      res.write(`event: state\ndata: ${stateJson(w, mode)}\n\n`);
       w.clients.add(res);
       const hb = setInterval(() => res.write(': hb\n\n'), 20000);
       req.on('close', () => {
@@ -199,9 +249,12 @@ const server = createServer(async (req, res) => {
     return json(res, 404, { error: 'not found' });
   }
 
-  if (p === '/list/' || p.startsWith('/list/')) {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Security-Policy': CSP });
-    return res.end('The Phase 0 list page is served here by the real hub.\n');
+  if (p === '/list' || p.startsWith('/list/')) {
+    if (p === '/list') {
+      res.writeHead(302, { Location: '/list/' });
+      return res.end();
+    }
+    return serveStatic(req, res, p === '/list/' ? '/' : p.slice(5), PUBLIC);
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
   return serveStatic(req, res, p);

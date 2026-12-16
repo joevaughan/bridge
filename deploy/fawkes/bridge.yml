@@ -10,6 +10,20 @@
 #   REGISTRY_TOKEN  optional: fine-grained GitHub token, read-only Contents on
 #                 that one repo. With both empty the hub runs without a
 #                 registry and every session shows as Unsorted.
+#
+# Sign-in (docs/PHASE1.md, increment 1.2; steps in docs/RUNBOOK-signin.md).
+# All optional; with OIDC_ISSUER empty the hub behaves exactly as in 1.1.
+#   OIDC_ISSUER     Authentik issuer, https://authentik.8ty20.net/application/o/<slug>/
+#                 Setting it turns sign-in on; then the next four are required
+#                 (one of the two allow-lists), else pages and /api answer 503.
+#                 Rollback: empty OIDC_ISSUER and redeploy.
+#   PUBLIC_URL      https://bridge.8ty20.net (no path, no trailing slash)
+#   OIDC_CLIENT_ID / OIDC_CLIENT_SECRET  the Authentik provider's client
+#   OIDC_ALLOWED_USERS   comma-separated usernames or verified emails
+#   OIDC_ALLOWED_GROUPS  optional, comma-separated Authentik group names
+#   BRIDGE_HOST_TOKENS   optional, fyre=<token>,pyra=<token>,feng=<token>
+#                 (each token at least 24 characters); each host's hooks send
+#                 their own token. BRIDGE_TOKEN stays accepted while set.
 services:
   bridge:
     image: ghcr.io/joevaughan/bridge-hub:latest
@@ -20,8 +34,17 @@ services:
     volumes:
       - /home/joev/sites/bridge/data:/data
     environment:
-      - BRIDGE_TOKEN=${BRIDGE_TOKEN:?set BRIDGE_TOKEN in the Arcane project environment}
+      - BRIDGE_TOKEN=${BRIDGE_TOKEN:-}
+      # Never accept hook events without a token, whichever of the two is set.
+      - BRIDGE_REQUIRE_TOKEN=1
       - REGISTRY_REPO=${REGISTRY_REPO:-}
       - REGISTRY_TOKEN=${REGISTRY_TOKEN:-}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - OIDC_ALLOWED_USERS=${OIDC_ALLOWED_USERS:-}
+      - OIDC_ALLOWED_GROUPS=${OIDC_ALLOWED_GROUPS:-}
+      - BRIDGE_HOST_TOKENS=${BRIDGE_HOST_TOKENS:-}
       - TZ=Europe/London
     restart: always

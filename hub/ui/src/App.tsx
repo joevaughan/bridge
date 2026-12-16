@@ -4,12 +4,14 @@ import { BridgeMap } from './BridgeMap';
 import { NeedsCard, TurnCard, WorkRow } from './Panel';
 import { cardDomId, clock, fmtElapsed, hostDots, lanes, ribbonItems, ribbonPhrase } from './model';
 import { projectColour } from './colour';
-import type { TimelineItem } from './types';
+import type { HostSeen, TimelineItem } from './types';
+import { SignInFailed, UserChip, useAccount } from './account';
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
 export function App() {
   const hub = useHub();
+  const acct = useAccount();
   const [now, setNow] = useState(() => Date.now());
   const [hoverId, setHoverId] = useState<string | null>(null);
 
@@ -65,7 +67,11 @@ export function App() {
   };
 
   const common = { now, hoverId, onHover: setHoverId };
-  const hosts = hostDots(hub.hosts, hub.sessions, now);
+  const hosts = hostDots(
+    hub.hosts.map((h) => ({ ...h, token: h.token ?? (hub.hostTokens[h.host] as HostSeen['token']) })),
+    hub.sessions,
+    now,
+  );
   const reg = hub.registry;
   const noRegistry = reg !== null && (reg.source === null || reg.projects.length === 0) ;
   const regNote = !reg
@@ -80,6 +86,8 @@ export function App() {
   const regWarning = reg && !noRegistry && reg.error ? reg.error : '';
   const nWorkspaces = reg?.workspaces.length ?? 0;
   const allClear = hub.got && L.counts.blocking === 0 && L.counts.yourTurn === 0;
+
+  if (acct.failed) return <SignInFailed />;
 
   return (
     <div class={'app' + (offline ? ' is-offline' : '')}>
@@ -137,6 +145,7 @@ export function App() {
           <i class="led" aria-hidden="true" />
           <span>{!hub.got && !hub.connected ? 'connecting' : hub.connected ? 'live' : 'disconnected · data ' + fmtElapsed(now - hub.lastAt) + ' old'}</span>
         </div>
+        {acct.name && <UserChip name={acct.name} username={acct.username} />}
         <a class="listlink" href="/list/">
           Plain list
         </a>

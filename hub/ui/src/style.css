@@ -92,6 +92,25 @@ button { font: inherit; color: inherit; }
 }
 .listlink:hover { color: var(--text); border-color: #3A4A85; }
 
+.me { display: flex; align-items: center; gap: 10px; min-width: 0; }
+@media (max-width: 1400px) { .top:has(.me) { column-gap: 12px; } }
+.mename { font: 12px var(--font-mono); color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 18ch; }
+.signout {
+  min-height: 34px; padding: 0 2px; cursor: pointer; background: none; border: 0;
+  font: 12px var(--font-mono); color: var(--muted); text-decoration: underline; text-decoration-color: var(--line);
+  text-underline-offset: 4px; white-space: nowrap;
+}
+.signout:hover:not(:disabled) { color: var(--text); text-decoration-color: #3A4A85; }
+.signout:disabled { opacity: .6; cursor: default; }
+
+.signin-failed { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.sf-card {
+  max-width: 460px; padding: 28px 28px 26px; border: 1px solid var(--line); border-radius: 14px;
+  background: var(--panel); display: flex; flex-direction: column; align-items: flex-start; gap: 14px;
+}
+.sf-card h1 { margin: 0; font: 700 22px/1.2 var(--font-head); letter-spacing: .01em; }
+.sf-card p { margin: 0; color: var(--text2); font-size: 14px; line-height: 1.55; }
+
 .banner {
   margin: 12px 24px 0; padding: 10px 14px; border-radius: 10px;
   border: 1px solid #7F1D1D; background: #2A1215; color: #FECACA; font-size: 14px;
@@ -279,7 +298,10 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
   .hosts { order: 5; width: 100%; }
   .grow { display: none; }
   .conn { order: 6; }
-  .listlink { order: 7; margin-left: auto; min-height: 30px; }
+  .me { order: 7; margin-left: auto; }
+  .signout { min-height: 30px; }
+  .listlink { order: 8; margin-left: auto; min-height: 30px; }
+  .me + .listlink { margin-left: 0; }
   .side { padding: 14px 14px 20px; }
   .keys { display: none; }
   .headline { font-size: 19px; }

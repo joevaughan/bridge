@@ -321,6 +321,8 @@ the README which library and why.
 - With `BRIDGE_HOST_TOKENS` unset and `BRIDGE_TOKEN` unset, intake stays open
   as in Phase 0 (development only; log a warning at start when sign-in mode is
   on and intake is open).
+- `BRIDGE_REQUIRE_TOKEN=1` (set by the fawkes stack file) closes that door:
+  with no token configured every event is refused with `401`.
 - All comparisons are constant-time over digests.
 
 ## 8. What each route needs when sign-in mode is on

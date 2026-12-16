@@ -25,6 +25,8 @@ src/
   App.tsx         header, layout, ribbon, keyboard (j / k / c)
   BridgeMap.tsx   the SVG map: clusters, nodes, tethers, YOU beacon
   Panel.tsx       Needs you / Your turn cards, Working rows
+  auth.ts         sign-in: login URL, redirect loop guard, /api/me reading (pure, tested) and browser glue
+  account.tsx     user chip with Sign out, and the "Sign-in did not hold" panel
   controls.tsx    copy hint (with plain-http fallback) and two-click dismiss
   hub.ts          GET /api/registry, /api/timeline, SSE /api/events, reconnect
   layout.ts       pure map geometry: mapLayout(projectCount), nodeLayout, tetherPath
@@ -49,6 +51,8 @@ open 'http://localhost:8790/?scenario=rich'
 curl -X POST 'localhost:8790/__dev/offline?on=1'   # drop the event stream (on=0 to restore)
 PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers python3 dev/shoot.py   # screenshots to /tmp/bridge-ui-shots
 ```
+
+Fake sign-in (PHASE1.md 1.2): `/?auth=off|signedin|signedout|nohold` (remembered in a cookie). `shoot.py` also checks it and writes screenshots to `/tmp/bridge-ui-shots-12/`.
 
 `shoot.py` exits non-zero on any console error, page error, external request
 or CSP violation.
