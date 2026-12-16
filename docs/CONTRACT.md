@@ -248,3 +248,28 @@ When enabled, the shell follows `GET <url>/api/events` and:
 - Own images are published as `ghcr.io/joevaughan/<image>:<tag>`.
 - fawkes ports already taken: 53, 80, 443, 1337, 3080, 3443, 3552, 8000.
 - Hub address for clients: `http://fawkes.8ty20.net:8700`.
+
+## 5. Node policy
+
+**Node 26 LTS, at the latest security release, everywhere the Bridge runs Node.**
+As of 9 December 2026 that is **26.15.0**.
+
+| Where Node runs | How the version is set | How it stays current |
+| --- | --- | --- |
+| Hub image (fawkes) | `FROM node:26-slim` in `hub/Dockerfile` | The image workflow rebuilds daily with a fresh base; Arcane auto-updates the container |
+| CI | `actions/setup-node` with `node-version: 26` and `check-latest: true` | Resolved at every run |
+| Host agents (Phase 1: fyre, pyra, feng) | The host's own Node 26 | The agent reports its Node version to the hub on connect; the hub shows it per host and flags any host below the floor |
+
+Rules:
+
+- **The floor** is `engines.node` in `hub/package.json` (and in every later
+  package), enforced by `engine-strict=true` in `.npmrc`: `npm ci` refuses an
+  older Node, in CI, in the Docker build and on a host. Raise the floor to the
+  new release whenever Node publishes a security release for 26.x.
+- **The daily check** in the image workflow fails while the published image
+  is behind the newest 26.x. That means the `node:26-slim` base has not caught
+  up with a release yet; the job passes by itself once it has.
+- **agent-shell is the exception.** It runs on the Node that Electron embeds,
+  which follows Electron's releases, not this policy. Keeping it patched means
+  keeping Electron current. The system Node on fyre is only used to build it.
+- The hooks use Python, not Node, so Phase 0 runs no Node on fyre, pyra or feng.

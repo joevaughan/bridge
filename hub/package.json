@@ -5,7 +5,7 @@
   "description": "The Bridge hub: collects Claude Code hook events and serves the waiting page",
   "type": "commonjs",
   "engines": {
-    "node": ">=26"
+    "node": ">=26.15.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
