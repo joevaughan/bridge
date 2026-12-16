@@ -6,8 +6,10 @@ independent parts:
 - **Part A — agent-shell:** the tray badge and the notification.
 - **Part B — hooks:** make Claude Code sessions started on fyre report to the hub.
 
-Neither part can harm a session if the hub is not up yet: the shell shows
-"Bridge unreachable" and the hooks time out quietly. For the checks at the
+Neither part can block or break a session if the hub is not up yet: the
+shell shows "Bridge unreachable" and the hooks fail quietly. At worst each
+hooked event waits its 1–2 s timeout while fawkes is powered off (a refused
+connection fails at once). For the checks at the
 end of each part to pass, finish `docs/RUNBOOK-fawkes.md` first.
 
 Paths used below:
@@ -23,7 +25,7 @@ Paths used below:
 ## Part A — agent-shell badge
 
 The change is on the branch `bridge-phase0` of `joevaughan/agent-core`
-(one commit on top of `main`; pull request open on GitHub).
+(one commit, `b35af8d`, on top of `main`; pushed, no pull request yet).
 
 ### A1. Get the code (PowerShell, in `C:\Users\joev.8TY20\my-agent`)
 
@@ -34,8 +36,9 @@ git fetch origin
 git switch bridge-phase0          # try the branch as it is
 ```
 
-To make it permanent, merge the pull request on GitHub, then
-`git switch main; git pull`.
+To make it permanent, open a pull request from `bridge-phase0` and merge
+it on GitHub (`gh pr create -R joevaughan/agent-core --head bridge-phase0`),
+then `git switch main; git pull`.
 
 Files the branch adds or changes, all under `agent-shell\`: `bridge.js`
 (new), `main.js`, `build\make-icon.py`, `build\icon.badge.png`,
@@ -53,8 +56,8 @@ npm test                          # expect 18 passing
 ### A3. Turn it on (edit one file)
 
 - **File:** `C:\Users\joev.8TY20\my-agent\agent-shell\profiles\sara.json`
-- **Where in the file:** at the top level of the JSON object, for example
-  directly after the `"ui": { … }` block. Add:
+- **Where in the file:** at the top level of the JSON object, directly after
+  the `"_ui_note": …` line (so the `ui` block keeps its note next to it). Add:
 
 ```json
 "bridge": {
@@ -64,7 +67,9 @@ npm test                          # expect 18 passing
 },
 ```
 
-`token` stays `null` unless the hub is given a `BRIDGE_READ_TOKEN`.
+The trailing comma is right there because more keys follow; if you put the
+block last in the object instead, drop it (and add a comma after the key
+before it). `token` stays `null` unless the hub is given a `BRIDGE_READ_TOKEN`.
 The key is read once at launch, so restart the shell after changing it.
 
 ### A4. Try it from source, then build (same folder)
@@ -88,7 +93,15 @@ With the hub up and nothing waiting: the tray tooltip reads
 `Sara — all clear`, and the first tray-menu item is a greyed
 `Bridge: all clear`. The log
 `C:\Users\joev.8TY20\my-agent\agent-shell\runtime\logs\supervisor.log`
-has a line `[bridge] connected to …`.
+has a line `[bridge] connected to …` (the file is created on the first
+write, so it may not exist before this run).
+
+Check the badge files were packed into the installed app:
+
+```powershell
+cd "$env:LOCALAPPDATA\Programs\Agent Shell\resources"
+npx asar list app.asar | findstr icon   # expect \build\icon.badge.ico, \build\icon.badge.png, \build\icon.overlay.png
+```
 
 The full 15-step checklist (toast on a new prompt, overlay on the taskbar
 button, behaviour during a hub outage, close-to-tray) is in
@@ -106,6 +119,16 @@ Set `"enabled": false` in `sara.json` and restart the shell; or
 
 ### B1. Get this repo (PowerShell)
 
+If `E:\src\joev\bridge` already exists, update it:
+
+```powershell
+cd E:\src\joev\bridge
+git pull
+cd hooks
+```
+
+Otherwise clone it:
+
 ```powershell
 git clone https://github.com/joevaughan/bridge E:\src\joev\bridge
 cd E:\src\joev\bridge\hooks
@@ -114,9 +137,12 @@ cd E:\src\joev\bridge\hooks
 ### B2. Store the token (PowerShell)
 
 The token is the contents of `/home/joev/sites/bridge/token` on fawkes.
+Copy it over ssh so it never appears on the command line (and so never in
+PSReadLine's history):
 
 ```powershell
-Set-Content -NoNewline $HOME\.bridge-token '<TOKEN>'
+ssh joev@fawkes.8ty20.net cat /home/joev/sites/bridge/token | Set-Content -NoNewline $HOME\.bridge-token
+(Get-Item $HOME\.bridge-token).Length   # expect 48 (24 random bytes as hex)
 ```
 
 ### B3. Install (PowerShell, in `E:\src\joev\bridge\hooks`)
@@ -128,8 +154,11 @@ Set-Content -NoNewline $HOME\.bridge-token '<TOKEN>'
 ```
 
 - **File changed:** `C:\Users\joev.8TY20\.claude\settings.json` — eleven
-  entries are added under its `hooks` key; nothing else is altered. The
-  dry run prints the exact diff first.
+  entries are added under its `hooks` key. No other setting changes, but the
+  whole file is rewritten with 2-space indentation, and if
+  `allowedHttpHookUrls` / `httpHookAllowedEnvVars` exist the hub URL and
+  `BRIDGE_LABEL` are added to them (neither exists on fyre today). The dry
+  run prints the exact diff first.
 - **Backup:** `settings.json.bridge-backup-<date>-<time>` in the same folder.
 - If PowerShell blocks the script:
   `powershell -ExecutionPolicy Bypass -File .\install.ps1 …`, or call
@@ -143,7 +172,9 @@ not be run in the build workspace. If `install.ps1` misbehaves, the
 ### B4. Start labelled sessions
 
 Sessions already running pick the hooks up without a restart, and appear on
-the page named after their working folder. To give a session a
+the page named after their working folder. They show up at their next
+prompt or tool call, not straight away, because there is no `SessionStart`
+hook. To give a session a
 `project/role` name, start it with:
 
 ```powershell
@@ -156,8 +187,11 @@ Project and role must be lower-case letters, digits and hyphens.
 
 ### B5. Check
 
-In a session on fyre, ask for something that needs a permission and leave
-the prompt unanswered. Within a few seconds
+Claude Code on fyre runs in auto mode (`permissions.defaultMode: "auto"`),
+so most actions do not stop for a permission prompt. To make a session
+wait, ask it: "Before you do anything else, ask me a multiple-choice
+question with AskUserQuestion." Leave the question unanswered. Within a
+few seconds
 `http://fawkes.8ty20.net:8700/` shows an amber card for it, and (with
 Part A done) the shell raises one notification.
 
@@ -166,4 +200,5 @@ Part A done) the shell raises one notification.
 ```powershell
 cd E:\src\joev\bridge\hooks
 .\install.ps1 uninstall
+Remove-Item $HOME\.bridge-token
 ```

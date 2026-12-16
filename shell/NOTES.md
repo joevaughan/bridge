@@ -1,6 +1,6 @@
 # agent-shell: Bridge Phase 0 notes
 
-Branch `bridge-phase0` in `/home/claude/agent-core`, one local commit (`b35af8d`) on top of `main` (`0eea6e4`). Nothing has been pushed.
+Branch `bridge-phase0` of `joevaughan/agent-core`, one commit (`b35af8d`) on top of `main` (`0eea6e4`). Pushed to GitHub; no pull request yet.
 `agent-shell-bridge.patch` is `git diff --binary main...bridge-phase0`. I applied it to a fresh clone of `main`, the PNG/ICO bytes came out identical, and the tests pass there.
 
 ## What changed, file by file

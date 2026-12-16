@@ -66,7 +66,7 @@ reformatted on first install (the backup keeps the original).
 Run on fyre, in the repo checkout (`hooks\` directory):
 
 ```powershell
-Set-Content -NoNewline $HOME\.bridge-token '<TOKEN>'
+ssh joev@fawkes.8ty20.net cat /home/joev/sites/bridge/token | Set-Content -NoNewline $HOME\.bridge-token
 .\install.ps1 install --host fyre --url http://fawkes.8ty20.net:8700 --token-file $HOME\.bridge-token --dry-run
 .\install.ps1 install --host fyre --url http://fawkes.8ty20.net:8700 --token-file $HOME\.bridge-token
 .\install.ps1 status

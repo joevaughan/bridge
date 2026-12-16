@@ -27,12 +27,13 @@ $oldTitle = $Host.UI.RawUI.WindowTitle
 try {
     $env:BRIDGE_LABEL = $label
     $Host.UI.RawUI.WindowTitle = $label
-    Set-Location -LiteralPath $Directory
+    Push-Location -LiteralPath $Directory
     if ($null -eq $ClaudeArgs) { $ClaudeArgs = @() }
     & claude @ClaudeArgs
     exit $LASTEXITCODE
 }
 finally {
+    Pop-Location
     $env:BRIDGE_LABEL = $oldLabel
     $Host.UI.RawUI.WindowTitle = $oldTitle
 }
