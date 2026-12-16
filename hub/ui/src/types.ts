@@ -36,6 +36,27 @@ export interface Session {
   workspace_name: string | null;
   colour: string | null;
   slot: number | null;
+  // Phase 1.3 (PHASE1.md 12): only present when a host agent is connected to the hub.
+  /** The tmux session the hub can open for this session, or null. */
+  terminal?: TerminalRef | null;
+  /** The hub can read this session's transcript through the host's agent. */
+  transcript?: boolean;
+}
+
+export interface TerminalRef {
+  host: string;
+  tmux: string;
+}
+
+/** `/api/hosts[].agent` (1.3); absent until an agent has ever connected for that host. */
+export interface HostAgent {
+  connected: boolean;
+  since?: string;
+  version?: string;
+  node?: string;
+  tmux?: string | null;
+  claude?: string | null;
+  caps?: string[];
 }
 
 export interface HostSeen {
@@ -44,6 +65,8 @@ export interface HostSeen {
   last_kind: 'event' | 'ping';
   /** How its latest event was authenticated (1.2); absent on an older hub. */
   token?: 'own' | 'shared' | 'none';
+  /** The host agent, from /api/hosts (1.3); absent on older hubs and for hosts never seen by an agent. */
+  agent?: HostAgent;
 }
 
 export interface StateEvent {

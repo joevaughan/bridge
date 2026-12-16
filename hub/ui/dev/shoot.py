@@ -12,6 +12,13 @@ state, sign out, and the same redirect on the plain /list/ page. Those screensho
 
 Writes <scenario>-<width>.png for each scenario and width, plus a few states
 (offline, hover link, reduced motion) to outdir (default /tmp/bridge-ui-shots).
+
+Increment 1.3 (docs/PHASE1.md 13): the Terminal / Transcript buttons, the terminal drawer
+(watching, with the keys, refused, idle drop, exit and Reconnect, Esc rules, keystrokes sent
+only with the keys, checked against what the mock hub received) and the transcript drawer
+(paging, following, agent offline, untrusted text) go to /tmp/bridge-ui-shots-13/
+(override with env SHOTS_13). Headless Chromium draws WebGL in software and logs
+"GL Driver Message ... GPU stall due to ReadPixels" warnings: those are ignored.
 """
 import json
 import os
@@ -26,6 +33,7 @@ from playwright.sync_api import sync_playwright
 BASE = 'http://localhost:8790'
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else '/tmp/bridge-ui-shots')
 OUT_AUTH = Path(os.environ.get('SHOTS_AUTH', '/tmp/bridge-ui-shots-12'))
+OUT_13 = Path(os.environ.get('SHOTS_13', '/tmp/bridge-ui-shots-13'))
 SCENARIOS = ['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror']
 SIZES = [(1600, 1000), (1280, 800), (400, 900)]
 
@@ -37,17 +45,23 @@ def post(path):
     urllib.request.urlopen(req).read()
 
 
-def watch(page, tag, auth=False):
-    """auth=True: 401 answers and requests cut off by the redirect are expected."""
+def watch(page, tag, auth=False, allow=()):
+    """auth=True: 401 answers and requests cut off by the redirect are expected.
+    allow: substrings of console messages that are expected in this check."""
     def on_console(msg):
         if auth and '401' in msg.text:
+            return
+        if 'GL Driver Message' in msg.text:  # software WebGL in headless Chromium
+            return
+        if any(a in msg.text for a in allow):
             return
         if msg.type in ('error', 'warning'):
             problems.append(f'[{tag}] console {msg.type}: {msg.text}')
     page.on('console', on_console)
     page.on('pageerror', lambda e: problems.append(f'[{tag}] pageerror: {e}'))
+    # A transcript request still in flight when its drawer closes is aborted on purpose.
     page.on('requestfailed', lambda r: problems.append(f'[{tag}] request failed: {r.url} {r.failure}')
-            if '/api/events' not in r.url and not (auth and 'ERR_ABORTED' in str(r.failure)) else None)
+            if '/api/events' not in r.url and not ((auth or '/transcript' in r.url) and 'ERR_ABORTED' in str(r.failure)) else None)
     page.on('request', lambda r: problems.append(f'[{tag}] external request: {r.url}')
             if not r.url.startswith(BASE) else None)
     # Init scripts run outside the page's CSP; this records violations the page triggers.
@@ -173,11 +187,358 @@ def auth_checks(browser):
     ctx.close()
 
 
+# ---- increment 1.3: terminal and transcript drawers ----------------------------------
+
+def get_json(path):
+    return json.loads(urllib.request.urlopen(BASE + path).read())
+
+
+def term_frames(kind=None):
+    f = get_json('/__dev/term-log')['frames']
+    return [x for x in f if kind is None or x['t'] == kind]
+
+
+def open_page(browser, tag, w=1600, h=1000, allow=()):
+    ctx = browser.new_context(viewport={'width': w, 'height': h}, device_scale_factor=1)
+    page = ctx.new_page()
+    watch(page, tag, allow=allow)
+    chunks = []
+    page.on('request', lambda r: chunks.append(r.url) if '/assets/xtermView' in r.url else None)
+    sockets = []
+    page.on('websocket', lambda ws: sockets.append(ws.url))
+    page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=signedin')
+    settle(page)
+    return ctx, page, chunks, sockets
+
+
+def until(page, expr, timeout=8000):
+    """Poll a JS expression from Python: wait_for_function evaluates inside the page, which the
+    CSP (no 'unsafe-eval') blocks once it has to poll."""
+    end = time.time() + timeout / 1000
+    while time.time() < end:
+        if page.evaluate(expr):
+            return
+        page.wait_for_timeout(100)
+    raise AssertionError(f'timed out waiting for: {expr}')
+
+
+def eventually(fn, timeout=5000):
+    """Retry a Python check against the mock hub's log until it holds."""
+    end = time.time() + timeout / 1000
+    while True:
+        try:
+            return fn()
+        except AssertionError:
+            if time.time() > end:
+                raise
+            time.sleep(0.1)
+
+
+def wait_phase(page, phase, timeout=8000):
+    page.wait_for_selector(f'.drawer .mode[data-phase="{phase}"]', timeout=timeout)
+
+
+def shot13(page, name):
+    page.wait_for_timeout(350)  # let the drawer's slide-in finish
+    page.screenshot(path=str(OUT_13 / name))
+
+
+def term_checks(browser):
+    OUT_13.mkdir(parents=True, exist_ok=True)
+    post('/__dev/term?reset=1')
+
+    # Sign-in off (older hub, or no agent): no new controls, no agent words, nothing loaded.
+    ctx = browser.new_context(viewport={'width': 1600, 'height': 1000})
+    page = ctx.new_page()
+    watch(page, 'nodrawer-off')
+    page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=off')
+    settle(page)
+    assert page.locator('button[data-open]').count() == 0, 'Terminal/Transcript shown without an agent'
+    assert page.locator('#s-tintean-lead button[data-copy]').count() == 1, 'copy hint gone without an agent'
+    assert 'agent' not in page.eval_on_selector('.hosts li:has(.hn:text-is("pyra"))', 'e => e.title'), 'agent words without agent data'
+    check_csp(page, 'nodrawer-off')
+    ctx.close()
+
+    # 1. Cards and rows with the new buttons; the xterm chunk is not loaded for the first paint.
+    ctx, page, chunks, sockets = open_page(browser, 'cards')
+    assert not chunks, f'xterm loaded before any terminal was opened: {chunks}'
+    assert page.locator('#s-tintean-lead button[data-open="terminal"]').count() == 1
+    assert page.locator('#s-tintean-lead button[data-copy]').count() == 0, 'copy hint still shown beside Terminal'
+    assert page.locator('#s-sparks-producer button[data-open="transcript"]').count() == 1
+    assert page.locator('#s-sparks-producer button[data-copy]').count() == 1, 'transcript-only card lost its copy hint'
+    assert page.locator('#s-back-writer button[data-open]').count() == 0, 'fyre card grew buttons'
+    assert page.locator('#s-songs-arranger .racts button[data-open]').count() == 2, 'working row lacks compact buttons'
+    assert page.locator('#s-lattice-lead .racts').count() == 0, 'row without either changed'
+    pyra = page.eval_on_selector('.hosts li:has(.hn:text-is("pyra"))', 'e => e.title')
+    fyre = page.eval_on_selector('.hosts li:has(.hn:text-is("fyre"))', 'e => e.title')
+    assert 'agent connected · v0.1.0' in pyra, f'pyra tooltip: {pyra}'
+    assert fyre.endswith('no agent'), f'fyre tooltip: {fyre}'
+    page.screenshot(path=str(OUT_13 / 'cards-1600.png'))
+    page.locator('.lane-working').screenshot(path=str(OUT_13 / 'working-rows-1600.png'))
+
+    # 2. T on the focused card opens its terminal, watching; same-origin WebSocket under the CSP.
+    post('/__dev/term?reset=1')
+    page.focus('#s-tintean-lead')
+    page.keyboard.press('t')
+    wait_phase(page, 'watching')
+    assert chunks, 'xterm chunk not loaded on open'
+    assert sockets == [BASE.replace('http', 'ws') + '/api/terminal'], f'sockets: {sockets}'
+    assert page.evaluate('document.activeElement.closest(".drawer") !== null'), 'focus did not move into the drawer'
+    assert page.locator('.drawer').count() == 1
+    assert page.inner_text('.dh-hint') == 'Watching. Take the keys to type.'
+    renderer = page.eval_on_selector('.tm-screen', 'e => e.dataset.renderer')
+    print(f'terminal renderer: {renderer}')
+    page.wait_for_timeout(1500)
+    # Keystrokes while watching go nowhere, even with the terminal itself focused.
+    page.click('.tm-screen')
+    page.keyboard.type('watching-secret')
+    page.keyboard.press('Enter')
+    page.wait_for_timeout(400)
+    assert term_frames('input') == [], f'input sent while watching: {term_frames("input")}'
+    assert page.locator('.drawer').count() == 1, 'Enter closed the drawer'
+    shot13(page, 'terminal-watching-1600.png')
+    # Esc while watching closes, and focus returns to the card's Terminal button.
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    assert page.evaluate('document.activeElement.matches("#s-tintean-lead button[data-open=terminal]")'), 'focus did not return to the button'
+    def closed():
+        assert any(f['t'] == 'close' for f in term_frames()), 'closing the drawer did not send close'
+    eventually(closed)
+    # J / K / C still work, and do nothing while a drawer is open (checked below).
+    check_csp(page, 'terminal-watching')
+
+    # 3. Take the keys: amber, typing goes through; Esc does not close.
+    post('/__dev/term?reset=1')
+    page.click('#s-tintean-lead button[data-open="terminal"]')
+    wait_phase(page, 'watching')
+    page.click('button.take')
+    wait_phase(page, 'keys')
+    assert page.locator('.drawer.has-keys').count() == 1
+    assert page.inner_text('.drawer .mode').strip().lower() == 'you have the keys'
+    page.keyboard.type('echo héllo')
+    page.keyboard.press('Enter')
+    page.keyboard.press('Escape')
+    def typed_all():
+        typed = ''.join(f['text'] for f in term_frames('input'))
+        assert typed == 'echo héllo\r\x1b', f'typed with the keys: {typed!r}'
+    eventually(typed_all)
+    page.wait_for_timeout(300)
+    assert page.locator('.drawer').count() == 1, 'Esc closed the drawer while holding the keys'
+    assert all(f['mode'] == 'keys' for f in term_frames('input'))
+    assert term_frames('keys') == [dict(term_frames('keys')[0], on=True)]
+    page.click('.dh')  # move focus off the terminal, keep the drawer
+    shot13(page, 'terminal-keys-1600.png')
+    page.locator('.drawer .dh').screenshot(path=str(OUT_13 / 'terminal-keys-header-1600.png'))
+    # Release: back to watching, and Esc closes again.
+    page.click('button.release')
+    wait_phase(page, 'watching')
+    def released():
+        assert term_frames('keys')[-1]['on'] is False, 'Release did not send keys off'
+    eventually(released)
+    # Focus goes to the drawer, not to "Take the keys" (a further space or Enter must not take them again).
+    assert page.evaluate('document.activeElement.matches(".drawer")'), 'focus not on the drawer after Release'
+    n = len(term_frames('input'))
+    page.click('.tm-screen')
+    page.keyboard.type('after-release')
+    page.wait_for_timeout(300)
+    assert len(term_frames('input')) == n, 'input sent after Release'
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    check_csp(page, 'terminal-keys')
+    ctx.close()
+
+    # 4. The hub drops back to watch when idle: the drawer follows and says why.
+    post('/__dev/term?reset=1&idle=1500')
+    ctx, page, _, _ = open_page(browser, 'idle')
+    page.click('#s-qs-editor button[data-open="terminal"]')
+    wait_phase(page, 'watching')
+    page.click('button.take')
+    wait_phase(page, 'keys')
+    wait_phase(page, 'watching', timeout=6000)
+    assert 'after 5 minutes without typing' in page.inner_text('.dh-hint'), page.inner_text('.dh-hint')
+    assert page.locator('.drawer.has-keys').count() == 0
+    check_csp(page, 'idle')
+    ctx.close()
+
+    # 5. The host refuses the keys.
+    post('/__dev/term?reset=1&refuse=1')
+    ctx, page, _, _ = open_page(browser, 'refused')
+    page.click('#s-qs-editor button[data-open="terminal"]')
+    wait_phase(page, 'watching')
+    page.click('button.take')
+    page.wait_for_selector('.dh-hint.refused', timeout=5000)
+    assert page.inner_text('.dh-hint') == 'This host does not allow typing.'
+    assert page.locator('button.take').count() == 0
+    page.keyboard.type('nope')
+    page.wait_for_timeout(300)
+    assert term_frames('input') == [], 'input sent after the host refused keys'
+    shot13(page, 'terminal-refused-1600.png')
+    # The real pane is resized on the host: the drawer follows and sends no resize back.
+    assert page.inner_text('.dfoot span').startswith('104 × 30'), page.inner_text('.dfoot span')
+    post('/__dev/term?size=80x24')
+    until(page, 'document.querySelector(".dfoot span").textContent.startsWith("80 × 24")', 4000)
+    assert term_frames('resize') == [], 'the drawer echoed a resize'
+    check_csp(page, 'refused')
+    ctx.close()
+
+    # 6. 1280 wide, watching; then the terminal ends: plain words and Reconnect.
+    post('/__dev/term?reset=1&exit=3')
+    ctx, page, _, _ = open_page(browser, 'exit', 1280, 800)
+    page.click('#s-tintean-lead button[data-open="terminal"]')
+    wait_phase(page, 'watching')
+    page.wait_for_timeout(1200)
+    shot13(page, 'terminal-watching-1280.png')
+    wait_phase(page, 'ended', timeout=8000)
+    assert 'The terminal ended: the tmux session ended.' in page.inner_text('.tm-over')
+    page.wait_for_timeout(400)
+    page.set_viewport_size({'width': 1600, 'height': 1000})
+    page.wait_for_timeout(400)
+    shot13(page, 'terminal-exit-1600.png')
+    post('/__dev/term?exit=0')
+    page.click('.tm-over button')
+    wait_phase(page, 'watching')
+    assert len(term_frames('open')) == 2, 'Reconnect did not open again'
+    check_csp(page, 'exit')
+    ctx.close()
+
+    # 7. Agent drops while a terminal is open; opening again says the agent is not connected.
+    post('/__dev/term?reset=1')
+    ctx, page, _, _ = open_page(browser, 'agentdrop')
+    page.click('#s-tintean-lead button[data-open="terminal"]')
+    wait_phase(page, 'watching')
+    post('/__dev/term?agent=0')
+    wait_phase(page, 'ended')
+    assert 'disconnected' in page.inner_text('.tm-over'), page.inner_text('.tm-over')
+    page.click('.tm-over button')
+    until(page, 'document.querySelector(".tm-over") && /not connected/.test(document.querySelector(".tm-over").textContent)', 5000)
+    post('/__dev/term?agent=1')
+    check_csp(page, 'agentdrop')
+    ctx.close()
+
+    # 8. Transcript: R opens it; newest at the bottom; text stays text; Load earlier; follows.
+    post('/__dev/term?reset=1')
+    ctx, page, chunks, _ = open_page(browser, 'transcript')
+    page.focus('#s-tintean-lead')
+    page.keyboard.press('r')
+    page.wait_for_selector('.tr-items .tr-item', timeout=8000)
+    page.wait_for_timeout(500)
+    assert not chunks, 'the transcript loaded xterm'
+    assert page.locator('.tr-list img, .tr-list b').count() == 0, 'transcript text was parsed as HTML'
+    assert page.locator('.tr-text:text("<img src=x onerror=alert(1)>")').count() >= 1, 'untrusted text not shown as text'
+    at_bottom = page.eval_on_selector('.tr-list', 'e => e.scrollHeight - e.scrollTop - e.clientHeight < 32')
+    assert at_bottom, 'transcript did not open at the newest item'
+    shot13(page, 'transcript-1600.png')
+    # Show more on a long assistant message.
+    page.locator('.tr-item.asst .linkish:text("show more")').last.click()
+    page.wait_for_timeout(200)
+    # Following: the session adds items; they appear within one poll while at the bottom.
+    keys_before = page.eval_on_selector_all('.tr-item', 'els => els.length')
+    post('/__dev/transcript-add?sid=tintean-lead&n=2')
+    until(page, f'document.querySelectorAll(".tr-item").length >= {keys_before + 2}', 7000)
+    # Load earlier: scroll to the top and page back; no duplicates.
+    page.eval_on_selector('.tr-list', 'e => e.scrollTop = 0')
+    page.wait_for_selector('.tr-earlier', timeout=3000)
+    n0 = page.eval_on_selector_all('.tr-item', 'els => els.length')
+    page.click('.tr-earlier')
+    until(page, f'document.querySelectorAll(".tr-item").length > {n0}', 5000)
+    page.wait_for_timeout(300)
+    assert page.locator('.dfoot .linkish').count() == 1, 'scrolled up but not paused'
+    shot13(page, 'transcript-earlier-1600.png')
+    # Esc closes; focus returns to the Transcript button.
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    assert page.evaluate('document.activeElement.matches("#s-tintean-lead button[data-open=transcript]")'), 'focus did not return to Transcript'
+    # Only one drawer at a time, and J/K do nothing while one is open.
+    page.click('#s-tintean-lead button[data-open="transcript"]')
+    page.wait_for_selector('.tr-item', timeout=8000)
+    page.keyboard.press('j')
+    page.keyboard.press('t')
+    page.wait_for_timeout(300)
+    assert page.locator('.drawer').count() == 1 and page.locator('.drawer-transcript').count() == 1, 'a second drawer opened'
+    page.keyboard.press('Escape')
+    check_csp(page, 'transcript')
+    ctx.close()
+
+    # 9. Transcript errors in plain words: the agent drops while following (503), and the
+    #    first load refused in each way the contract names (simulated with page.route).
+    post('/__dev/term?reset=1')
+    ctx, page, _, _ = open_page(browser, 'tr-errors', allow=('503', '403', '404', 'Failed to load resource'))
+    page.click('#s-qs-editor button[data-open="transcript"]')
+    page.wait_for_selector('.tr-item', timeout=8000)
+    post('/__dev/term?agent=0')
+    page.wait_for_selector('.dfoot .bad', timeout=8000)
+    assert 'The agent on pyra is not connected.' in page.inner_text('.dfoot .bad')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    post('/__dev/term?agent=1')
+    page.wait_for_selector('#s-qs-editor button[data-open="transcript"]', timeout=5000)
+    cases = [
+        (503, {'error': 'agent_offline'}, 'The agent on pyra is not connected.'),
+        (403, {'error': 'sign_in_required'}, 'Transcripts need sign-in, and sign-in is turned off on this hub.'),
+        (404, {'error': 'unknown session'}, 'The hub no longer knows this session.'),
+        (None, None, 'Could not reach the hub.'),
+    ]
+    page.click('#s-qs-editor button[data-open="transcript"]')
+    page.wait_for_selector('.tr-item', timeout=8000)
+    for k, (status, body, words) in enumerate(cases):
+        def handler(route, *_, status=status, body=body):
+            if status is None:
+                route.abort('aborted')
+            else:
+                route.fulfill(status=status, content_type='application/json', body=json.dumps(body))
+        page.route('**/api/sessions/*/transcript?limit=*', handler)
+        page.keyboard.press('Escape')
+        page.wait_for_selector('.drawer', state='detached', timeout=3000)
+        page.click('#s-qs-editor button[data-open="transcript"]')
+        page.wait_for_selector('.tr-msg.bad', timeout=8000)
+        got = page.inner_text('.tr-msg.bad p')
+        assert got == words, f'{status}: {got!r}'
+        if k == 0:
+            shot13(page, 'transcript-agent-offline-1600.png')
+        page.unroute('**/api/sessions/*/transcript?limit=*')
+    # Try again recovers once the hub answers.
+    page.click('.tr-msg.bad button')
+    page.wait_for_selector('.tr-item', timeout=8000)
+    check_csp(page, 'tr-errors')
+    ctx.close()
+
+    # 10. 400 px: the drawer is full width.
+    post('/__dev/term?reset=1')
+    ctx, page, _, _ = open_page(browser, 'drawer-400', 400, 860)
+    page.click('#s-tintean-lead button[data-open="terminal"]')
+    wait_phase(page, 'watching')
+    page.wait_for_timeout(1200)
+    width = page.eval_on_selector('.drawer', 'e => e.getBoundingClientRect().width')
+    assert width >= 399, f'drawer at 400 px is {width} px wide'
+    shot13(page, 'drawer-terminal-400.png')
+    page.click('button.take')
+    wait_phase(page, 'keys')
+    page.click('.dh')
+    shot13(page, 'drawer-terminal-keys-400.png')
+    page.click('button.release')
+    wait_phase(page, 'watching')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    page.click('#s-tintean-lead button[data-open="transcript"]')
+    page.wait_for_selector('.tr-item', timeout=8000)
+    page.wait_for_timeout(400)
+    shot13(page, 'drawer-transcript-400.png')
+    over = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    assert over <= 0, f'horizontal overflow {over}px at 400'
+    check_csp(page, 'drawer-400')
+    ctx.close()
+    post('/__dev/term?reset=1')
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     post('/__dev/offline?on=0')
     with sync_playwright() as p:
         browser = p.chromium.launch()
+        if os.environ.get('ONLY') == '13':  # just the 1.3 drawer checks
+            term_checks(browser)
+            browser.close()
+            return finish()
         for sc in SCENARIOS:
             for (w, h) in SIZES:
                 tag = f'{sc}-{w}'
@@ -261,11 +622,17 @@ def main():
         check_csp(page, 'live')
         ctx.close()
         auth_checks(browser)
+        term_checks(browser)
         browser.close()
+    finish()
+
+
+def finish():
 
     # 503 on /api/events while offline is expected to log a console error in Chromium.
     real = [x for x in problems if not ('[offline]' in x and ('503' in x or 'EventSource' in x or 'event-stream' in x or 'ERR_INCOMPLETE_CHUNKED_ENCODING' in x))]
-    print(json.dumps({'shots': sorted(f.name for f in OUT.glob('*.png')), 'auth_shots': sorted(f.name for f in OUT_AUTH.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
+    print(json.dumps({'shots': sorted(f.name for f in OUT.glob('*.png')), 'auth_shots': sorted(f.name for f in OUT_AUTH.glob('*.png')),
+                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
     if real:
         sys.exit(1)
 

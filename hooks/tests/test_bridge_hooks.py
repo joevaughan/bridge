@@ -582,9 +582,20 @@ class Status(Base):
         code, out = run("status", "--settings", str(self.path))
         self.assertIn("end-to-end: ok: hub accepted a test event (HTTP 200)", out)
         self.assertIn(str(self.poster), out)
+        self.assertTrue(out.rstrip().endswith("RESULT: OK. This host's events reach the hub."), out)
+        self.assertNotIn("failures", out)
+        # Old log lines are shown as history, above the verdict, never as "recent failures".
+        self.poster.with_name("post.log").write_text("2026-12-16T15:23:44Z Stop HTTP 401\n")
+        code, out = run("status", "--settings", str(self.path))
+        self.assertIn("earlier failures, from before the successful test below", out)
+        self.assertNotIn("recent failures", out)
+        self.assertLess(out.index("15:23:44Z"), out.index("end-to-end: ok"))
+        self.assertTrue(out.rstrip().endswith("RESULT: OK. This host's events reach the hub."), out)
+        self.poster.with_name("post.log").unlink()
         self.install(url=base, token="WRONG-TOKEN-1234")
         code, out = run("status", "--settings", str(self.path))
         self.assertIn("end-to-end: failed: HTTP 401 (token does not match", out)
+        self.assertTrue(out.rstrip().endswith("RESULT: PROBLEM. See the end-to-end and PROBLEM lines above."), out)
         self.assertNotIn("WRONG-TOKEN-1234", out)
 
     def test_missing_script_and_logged_failures_are_reported(self):

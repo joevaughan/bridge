@@ -1,11 +1,23 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useHub } from './hub';
 import { BridgeMap } from './BridgeMap';
-import { NeedsCard, TurnCard, WorkRow } from './Panel';
+import { NeedsCard, TurnCard, WorkRow, type OpenDrawer } from './Panel';
 import { cardDomId, clock, fmtElapsed, hostDots, lanes, ribbonItems, ribbonPhrase } from './model';
 import { projectColour } from './colour';
-import type { HostSeen, TimelineItem } from './types';
+import type { HostSeen, Session, TimelineItem } from './types';
 import { SignInFailed, UserChip, useAccount } from './account';
+import { cardAction, type DrawerKind } from './drawerkeys';
+import { TerminalDrawer } from './TerminalDrawer';
+import { TranscriptDrawer } from './TranscriptDrawer';
+
+interface DrawerState {
+  kind: DrawerKind;
+  sid: string;
+  /** The session as last seen, so the drawer survives the session leaving the list. */
+  last: Session;
+  /** The button that opened it: focus goes back there on close. */
+  from: HTMLElement | null;
+}
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
@@ -14,6 +26,9 @@ export function App() {
   const acct = useAccount();
   const [now, setNow] = useState(() => Date.now());
   const [hoverId, setHoverId] = useState<string | null>(null);
+  const [drawer, setDrawer] = useState<DrawerState | null>(null);
+  const drawerRef = useRef(drawer);
+  drawerRef.current = drawer;
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -29,14 +44,23 @@ export function App() {
     document.title = (n > 0 ? `(${n}) ` : '') + 'Bridge' + (offline ? ' (offline)' : '');
   }, [L.counts.blocking, offline]);
 
-  // j / k move focus through cards and rows; c copies the focused card's attach hint.
+  // j / k move focus through cards and rows; c copies the focused card's attach hint;
+  // t / r open the focused card's terminal / transcript. None of them while a drawer is open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const act = cardAction(e, !!drawerRef.current);
+      if (!act) return;
       const el = document.activeElement as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
-      const key = e.key.toLowerCase();
-      if (key === 'j' || key === 'k') {
+      const key = act === 'next' ? 'j' : act === 'prev' ? 'k' : act;
+      if (act === 'terminal' || act === 'transcript') {
+        const card = el?.closest<HTMLElement>('[data-nav]');
+        const btn = card?.querySelector<HTMLButtonElement>(`button[data-open="${act}"]`);
+        if (btn) {
+          btn.click();
+          e.preventDefault();
+        }
+      } else if (key === 'j' || key === 'k') {
         const items = [...document.querySelectorAll<HTMLElement>('[data-nav]')];
         if (!items.length) return;
         const cur = el?.closest<HTMLElement>('[data-nav]');
@@ -45,7 +69,7 @@ export function App() {
         items[i].focus({ preventScroll: true });
         items[i].scrollIntoView({ block: 'nearest', behavior: reducedMotion() ? 'auto' : 'smooth' });
         e.preventDefault();
-      } else if (key === 'c') {
+      } else if (act === 'copy') {
         const card = el?.closest<HTMLElement>('[data-nav]');
         const btn = card?.querySelector<HTMLButtonElement>('button[data-copy]');
         if (btn) {
@@ -66,11 +90,29 @@ export function App() {
     setHoverId(id);
   };
 
-  const common = { now, hoverId, onHover: setHoverId };
+  const openDrawer: OpenDrawer = (kind, s, from) => setDrawer({ kind, sid: s.id, last: s, from });
+  const closeDrawer = () => {
+    const d = drawerRef.current;
+    setDrawer(null);
+    if (!d) return;
+    // Back to the button that opened it, or the same button on the card's new element,
+    // or the card itself.
+    requestAnimationFrame(() => {
+      const card = document.getElementById(cardDomId(d.sid));
+      const target =
+        (d.from && d.from.isConnected ? d.from : null) ?? card?.querySelector<HTMLElement>(`button[data-open="${d.kind}"]`) ?? card;
+      target?.focus({ preventScroll: false });
+    });
+  };
+  const anyOpen = hub.sessions.some((x) => x.terminal || x.transcript);
+  const drawerSession = drawer ? (hub.sessions.find((x) => x.id === drawer.sid) ?? drawer.last) : null;
+
+  const common = { now, hoverId, onHover: setHoverId, onOpen: openDrawer };
   const hosts = hostDots(
     hub.hosts.map((h) => ({ ...h, token: h.token ?? (hub.hostTokens[h.host] as HostSeen['token']) })),
     hub.sessions,
     now,
+    hub.hostAgents,
   );
   const reg = hub.registry;
   const noRegistry = reg !== null && (reg.source === null || reg.projects.length === 0) ;
@@ -90,7 +132,7 @@ export function App() {
   if (acct.failed) return <SignInFailed />;
 
   return (
-    <div class={'app' + (offline ? ' is-offline' : '')}>
+    <div class={'app' + (offline ? ' is-offline' : '') + (drawer ? ' has-drawer' : '')}>
       <a class="skip" href="#needs">
         Skip to what needs you
       </a>
@@ -209,7 +251,7 @@ export function App() {
               <span class={'count' + (L.counts.blocking ? ' amber' : '')}>{L.counts.blocking}</span>
               <span class="grow" />
               <span class="keys" aria-hidden="true">
-                J K move · C copy
+                J K move · C copy{anyOpen ? ' · T terminal · R transcript' : ''}
               </span>
             </div>
             {!hub.got ? (
@@ -260,6 +302,8 @@ export function App() {
           )}
         </aside>
       </div>
+      {drawer && drawerSession && drawer.kind === 'terminal' && <TerminalDrawer key={'t:' + drawer.sid} s={drawerSession} onClose={closeDrawer} />}
+      {drawer && drawerSession && drawer.kind === 'transcript' && <TranscriptDrawer key={'r:' + drawer.sid} s={drawerSession} onClose={closeDrawer} />}
     </div>
   );
 }

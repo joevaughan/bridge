@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // A stand-in for the Bridge hub, for developing and reviewing the UI.
-// Node standard library only. Serves hub/ui/dist with the hub's exact CSP and
-// implements the read API of docs/CONTRACT.md 1.4 and docs/PHASE1.md 1.3 and 2.
+// Node standard library plus `ws` (a devDependency, for /api/terminal). Serves hub/ui/dist
+// with the hub's exact CSP and implements the read API of docs/CONTRACT.md 1.4 and
+// docs/PHASE1.md 1.3, 2 and 12 (the screen's side of increment 1.3).
 //
 //   node dev/mock-hub.mjs                     # http://localhost:8790, scenario "rich"
 //   PORT=8791 SCENARIO=allclear node dev/mock-hub.mjs
@@ -16,11 +17,30 @@
 // /list/ serves hub/public so the plain page can be tried too.
 // Dev-only endpoints: POST /__dev/offline?on=1|0 drops every event stream and refuses
 // new ones, to review the disconnected state.
+//
+// Increment 1.3 (only when signed in, as on the real hub): sessions on pyra and feng carry
+// `terminal` / `transcript`, /api/hosts carries `agent`, GET /api/sessions/<id>/transcript
+// serves a canned transcript (paging: newest page first, `after=`, `before=`), and the
+// WebSocket /api/terminal (subprotocol bridge-term.v1) is a pretend terminal: a coloured
+// snapshot, a line every second, echo only in keys mode, keys / resize / close honoured,
+// keys mode dropped after `idle` ms without input (default 5 min).
+//   POST /__dev/term?refuse=1|0     the host refuses keys (answers mode watch)
+//   POST /__dev/term?agent=0|1      the agents disconnect (503 agent_offline, open terminals exit)
+//   POST /__dev/term?exit=<s>       new terminals send `exit` after s seconds (0 = never)
+//   POST /__dev/term?idle=<ms>      keys-mode idle limit
+//   POST /__dev/term?size=<c>x<r>   open terminals get {"t":"size"} (the real pane was resized)
+//   POST /__dev/term?reset=1        all of the above back to defaults, logs cleared
+//   GET  /__dev/term-log            every frame the browser sent ({frames:[{ts,term,mode,t,…}]})
+//   POST /__dev/transcript-add?sid=<id>&n=<n>  append n transcript items
+//   HUB_LIKE=1 (environment): transcripts answer only found/items/next and ignore `before`,
+//   as the 1.3 hub does today (the agent itself sends more/first and honours before).
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
+import { agentFor, nextItem, page, snapshotFor, termFields, tickLine, transcriptFor } from './term-fixtures.mjs';
 
 const PORT = Number(process.env.PORT || 8790);
 const DEFAULT_SCENARIO = process.env.SCENARIO || 'rich';
@@ -34,6 +54,12 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 // ---- one world per scenario ---------------------------------------------------
 const worlds = new Map();
 let offline = false;
+const DEV_DEFAULT = { refuse: false, agentUp: true, exitAfter: 0, idleMs: 5 * 60_000 };
+const dev = { ...DEV_DEFAULT };
+const agentSince = new Date().toISOString();
+/** Every frame a browser sent on /api/terminal, for shoot.py to check. */
+let termLog = [];
+const terms = new Set();
 
 function world(name) {
   if (!worlds.has(name)) {
@@ -49,19 +75,29 @@ function world(name) {
 const blockingOf = (s) => !s.stale && (s.status === 'needs_permission' || s.status === 'needs_input');
 // With sign-in faked, hosts carry the 1.2 `token` field (feng is still on the shared token).
 const withTokens = (hosts, mode) => (mode === 'off' ? hosts : hosts.map((h) => ({ ...h, token: h.host === 'feng' ? 'shared' : 'own' })));
+// 1.3 fields exist only in sign-in mode for a signed-in person (as on the real hub).
+const withAgents = (hosts, mode) => (mode !== 'signedin' ? hosts : hosts.map((h) => {
+  const agent = agentFor(h.host, dev.agentUp, agentSince);
+  return agent ? { ...h, agent } : h;
+}));
+const sessionsOut = (w, mode) => (mode !== 'signedin' ? w.sessions : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp) })));
 function stateJson(w, mode = 'off') {
   const open = w.sessions.filter((s) => s.status !== 'ended');
   return JSON.stringify({
     blocking: open.filter(blockingOf).length,
     yourTurn: open.filter((s) => !s.stale && s.status === 'done').length,
     working: open.filter((s) => !s.stale && s.status === 'working').length,
-    sessions: w.sessions,
+    sessions: sessionsOut(w, mode),
     hosts: withTokens(w.hosts, mode),
   });
 }
 
 function send(w, event, data) {
   for (const res of w.clients) res.write(`event: ${event}\ndata: ${data}\n\n`);
+}
+/** State goes to each stream in its own sign-in mode. */
+function sendState(w) {
+  for (const res of w.clients) res.write(`event: state\ndata: ${stateJson(w, res.bridgeMode)}\n\n`);
 }
 
 function transition(w, s, to, extra = {}) {
@@ -78,7 +114,7 @@ function transition(w, s, to, extra = {}) {
   w.timeline.push(it);
   const h = w.hosts.find((x) => x.host === s.host);
   if (h) h.last_seen = now;
-  send(w, 'state', stateJson(w));
+  sendState(w);
   send(w, 'timeline', JSON.stringify(it));
 }
 
@@ -200,6 +236,36 @@ const server = createServer(async (req, res) => {
     if (set.length) res.setHeader('Set-Cookie', [...[res.getHeader('Set-Cookie') ?? []].flat(), ...set]);
   }
 
+  if (p === '/__dev/term' && req.method === 'POST') {
+    const q = url.searchParams;
+    if (q.get('reset') === '1') {
+      Object.assign(dev, DEV_DEFAULT);
+      termLog = [];
+    }
+    if (q.has('refuse')) dev.refuse = q.get('refuse') === '1';
+    if (q.has('exit')) dev.exitAfter = Math.max(0, Number(q.get('exit')) || 0);
+    if (q.has('idle')) dev.idleMs = Math.max(200, Number(q.get('idle')) || DEV_DEFAULT.idleMs);
+    if (q.has('size')) {
+      // The real pane is resized on the host: every open terminal hears {"t":"size"}.
+      const m = /^(\d+)x(\d+)$/.exec(q.get('size') || '');
+      if (m) for (const t of terms) t.size(Number(m[1]), Number(m[2]));
+    }
+    if (q.has('agent')) {
+      dev.agentUp = q.get('agent') !== '0';
+      if (!dev.agentUp) for (const t of [...terms]) t.end('the agent on ' + t.host + ' disconnected');
+      for (const w of worlds.values()) sendState(w);
+    }
+    return json(res, 200, { ...dev });
+  }
+  if (p === '/__dev/term-log' && req.method === 'GET') return json(res, 200, { frames: termLog });
+  if (p === '/__dev/transcript-add' && req.method === 'POST') {
+    const w = world(scenarioOf(req));
+    const t = transcriptOf(w, url.searchParams.get('sid') || '');
+    const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 1));
+    for (let k = 0; k < n; k++) t.items.push(nextItem(t.items, Date.now()));
+    return json(res, 200, { last: t.items.at(-1)?.i ?? null });
+  }
+
   if (p === '/__dev/offline' && req.method === 'POST') {
     offline = url.searchParams.get('on') !== '0';
     if (offline) for (const w of worlds.values()) for (const c of w.clients) c.destroy();
@@ -212,8 +278,23 @@ const server = createServer(async (req, res) => {
     if (p === '/api/me') return json(res, 200, { auth: 'oidc', user: { name: 'Joe Vaughan', username: 'joe', email: 'joe@example.com' }, expires_at: new Date(Date.now() + 864e5).toISOString() });
     const w = world(scenarioOf(req));
     if (p === '/api/registry' && req.method === 'GET') return json(res, 200, w.registry);
-    if (p === '/api/sessions' && req.method === 'GET') return json(res, 200, { sessions: w.sessions });
-    if (p === '/api/hosts' && req.method === 'GET') return json(res, 200, { hosts: withTokens(w.hosts, mode) });
+    if (p === '/api/sessions' && req.method === 'GET') return json(res, 200, { sessions: sessionsOut(w, mode) });
+    if (p === '/api/hosts' && req.method === 'GET') return json(res, 200, { hosts: withAgents(withTokens(w.hosts, mode), mode) });
+    const tx = /^\/api\/sessions\/([^/]+)\/transcript$/.exec(p);
+    if (tx && req.method === 'GET') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const s = w.sessions.find((x) => x.id === decodeURIComponent(tx[1]));
+      if (!s) return json(res, 404, { error: 'unknown session' });
+      if (!dev.agentUp) return json(res, 503, { error: 'agent_offline' });
+      if (!termFields(s, true).transcript) return json(res, 200, { found: false, items: [], next: null });
+      const t = transcriptOf(w, s.id);
+      // Not frozen: the session goes on, one new item every few seconds.
+      if (!w.frozen && Date.now() - t.grownAt > 4000) {
+        t.items.push(nextItem(t.items, Date.now()));
+        t.grownAt = Date.now();
+      }
+      return json(res, 200, page(t.items, url.searchParams, process.env.HUB_LIKE === '1'));
+    }
     if (p === '/api/timeline' && req.method === 'GET') {
       const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
       const before = Number(url.searchParams.get('before')) || Infinity;
@@ -227,6 +308,7 @@ const server = createServer(async (req, res) => {
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       res.write(`event: state\ndata: ${stateJson(w, mode)}\n\n`);
+      res.bridgeMode = mode;
       w.clients.add(res);
       const hb = setInterval(() => res.write(': hb\n\n'), 20000);
       req.on('close', () => {
@@ -259,6 +341,98 @@ const server = createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
   return serveStatic(req, res, p);
 });
+
+function transcriptOf(w, sid) {
+  w.transcripts ??= new Map();
+  if (!w.transcripts.has(sid)) {
+    const s = w.sessions.find((x) => x.id === sid) ?? { id: sid, last_prompt: '', title: '' };
+    w.transcripts.set(sid, { items: transcriptFor(s, Date.now()), grownAt: Date.now() });
+  }
+  return w.transcripts.get(sid);
+}
+
+// ---- /api/terminal ---------------------------------------------------------------------
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, handleProtocols: (set) => (set.has('bridge-term.v1') ? 'bridge-term.v1' : false) });
+let termSeq = 0;
+
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, 'http://localhost');
+  const refuse = (code, text) => {
+    socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.destroy();
+  };
+  if (url.pathname !== '/api/terminal') return refuse(404, 'Not Found');
+  // The real hub: a person's session cookie, sign-in mode on, and Origin equal to PUBLIC_URL.
+  if (authOf(req) !== 'signedin') return refuse(403, 'Forbidden');
+  const origin = req.headers.origin || '';
+  if (origin !== `http://${req.headers.host}`) return refuse(403, 'Forbidden');
+  if (!String(req.headers['sec-websocket-protocol'] || '').split(',').map((x) => x.trim()).includes('bridge-term.v1')) return refuse(400, 'Bad Request');
+  wss.handleUpgrade(req, socket, head, (ws) => terminal(ws, world(scenarioOf(req))));
+});
+
+function terminal(ws, w) {
+  const id = ++termSeq;
+  const t = { id, host: '', mode: 'watch', lastInput: 0, timers: [], end: null };
+  const out = (o) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(o));
+  const b64 = (str) => Buffer.from(str, 'utf8').toString('base64');
+  const stop = () => {
+    for (const x of t.timers) clearInterval(x), clearTimeout(x);
+    terms.delete(t);
+  };
+  t.size = (cols, rows) => out({ t: 'size', cols, rows });
+  t.end = (reason) => {
+    out({ t: 'exit', reason });
+    stop();
+    ws.close(1000);
+  };
+  ws.on('close', stop);
+  ws.on('message', (raw) => {
+    let f;
+    try {
+      f = JSON.parse(String(raw));
+    } catch {
+      return;
+    }
+    termLog.push({ ts: new Date().toISOString(), term: id, mode: t.mode, ...f, ...(f.t === 'input' ? { text: Buffer.from(String(f.data || ''), 'base64').toString('utf8') } : {}) });
+    if (f.t === 'open') {
+      const s = w.sessions.find((x) => x.id === f.session_id);
+      if (!s) return out({ t: 'error', code: 'not_found', message: 'unknown session' });
+      t.host = s.host;
+      if (!dev.agentUp) return out({ t: 'error', code: 'agent_offline', message: `the agent on ${s.host} is not connected` });
+      const fields = termFields(s, true);
+      if (!fields.terminal) return out({ t: 'error', code: 'no_such_session', message: 'no tmux session for this session' });
+      const cols = 104;
+      const rows = 30;
+      out({ t: 'opened', host: s.host, tmux: fields.terminal.tmux, pane: '%3', cols, rows, snapshot: b64(snapshotFor(s, cols)) });
+      terms.add(t);
+      let n = 0;
+      t.timers.push(setInterval(() => out({ t: 'data', data: b64(tickLine(n++)) }), 1000));
+      t.timers.push(setInterval(() => {
+        if (t.mode === 'keys' && Date.now() - t.lastInput > dev.idleMs) {
+          t.mode = 'watch';
+          out({ t: 'mode', mode: 'watch' });
+        }
+      }, 100));
+      if (dev.exitAfter > 0) t.timers.push(setTimeout(() => t.end('the tmux session ended'), dev.exitAfter * 1000));
+    } else if (f.t === 'keys') {
+      t.mode = f.on && !dev.refuse ? 'keys' : 'watch';
+      t.lastInput = Date.now();
+      out({ t: 'mode', mode: t.mode });
+    } else if (f.t === 'input') {
+      if (t.mode !== 'keys') return; // the hub drops input unless in keys mode
+      t.lastInput = Date.now();
+      const text = Buffer.from(String(f.data || ''), 'base64').toString('utf8');
+      const echo = text.replace(/\r/g, '\r\n').replace(/\x7f/g, '\b \b');
+      out({ t: 'data', data: b64(echo) });
+    } else if (f.t === 'resize') {
+      if (t.mode !== 'keys') return;
+      out({ t: 'data', data: b64(`\x1b[2m[resized to ${f.cols}x${f.rows}]\x1b[0m\r\n`) });
+    } else if (f.t === 'close') {
+      stop();
+      ws.close(1000);
+    }
+  });
+}
 
 server.listen(PORT, () => {
   console.log(`mock hub on http://localhost:${PORT}  (scenario ${DEFAULT_SCENARIO}; dist ${DIST})`);

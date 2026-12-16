@@ -33,6 +33,7 @@ import {
   countSessions,
   excerpt,
 } from './state';
+import { Live, LiveTimings, Person } from './live';
 
 export interface AppOptions {
   port: number;
@@ -63,11 +64,15 @@ export interface AppOptions {
   oidcBackoffMs?: number[];
   /** How often open event streams are checked against their sign-in session (default 60 s). */
   sessionCheckMs?: number;
+  /** Tests: the 1.3 agent and terminal time-outs (PHASE1.md sections 11.6 and 12). */
+  liveTimings?: Partial<LiveTimings>;
 }
 
 export interface RunningApp {
   port: number;
   close(): Promise<void>;
+  /** 1.3: agents and terminals (read by tests and diagnostics). */
+  live: Live;
 }
 
 const BODY_LIMIT = 1024 * 1024;
@@ -80,6 +85,21 @@ const COOKIE = 'bridge_read';
 const ACTION_HEADER = 'x-bridge-action';
 const SESSION_CHECK_MS = 60_000;
 const UNAUTHORIZED = { error: 'unauthorized', login: '/auth/login' };
+
+const SIGN_IN_REQUIRED = { error: 'sign_in_required' };
+const TRANSCRIPT_RE = /^\/api\/sessions\/([^/]{1,600})\/transcript$/;
+const TRANSCRIPT_DEFAULT = 100;
+const TRANSCRIPT_MAX = 200;
+const TERMINAL_LOG_DEFAULT = 50;
+const TERMINAL_LOG_MAX = 500;
+
+/** A non-negative integer query parameter: undefined when absent, null when malformed or repeated. */
+function intParam(url: URL, name: string): number | undefined | null {
+  const all = url.searchParams.getAll(name);
+  if (all.length === 0) return undefined;
+  if (all.length > 1 || !/^\d{1,15}$/.test(all[0])) return null;
+  return Number(all[0]);
+}
 
 const TIMELINE_DEFAULT = 50;
 const TIMELINE_MAX = 200;
@@ -268,16 +288,25 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
 
   type FullSession = ApiSession & ProjectFields;
 
-  /** Section 1.2: resolved when a session leaves the hub, never stored. */
+  /**
+   * Section 1.2: resolved when a session leaves the hub, never stored.
+   * 1.3: `terminal` and `transcript` are added only once an agent has connected, so 1.2 output is unchanged otherwise.
+   */
   function decorate(list: ApiSession[]): FullSession[] {
     const reg = registryState().registry;
-    return list.map((s) => ({ ...s, ...projectFields(reg, s) }));
+    if (!live.everConnected) return list.map((s) => ({ ...s, ...projectFields(reg, s) }));
+    return list.map((s) => ({ ...s, ...projectFields(reg, s), ...live.sessionLinks(s) }));
   }
 
   function hostList(): HostSeen[] {
     const list = [...hosts.values()].sort((a, b) => a.host.localeCompare(b.host));
-    if (!exposeTokenKind) return list;
-    return list.map((h) => ({ ...h, ...(hostAuth.get(h.host) ?? { token: 'none', shared_uses: 0 }) }));
+    const withAuth = exposeTokenKind ? list.map((h) => ({ ...h, ...(hostAuth.get(h.host) ?? { token: 'none', shared_uses: 0 }) })) : list;
+    // 1.3: `agent` only for hosts whose agent has connected since the hub started.
+    if (!live.everConnected) return withAuth;
+    return withAuth.map((h) => {
+      const agent = live.agentInfo(h.host);
+      return agent ? { ...h, agent } : h;
+    });
   }
 
   function seen(host: string, ts: string, kind: HostSeen['last_kind'], token: TokenKind = 'none'): void {
@@ -288,6 +317,30 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     hostAuth.set(host, a);
     store.saveHost(h, a);
   }
+
+  // ---- 1.3: host agents and terminals (PHASE1.md section 12) ----------------------
+  const live = new Live({
+    log,
+    now,
+    store,
+    hostTokens,
+    sharedToken: opts.token,
+    publicUrl: cfg ? cfg.publicUrl : null,
+    broken: mode === 'broken',
+    person: (req): Person | null => {
+      if (!cfg) return null;
+      const sid = cookieValue(req, SESSION_COOKIE);
+      const row = sid ? authSessions.lookup(sid) : null;
+      return row ? { hash: row.hash, sub: row.sub, username: row.username || row.sub } : null;
+    },
+    personAlive: (hash) => authSessions.byHash(hash, false) !== null,
+    session: (id) => {
+      const s = sessions.get(id);
+      return s && !isDropped(s, now()) ? s : undefined;
+    },
+    changed: () => scheduleBroadcast(),
+    timings: opts.liveTimings,
+  });
 
   const clients = new Set<http.ServerResponse>();
   /** Event streams opened with a person's session: the session hash, so logout and expiry can close them. */
@@ -371,6 +424,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     for (const [res, hash] of streamOwner) {
       if (!authSessions.byHash(hash, true)) endStream(res);
     }
+    live.checkPersons();
   }
   const sessionCheckTimer = setInterval(checkStreams, opts.sessionCheckMs ?? SESSION_CHECK_MS);
   sessionCheckTimer.unref();
@@ -715,6 +769,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
 
     if (apiRead(req, res, url, p)) return;
     if (p === '/api/me') return json(res, 200, { auth: 'none' });
+    // 1.3: transcripts, the inventory and the terminal log exist only in sign-in mode.
+    if (p === '/api/inventory' || p === '/api/terminal-log' || TRANSCRIPT_RE.test(p)) return json(res, 403, SIGN_IN_REQUIRED);
     if (p === '/api/events') return handleEvents(req, res);
     if (p.startsWith('/api/')) return empty(res, 404);
     return pages(res, url, p);
@@ -803,6 +859,14 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       }
       if (p === '/api/events') return handleEvents(req, res, w.kind === 'person' ? w.row.hash : undefined);
       if (apiRead(req, res, url, p)) return;
+      // 1.3, person only.
+      const tm = TRANSCRIPT_RE.exec(p);
+      if (tm || p === '/api/inventory' || p === '/api/terminal-log') {
+        if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
+        if (p === '/api/inventory') return json(res, 200, live.inventory());
+        if (p === '/api/terminal-log') return handleTerminalLog(res, url);
+        return handleTranscript(req, res, url, tm![1], w.row.username || w.row.sub);
+      }
       return empty(res, 404);
     }
 
@@ -813,6 +877,44 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return text(res, 401, 'Sign-in required.');
     }
     return pages(res, url, p);
+  }
+
+  /** GET /api/sessions/<id>/transcript?after=<i>|before=<i>&limit=<n> (section 12; `before` is the real agent's backwards paging). */
+  function handleTranscript(req: http.IncomingMessage, res: http.ServerResponse, url: URL, rawId: string, username: string): void {
+    if (req.method !== 'GET') return empty(res, 405, { Allow: 'GET' });
+    let id: string;
+    try {
+      id = decodeURIComponent(rawId);
+    } catch {
+      return empty(res, 400);
+    }
+    const s = sessions.get(id);
+    if (!s || isDropped(s, now())) return json(res, 404, { error: 'no such session' });
+    const after = intParam(url, 'after');
+    const before = intParam(url, 'before');
+    const limit = intParam(url, 'limit');
+    if (after === null || before === null || limit === null) return empty(res, 400);
+    if (after !== undefined && before !== undefined) return empty(res, 400);
+    if (limit !== undefined && (limit < 1 || limit > TRANSCRIPT_MAX)) return empty(res, 400);
+    let gone = false;
+    res.on('close', () => {
+      gone = true;
+    });
+    live.readTranscript(s.host, id, after ?? null, limit ?? TRANSCRIPT_DEFAULT, username, before ?? null).then(
+      (r) => {
+        if (!gone) json(res, r.status, r.body);
+      },
+      () => {
+        if (!gone) json(res, 500, { error: 'internal' });
+      },
+    );
+  }
+
+  /** GET /api/terminal-log?limit=<n>: newest first. */
+  function handleTerminalLog(res: http.ServerResponse, url: URL): void {
+    const limit = intParam(url, 'limit');
+    if (limit === null || (limit !== undefined && (limit < 1 || limit > TERMINAL_LOG_MAX))) return empty(res, 400);
+    return json(res, 200, { items: store.listTerminalLog(limit ?? TERMINAL_LOG_DEFAULT) });
   }
 
   function tryAgain(ret: string): string {
@@ -896,6 +998,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       if (!originOk(req)) return json(res, 403, { error: 'bad origin' });
       authSessions.delete(w.row.hash);
       for (const [s, hash] of streamOwner) if (hash === w.row.hash) endStream(s);
+      live.endPerson(w.row.hash);
       log(`sign-in: ${logSafe(w.row.username || w.row.sub)} signed out`);
       res.setHeader('Set-Cookie', clearCookie(SESSION_COOKIE));
       return json(res, 200, { ok: true, redirect: o.endSessionUrl() ?? '/auth/signed-out' });
@@ -905,7 +1008,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     return empty(res, 404);
   }
 
-  const server = http.createServer(handler);
+  // Only WebSocket upgrades reach 'upgrade'; any other Upgrade header (e.g. h2c) is served as a plain request, as before 1.3.
+  const server = http.createServer({ shouldUpgradeCallback: (req) => /^websocket$/i.test(String(req.headers.upgrade ?? '').trim()) }, handler);
+  server.on('upgrade', (req, socket, head) => live.handleUpgrade(req, socket, head));
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
   server.on('clientError', (_err, socket) => {
@@ -932,6 +1037,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     clients.clear();
     streamOwner.clear();
+    await live.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections();
@@ -942,6 +1048,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   return new Promise((resolve, reject) => {
     loader.start();
     server.once('error', (e) => {
+      void live.close();
       oidc?.stop();
       loader.stop();
       store.close();
@@ -952,7 +1059,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
       // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
       oidc?.start();
-      resolve({ port, close });
+      resolve({ port, close, live });
     });
   });
 }

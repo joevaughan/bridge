@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { attachCommand, cardDomId, fmtElapsed, headline, hostDots, lanes, mergeTimeline, ribbonItems, ribbonPhrase, shq, waitingLine } from './model';
+import { agentNote, attachCommand, cardDomId, fmtElapsed, headline, hostDots, lanes, mergeTimeline, ribbonItems, ribbonPhrase, shq, waitingLine } from './model';
 import type { Session, TimelineItem } from './types';
 
 const NOW = Date.parse('2026-12-16T12:00:00Z');
@@ -98,5 +98,23 @@ describe('small helpers', () => {
   it('lists fyre, pyra, feng always and greys hosts not heard for 15 minutes', () => {
     const d = hostDots([{ host: 'pyra', last_seen: ago(1), last_kind: 'event' }, { host: 'vanka', last_seen: ago(200), last_kind: 'ping' }], [], NOW);
     expect(d.map((h) => [h.host, h.up, h.age])).toEqual([['fyre', false, 'never'], ['pyra', true, ''], ['feng', false, 'never'], ['vanka', false, '3 h 20 min']]);
+  });
+});
+
+describe('host agent in the tooltip (1.3)', () => {
+  const hosts = [{ host: 'pyra', last_seen: ago(1), last_kind: 'event' as const }];
+  it('says nothing new when the hub reports no agents', () => {
+    const d = hostDots(hosts, [], NOW);
+    expect(d.find((h) => h.host === 'pyra')!.label).toBe('pyra: active, last heard 1 min ago');
+    expect(agentNote('pyra', null)).toBe('');
+  });
+  it('adds "agent connected · v…" or "no agent"', () => {
+    const agents = { pyra: { connected: true, version: '0.1.0' }, feng: { connected: false, version: '0.1.0' } };
+    const d = hostDots(hosts, [], NOW, agents);
+    expect(d.find((h) => h.host === 'pyra')!.label).toBe('pyra: active, last heard 1 min ago · agent connected · v0.1.0');
+    expect(d.find((h) => h.host === 'feng')!.label).toBe('feng: never heard from · no agent');
+    expect(d.find((h) => h.host === 'fyre')!.label).toBe('fyre: never heard from · no agent');
+    expect(agentNote('pyra', { pyra: { connected: true } })).toBe('agent connected');
+    expect(agentNote('pyra', { pyra: { connected: true, version: 'v2.0.1' } })).toBe('agent connected · v2.0.1');
   });
 });

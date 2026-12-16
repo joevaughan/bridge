@@ -387,3 +387,257 @@ the README which library and why.
   buffering, long read timeout) and how to roll back (remove `OIDC_ISSUER`).
 - `deploy/fawkes/bridge.yml` passes the new variables through, each defaulting
   to empty.
+
+---
+
+# Increment 1.3: the host agent
+
+Goal: the Bridge can see what is running on each host, read a session's
+transcript, and open a session's terminal, without anyone logging in to the
+host. Hosts in this increment: **pyra, feng, fawkes** (Linux and macOS).
+fyre follows in 1.4 through agent-shell.
+
+**Rules for the whole increment**
+- Nothing changes on merge: with no agent connected the hub behaves as in 1.2.
+- Transcripts and terminals exist **only in sign-in mode** and only for a
+  signed-in person. Never for a host token, never on a hub with sign-in off.
+- The agent dials out. No host opens a listening port.
+- The agent attaches to **existing tmux sessions only**. It has no way to run
+  a command chosen by the hub.
+- No native Node modules anywhere (no `node-pty`). Node policy as before
+  (`>=26.15.0`, `engine-strict`).
+
+## 11. The agent (`agent/` at the repository root)
+
+A TypeScript package `bridge-agent`, its own `package.json`, `.npmrc`
+(`engine-strict=true`), tests, and build to `agent/dist`. Runtime dependency:
+`ws` only.
+
+### 11.1 Configuration
+
+File `~/.config/bridge-agent/config.json` (mode 600), all keys optional
+except `url` and `host`:
+
+```json
+{
+  "url": "wss://bridge.8ty20.net",
+  "host": "pyra",
+  "token_file": "~/.bridge-token",
+  "allow": { "transcripts": true, "terminals": true, "keys": true }
+}
+```
+
+- `url` must be `wss://`, or `ws://` for `localhost`/`127.0.0.1` only. The
+  agent refuses to start with a plain `ws://` LAN address: terminal traffic
+  must not cross the network in the clear.
+- `allow` is the host's own switch. If `terminals` is false the agent does not
+  advertise or honour terminals, whatever the hub asks; if `keys` is false it
+  accepts terminals in watch mode only and ignores input. Defaults: all true.
+- The token is read from `token_file` at each connection attempt.
+
+### 11.2 Commands
+
+- `bridge-agent run` : the daemon. Reconnects with back-off (1, 2, 5, 10, 30,
+  then 60 s), logs one line per state change to stderr, never logs the token,
+  terminal data or transcript text.
+- `bridge-agent doctor` : the on-host self-test. Prints, one per line with
+  `ok` / `PROBLEM`: Node version; tmux found and its version (needs >= 3.2);
+  `claude` found and its version; config readable and valid; token file
+  readable (never prints it); hub reachable and the token accepted (opens the
+  agent socket, receives `welcome`, closes); then a **terminal round trip
+  entirely on the host**: creates a throwaway tmux session
+  `bridge-doctor-<pid>` running `cat`, attaches through the agent's own
+  terminal code, sends `hello\r`, expects to read `hello` back, resizes,
+  checks the size changed, closes, kills the session. Ends with one summary
+  line: `doctor: all good` or `doctor: N problem(s)`. Exit code 0 or 1.
+  `--offline` skips the hub checks.
+- `agent/install.sh install|status|uninstall` : installs the daemon for the
+  current user. Linux: a systemd **user** unit `bridge-agent.service`
+  (`Restart=always`, `RestartSec=5`), and prints the one command to enable
+  lingering if it is off. macOS: a LaunchAgent
+  `~/Library/LaunchAgents/net.8ty20.bridge-agent.plist` (`KeepAlive`). Both
+  run `node <repo>/agent/dist/main.js run` with the absolute path of the Node
+  that ran the installer, and a `PATH` that includes where `tmux` and `claude`
+  were found at install time. `status` shows the service state and the last
+  20 log lines. `--dry-run` prints what would be written.
+
+### 11.3 Inventory
+
+Every `inventory_interval_s` (from `welcome`, default 15) and at once after
+connecting, the agent sends what exists on the host:
+
+- tmux: `list-sessions` and `list-panes -a` with explicit `-F` formats.
+- Claude processes: processes whose command is `claude` (the Claude Code
+  CLI), with pid, cwd, tty and start time. Linux: `/proc`. macOS: `ps` plus
+  `lsof -a -d cwd -p <pid> -Fn` for the cwd. A pane whose tty equals a
+  process's tty links the two.
+- Versions once per connection in `hello`.
+
+If nothing changed since the last send, send `{"t":"inventory","same":true}`.
+
+### 11.4 Transcripts
+
+Claude Code keeps each session's transcript as JSON lines under
+`~/.claude/projects/<folder derived from cwd>/<session_id>.jsonl`. The agent
+finds the file by **session id** (search `~/.claude/projects/*/<id>.jsonl`;
+the id must match `^[0-9a-fA-F-]{8,64}$`, nothing else is ever used to build a
+path) and returns a simplified, size-limited view. It reads only inside
+`~/.claude/projects`, after resolving symlinks.
+
+Each item: `{"i":<line number>,"ts":…,"role":"user"|"assistant"|"tool"|"system","kind":"text"|"tool_use"|"tool_result"|"other","tool":…,"text":…,"truncated":bool}`.
+`text` is at most 4000 characters (tool results 1500). Thinking blocks and
+images are dropped. Unknown line shapes become `kind:"other"` with empty
+text, never an error. A request returns at most 200 items and 256 KB.
+
+### 11.5 Terminals
+
+One terminal = one attachment to one existing tmux session, shown as its
+active pane. Implementation: **tmux control mode** (`tmux -C attach-session
+-t <name>`) over pipes; no pty needed.
+
+- The session name must come from the agent's own latest inventory, compared
+  as a whole string. It is passed to tmux as a single argv element, never
+  through a shell.
+- On open: set the client size (`refresh-client -C <cols>x<rows>`), take a
+  snapshot of the active pane (`capture-pane -p -e -J`, including the
+  alternate screen when in use, plus cursor position), then stream `%output`
+  for that pane. Following the active pane when it changes is a nice-to-have;
+  if not done, say so.
+- **watch mode** (the default): the control client sets the `ignore-size`
+  and `read-only` client flags, so watching never resizes or disturbs the
+  real terminal. Input frames are dropped.
+- **keys mode**: input is sent with `send-keys -H` (hex), in order, at most
+  4096 bytes per frame. Entering keys mode clears `read-only` (and
+  `ignore-size` only if the browser asked to resize). Leaving it restores both.
+- Output is decoded from control mode's octal escapes to bytes and sent on.
+  Back-pressure: if the hub is slow, coalesce, and above 1 MB buffered drop
+  the oldest and send a fresh snapshot.
+- Limits: 4 terminals at once per host. The control client is always closed
+  when the terminal closes, the socket drops, or the agent exits.
+
+### 11.6 Wire protocol, agent ⇄ hub
+
+WebSocket to `<url>/agent`, subprotocol `bridge-agent.v1`, headers
+`Authorization: Bearer <host token>` and `X-Bridge-Host: <host>`. JSON text
+frames, each with a `t` field. Byte strings are base64 in `data`.
+Maximum frame 512 KB. WebSocket ping every 20 s from the hub; either side
+drops the connection after 60 s of silence.
+
+| Direction | Frame |
+| --- | --- |
+| A→H | `{"t":"hello","v":1,"host","agent_version","node","os":{"platform","release"},"tmux":<version or null>,"claude":<version or null>,"caps":["inventory","transcripts","terminals","keys"]}` (caps reflect `allow` and what was found) |
+| H→A | `{"t":"welcome","v":1,"inventory_interval_s":15,"features":{"transcripts":bool,"terminals":bool}}` (features false when the hub is not in sign-in mode) |
+| A→H | `{"t":"inventory","at":<ISO>,"tmux":[{"name","id","created","attached":<n>,"panes":[{"id":"%3","window":"@1","active":bool,"tty","cwd","command","pid","cols","rows"}]}],"claude":[{"pid","cwd","tty","started_at","pane":<pane id or null>,"tmux":<session name or null>}]}` |
+| H→A | `{"t":"req","id","op":"transcript.read","session_id","after":<i or null>,"limit":<n>}` |
+| A→H | `{"t":"res","id","ok":true,"found":bool,"items":[…],"next":<i or null>}` or `{"t":"res","id","ok":false,"error":{"code","message"}}` |
+| H→A | `{"t":"term.open","term":<id>,"session":<tmux name>,"cols","rows"}` (always opens in watch mode) |
+| A→H | `{"t":"term.opened","term","pane","cols","rows","snapshot":<base64>}` or `{"t":"term.error","term","code","message"}` |
+| A→H | `{"t":"term.data","term","data"}` |
+| H→A | `{"t":"term.mode","term","mode":"watch"|"keys"}` → A→H `{"t":"term.mode","term","mode":<the mode now in force>}` |
+| H→A | `{"t":"term.input","term","data"}` (ignored unless in keys mode) |
+| H→A | `{"t":"term.resize","term","cols","rows"}` (2..500 each) |
+| both | `{"t":"term.close","term","reason"}` ; A→H `{"t":"term.exit","term","reason"}` when tmux ends it |
+
+Error codes: `no_such_session`, `not_allowed`, `too_many`, `tmux_failed`,
+`bad_request`, `not_found`.
+
+## 12. The hub
+
+Runtime dependency added: `ws`.
+
+- `GET /agent` (WebSocket upgrade): needs a **host token of its own**
+  (`BRIDGE_HOST_TOKENS`; the shared token is refused) and a matching
+  `X-Bridge-Host`. One connection per host; a new one replaces the old.
+  Served on any host name, like `/hooks/claude`.
+- `GET /api/hosts`: each host gains
+  `"agent":{"connected":bool,"since","version","node","tmux","claude","caps":[…]}`
+  (only when an agent has ever connected, so 1.2 output is unchanged otherwise).
+- `GET /api/inventory`: `{"hosts":[{"host","at","tmux":[…],"claude":[…]}]}`.
+  Person only.
+- Sessions (`/api/sessions`, SSE `state`) gain
+  `"terminal":{"host","tmux":<name>}` or `null`, and `"transcript":bool`.
+  `terminal` is set when the session's host agent is connected with the
+  `terminals` cap, the hub is in sign-in mode, and the inventory links the
+  session to a tmux session: first by a tmux session whose name equals the
+  session's `label`; else by exactly one Claude process on that host whose
+  cwd equals the session's cwd and which sits in a tmux pane. Only added
+  when an agent is connected (1.2 output unchanged otherwise).
+- `GET /api/sessions/<id>/transcript?after=<i>&limit=<n>`: person only.
+  Relays to the host's agent with a 10 s timeout. `503 {"error":"agent_offline"}`
+  when that host's agent is not connected; `404` unknown session;
+  `403 {"error":"sign_in_required"}` when sign-in mode is off. Never cached,
+  never stored.
+- `GET /api/terminal` (WebSocket upgrade), subprotocol `bridge-term.v1`:
+  needs a **person's session cookie** and an `Origin` equal to `PUBLIC_URL`.
+  Refused (`403`) when sign-in mode is off and for host tokens. One socket =
+  one terminal. Frames (JSON, `t` field):
+
+  | Direction | Frame |
+  | --- | --- |
+  | B→H | `{"t":"open","session_id":<Bridge session id>,"cols","rows"}` or `{"t":"open","host","tmux","cols","rows"}` (for inventory entries with no Bridge session) |
+  | H→B | `{"t":"opened","host","tmux","pane","cols","rows","snapshot"}` or `{"t":"error","code","message"}` |
+  | H→B | `{"t":"data","data"}` |
+  | B→H | `{"t":"keys","on":bool}` → H→B `{"t":"mode","mode"}` |
+  | B→H | `{"t":"input","data"}` ; `{"t":"resize","cols","rows"}` ; `{"t":"close"}` |
+  | H→B | `{"t":"exit","reason"}` |
+
+  The hub keeps the mode itself and drops `input` unless the terminal is in
+  keys mode. Keys mode falls back to watch after 5 minutes without input.
+  The terminal closes when either socket closes, when the person's session
+  ends or expires, and when the agent disconnects. Limits: 8 terminals per
+  person, 4 per host, input frame 4096 bytes.
+- **Audit.** Table `terminal_log` (ts, username, host, tmux, term, action:
+  `open`|`keys_on`|`keys_off`|`close`, detail). One log line each as well.
+  `GET /api/terminal-log?limit=<n>` for a person. Terminal data and
+  transcript text are never logged or stored. Transcript reads are logged
+  (username, host, session id) as a log line only.
+- The CSP gains `connect-src 'self'` only if it is not already enough for
+  same-origin WebSockets (it is in current browsers: say what you verified).
+
+## 13. The screen
+
+- A session card whose session has `terminal` shows a **Terminal** button in
+  place of the copyable attach hint; one with `transcript` shows
+  **Transcript**. Sessions with neither look as they do in 1.2.
+- Both open a **drawer** from the right (about 60% of the width, full
+  height, the map still visible and live behind it; `Esc` closes it unless
+  the terminal has the keys).
+- **Terminal drawer:** xterm.js, bundled, sized to the drawer. Header: project
+  colour dot, project · role · host, the tmux name, and the mode. It opens
+  as **Watching** (calm, muted). A **Take the keys** button switches to keys
+  mode: the header turns amber and says **You have the keys**, with a
+  **Release** button; typing goes to the session. While watching, keystrokes
+  go nowhere and a small hint says so. Closing the drawer closes the socket.
+  If the terminal ends or the agent drops, the drawer says so and offers
+  **Reconnect**.
+- **Transcript drawer:** the simplified items as a readable conversation
+  (you / assistant / tool lines in the muted mono style), newest at the
+  bottom, "load earlier" at the top, and it follows new items every 3 s
+  while open and scrolled to the bottom.
+- Header host list: the tooltip gains "agent connected · v…" or "no agent".
+- The strict CSP stays. xterm.js must run under it; if it truly cannot,
+  stop and report exactly which directive it needs and why, rather than
+  loosening the policy quietly.
+- Keyboard: `T` on the focused card opens its terminal, `R` its transcript.
+
+## 14. Tests and delivery for 1.3
+
+- Agent: unit tests for the control-mode parser (octal escapes, split
+  frames, `%begin/%end` blocks), inventory parsing (Linux and macOS sample
+  outputs), transcript simplifying and the path rule, config validation;
+  integration tests against **real tmux** (skipped with a clear message when
+  tmux is missing): open, snapshot, watch does not resize the real client,
+  keys reach the pane, input dropped in watch mode, resize, close leaves no
+  control client behind, session killed underneath.
+- Hub: a fake agent and a fake browser in the tests; every rule in section
+  12 (who may connect, sign-in mode off, mode kept by the hub, the 5-minute
+  fall-back, limits, audit rows, clean-up on every kind of disconnect,
+  replacement of an agent connection, transcript relay time-out).
+- End to end in the workspace: real hub + real agent + real tmux + the dev
+  OpenID provider + the built screen in headless Chromium: open a terminal,
+  see output, take the keys, type, see the effect in tmux, release, close.
+- `docs/RUNBOOK-agent.md`: per host (pyra, feng, fawkes), every step naming
+  the system, file and command: build, `doctor --offline`, config, `doctor`,
+  install, check on the screen; the Nginx Proxy Manager WebSocket setting;
+  how to switch terminals or keys off on one host; uninstall.
+- A CI workflow that runs the agent's tests on pull requests touching `agent/**`.

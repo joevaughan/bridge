@@ -645,10 +645,13 @@ def _tail(path: Path, n: int):
     return lines[-n:]
 
 
-def _status_command_hooks(handlers, out) -> None:
-    """Check the files the hooks need, run one end to end, show recent failures."""
+def _status_command_hooks(handlers, out):
+    """Check the files the hooks need, run one end to end, show recent failures.
+
+    Returns True when the end-to-end test passed, False when it failed or could
+    not run, None when there are no command hooks to test."""
     if not handlers:
-        return
+        return None
     h = handlers[0]
     exe, poster = h.get("command"), handler_poster(h)
     out.write("  runs:    %s\n" % " ".join(str(x) for x in [exe] + h["args"][:_poster_index(h) + 1]))
@@ -659,6 +662,7 @@ def _status_command_hooks(handlers, out) -> None:
         problems.append("script not found: %s" % poster)
     for p in problems:
         out.write("  PROBLEM: %s; run install again.\n" % p)
+    result = ""
     if not problems:
         try:
             proc = subprocess.run([exe] + h["args"] + ["--check"], stdin=subprocess.DEVNULL, capture_output=True,
@@ -667,14 +671,21 @@ def _status_command_hooks(handlers, out) -> None:
             result = result.splitlines()[-1]
         except (OSError, subprocess.SubprocessError) as exc:
             result = "failed: could not run the hook (%s)" % exc
-        out.write("  end-to-end: %s\n" % result)
+    verdict = None if problems else result.startswith("ok")
+    # The log first, the verdict last: old failures must not read as the answer.
     if poster:
         log = Path(poster).with_name(LOG_NAME)
         recent = _tail(log, 3)
         if recent:
-            out.write("  recent failures (%s):\n" % log)
+            if verdict:
+                out.write("  earlier failures, from before the successful test below (%s):\n" % log)
+            else:
+                out.write("  recent failures (%s):\n" % log)
             for line in recent:
                 out.write("    %s\n" % line)
+    if not problems:
+        out.write("  end-to-end: %s\n" % result)
+    return verdict
 
 
 def cmd_status(args, out) -> int:
@@ -683,6 +694,7 @@ def cmd_status(args, out) -> int:
     ours = list(find_ours(data))
     out.write("settings file: %s%s\n" % (path, "" if path.exists() else " (missing)"))
     base = args.url
+    verdict = None
     if not ours:
         out.write("Bridge hooks: NOT installed\n")
     else:
@@ -702,7 +714,7 @@ def cmd_status(args, out) -> int:
             out.write("  missing events: %s\n" % ", ".join(missing))
         if len(hosts) > 1 or len(urls) > 1:
             out.write("  WARNING: handlers disagree about host/url; run install again.\n")
-        _status_command_hooks([h for _, h in ours if is_command(h)], out)
+        verdict = _status_command_hooks([h for _, h in ours if is_command(h)], out)
         if not base:
             base = base_url_of(urls[0])
     if base:
@@ -710,6 +722,10 @@ def cmd_status(args, out) -> int:
         out.write("hub %s: %s (%s)\n" % (base.rstrip("/") + "/healthz", "reachable" if ok else "unreachable", why))
     else:
         out.write("hub: not checked (no --url and nothing installed)\n")
+    if ours and verdict is True:
+        out.write("RESULT: OK. This host's events reach the hub.\n")
+    elif ours and verdict is False:
+        out.write("RESULT: PROBLEM. See the end-to-end and PROBLEM lines above.\n")
     return EXIT_OK
 
 

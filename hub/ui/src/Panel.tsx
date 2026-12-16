@@ -3,11 +3,48 @@ import type { Session } from './types';
 import { projectColour } from './colour';
 import { attachCommand, cardDomId, elapsedSince, headline, rowWhat, who } from './model';
 import { CopyHint, DismissButton } from './controls';
+import type { DrawerKind } from './drawerkeys';
+
+/** Terminal / Transcript (1.3). `compact` for Working rows: icon buttons with a tooltip. */
+function OpenButton({ kind, s, onOpen, compact }: { kind: DrawerKind; s: Session; onOpen: OpenDrawer; compact?: boolean }) {
+  const term = kind === 'terminal';
+  const what = term ? `Open the terminal of ${who(s)} on ${s.host}` : `Read the transcript of ${who(s)} on ${s.host}`;
+  return (
+    <button
+      type="button"
+      class={'open ' + (term ? 'o-term' : 'o-tr') + (compact ? ' compact' : '')}
+      data-open={kind}
+      aria-label={what}
+      title={term ? `${what} (T)` : `${what} (R)`}
+      aria-haspopup="dialog"
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen(kind, s, e.currentTarget as HTMLElement);
+      }}
+    >
+      {term ? (
+        <svg class="ic" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+          <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.4" />
+          <path d="M4.5 6.2 6.8 8 4.5 9.8M8.2 10.2h3.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      ) : (
+        <svg class="ic" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+          <path d="M3 3.5h10M3 6.5h10M3 9.5h7M3 12.5h5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+        </svg>
+      )}
+      {!compact && <span>{term ? 'Terminal' : 'Transcript'}</span>}
+    </button>
+  );
+}
+
+export type OpenDrawer = (kind: DrawerKind, s: Session, from: HTMLElement) => void;
 
 interface Common {
   now: number;
   hoverId: string | null;
   onHover: (id: string | null) => void;
+  /** Open the terminal or transcript drawer (1.3). */
+  onOpen: OpenDrawer;
 }
 
 function linkProps(s: Session, c: Common) {
@@ -70,7 +107,14 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
       )}
       {sub && <p class="sub">{sub}</p>}
       <div class="foot">
-        {cmd ? <CopyHint cmd={cmd} /> : <span class="foot-note">{`Answer in its terminal on ${s.host}`}</span>}
+        {s.terminal ? (
+          <OpenButton kind="terminal" s={s} onOpen={c.onOpen} />
+        ) : cmd ? (
+          <CopyHint cmd={cmd} />
+        ) : (
+          <span class="foot-note">{`Answer in its terminal on ${s.host}`}</span>
+        )}
+        {s.transcript && <OpenButton kind="transcript" s={s} onOpen={c.onOpen} />}
         <DismissButton id={s.id} who={who(s)} host={s.host} />
       </div>
     </article>
@@ -79,6 +123,7 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
 
 export function TurnCard({ s, ...c }: { s: Session } & Common) {
   const cmd = attachCommand(s);
+  const foot = !!cmd || !!s.terminal || !!s.transcript;
   return (
     <article class={'card turn' + (c.hoverId === s.id ? ' linked' : '')} aria-label={`Finished: ${who(s)} on ${s.host}`} {...linkProps(s, c)}>
       <Meta
@@ -89,11 +134,12 @@ export function TurnCard({ s, ...c }: { s: Session } & Common) {
       />
       <div class="turn-body">
         <p class="detail turn-detail">{s.detail || s.last_prompt || 'Finished.'}</p>
-        {!cmd && <DismissButton id={s.id} who={who(s)} host={s.host} />}
+        {!foot && <DismissButton id={s.id} who={who(s)} host={s.host} />}
       </div>
-      {cmd && (
+      {foot && (
         <div class="foot">
-          <CopyHint cmd={cmd} />
+          {s.terminal ? <OpenButton kind="terminal" s={s} onOpen={c.onOpen} /> : cmd ? <CopyHint cmd={cmd} /> : null}
+          {s.transcript && <OpenButton kind="transcript" s={s} onOpen={c.onOpen} />}
           <DismissButton id={s.id} who={who(s)} host={s.host} />
         </div>
       )}
@@ -120,7 +166,15 @@ export function WorkRow({ s, ...c }: { s: Session } & Common) {
         {label} {elapsedSince(since, c.now)}
         {agents}
       </span>
-      <DismissButton id={s.id} who={who(s)} host={s.host} />
+      {s.terminal || s.transcript ? (
+        <span class="racts">
+          {s.terminal ? <OpenButton kind="terminal" s={s} onOpen={c.onOpen} compact /> : <span class="open-ph" aria-hidden="true" />}
+          {s.transcript ? <OpenButton kind="transcript" s={s} onOpen={c.onOpen} compact /> : <span class="open-ph" aria-hidden="true" />}
+          <DismissButton id={s.id} who={who(s)} host={s.host} />
+        </span>
+      ) : (
+        <DismissButton id={s.id} who={who(s)} host={s.host} />
+      )}
     </li>
   );
 }

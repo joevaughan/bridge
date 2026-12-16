@@ -2,7 +2,7 @@
 // stream at /api/events (state, timeline, registry). Reconnects by itself and
 // reports a visible disconnected state, as the Phase 0 page does.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { HostSeen, Registry, Session, StateEvent, TimelineItem } from './types';
+import type { HostAgent, HostSeen, Registry, Session, StateEvent, TimelineItem } from './types';
 import { mergeTimeline } from './model';
 import { fetchMe, unauthorized } from './auth';
 
@@ -20,6 +20,11 @@ export interface HubState {
   timeline: TimelineItem[];
   /** Per-host token kind from /api/hosts (1.2), for hosts the state event does not describe. */
   hostTokens: Record<string, string>;
+  /**
+   * Per-host agent from /api/hosts (1.3). null when no host carries an `agent` field
+   * (an older hub, or no agent ever connected): the screen then says nothing about agents.
+   */
+  hostAgents: Record<string, HostAgent> | null;
   /** The hub answered 401 and sign-in is not in use: the page needs ?token= once (older hubs). */
   authNeeded: boolean;
 }
@@ -34,6 +39,7 @@ const INITIAL: HubState = {
   registryFetchError: null,
   timeline: [],
   hostTokens: {},
+  hostAgents: null,
   authNeeded: false,
 };
 
@@ -69,6 +75,25 @@ function normalise(s: Session): Session {
     slot: typeof s.slot === 'number' ? s.slot : null,
     subagents: typeof s.subagents === 'number' ? s.subagents : 0,
     stale: !!s.stale,
+    terminal: asTerminal(s.terminal),
+    transcript: s.transcript === true,
+  };
+}
+
+function asTerminal(v: unknown): Session['terminal'] {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  return typeof o.host === 'string' && o.host && typeof o.tmux === 'string' && o.tmux ? { host: o.host, tmux: o.tmux } : null;
+}
+
+export function asAgent(v: unknown): HostAgent | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  return {
+    connected: o.connected === true,
+    since: typeof o.since === 'string' ? o.since : undefined,
+    version: typeof o.version === 'string' ? o.version : undefined,
+    caps: isArr<string>(o.caps) ? o.caps.filter((c) => typeof c === 'string') : undefined,
   };
 }
 
@@ -126,8 +151,18 @@ export function useHub(): HubState {
         .then((j: { hosts?: HostSeen[] } | null) => {
           if (!isArr<HostSeen>(j?.hosts)) return;
           const tokens: Record<string, string> = {};
-          for (const h of j.hosts as HostSeen[]) if (h && typeof h.host === 'string' && typeof h.token === 'string') tokens[h.host] = h.token;
-          patch({ hostTokens: tokens });
+          const agents: Record<string, HostAgent> = {};
+          let anyAgent = false;
+          for (const h of j.hosts as HostSeen[]) {
+            if (!h || typeof h.host !== 'string') continue;
+            if (typeof h.token === 'string') tokens[h.host] = h.token;
+            const a = asAgent(h.agent);
+            if (a) {
+              agents[h.host] = a;
+              anyAgent = true;
+            }
+          }
+          patch({ hostTokens: tokens, hostAgents: anyAgent ? agents : null });
         })
         .catch(() => {});
 
@@ -197,7 +232,8 @@ export function useHub(): HubState {
     void loadRegistry();
     void loadTimeline();
     void loadHosts();
-    const hostsTimer = setInterval(() => void loadHosts(), 60000);
+    // Every 30 s: the agent state in the host tooltips (1.3) should not lag far behind.
+    const hostsTimer = setInterval(() => void loadHosts(), 30000);
     connect();
     return () => {
       stopped = true;
