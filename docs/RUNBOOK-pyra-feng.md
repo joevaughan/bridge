@@ -7,15 +7,18 @@ finish `docs/RUNBOOK-fawkes.md` first.
 | | pyra | feng |
 | --- | --- | --- |
 | `--host` value | `pyra` | `feng` |
-| File changed | `~/.claude/settings.json` on pyra | `~/.claude/settings.json` on feng |
+| Files changed | `~/.claude/settings.json`, `~/.claude/bridge/` on pyra | `~/.claude/settings.json`, `~/.claude/bridge/` on feng |
 
 ## 0. Prerequisites (shell on the machine)
 
 - **tmux.** pyra: `sudo apt install tmux`. feng: `brew install tmux`
   (macOS does not ship it).
-- **Python 3.9+** on `PATH` as `python3`. Check with `python3 --version`.
-  On feng, if that opens an "install command line developer tools" dialog,
-  accept it: the Command Line Tools Python (3.9.6) is enough.
+- **Python 3.9+ at `/usr/bin/python3`.** The hooks run it on every event.
+  Check with `/usr/bin/python3 --version`. On feng that path belongs to the
+  Command Line Tools: if it opens an install dialog or fails, run
+  `xcode-select --install`; their Python (3.9.6) is enough. A Homebrew
+  Python alone is not: the installer would fall back to it, and its path
+  can change when Homebrew upgrades it, which breaks the hooks.
 - **`~/.local/bin` on `PATH`.** On feng, if it is not:
 
   ```sh
@@ -43,6 +46,9 @@ is private from the moment it is created:
 (umask 077; ssh fawkes.8ty20.net 'cat /home/joev/sites/bridge/token' > ~/.bridge-token)
 ```
 
+Keep this file where it is: the hooks read it on every event, so moving or
+deleting it stops them all.
+
 ## 3. Install (in `~/src/bridge/hooks`; use `--host feng` on feng)
 
 ```sh
@@ -57,12 +63,14 @@ is private from the moment it is created:
     2-space indentation (the backup keeps the original). The dry run prints
     the exact diff first. The settings file holds only the token file's path,
     never the token.
-  - `~/.claude/bridge/bridge_post.py`: a copy of the hook script. The hooks
-    run this copy with `/usr/bin/python3`, so moving this checkout or
-    upgrading a Homebrew Python does not break them. After pulling a new
-    version of this repo, run `install` again to refresh the copy.
+  - `~/.claude/bridge/bridge_post.py`: a copy of the hook script, so moving
+    this checkout does not break the hooks. After pulling a new version of
+    this repo, run `install` again to refresh the copy. Failures are logged
+    next to it in `~/.claude/bridge/post.log`.
 - **Backup:** `~/.claude/settings.json.bridge-backup-<date>-<time>`.
 - `status` should show:
+  - `runs:    /usr/bin/python3 …`. Any other Python means step 0 was not
+    met: fix it and run `install` again.
   - `end-to-end: ok: hub accepted a test event (HTTP 200)`: it ran the
     installed hook exactly as Claude Code does. This one line proves Python,
     the script, the token and the network.
@@ -109,6 +117,20 @@ allowed or auto-approved action shows no prompt), and leave the prompt
 unanswered. Within a few seconds `http://fawkes.8ty20.net:8700/` shows an
 amber card with a `tmux attach -t '<project>/<role>'` hint.
 
+**feng only: check from inside tmux too.** macOS grants Local Network
+access per app, and processes in a detached tmux session have been reported
+to lose it even when your terminal app has it. Then `status` passes in a
+normal window while the hooks, which run inside tmux, fail. In the labelled
+tmux session, open a second window (`C-b c`) and run:
+
+```sh
+~/src/bridge/hooks/install.sh status
+```
+
+The `end-to-end` line must say `ok` here as well. If it says
+`No route to host`, see the Local Network row below. (Not yet confirmed on
+feng; record the result here once checked.)
+
 ## If something is wrong
 
 | Symptom | Cause and fix |
@@ -116,16 +138,20 @@ amber card with a `tmux attach -t '<project>/<role>'` hint.
 | `bridge-session: tmux is not installed` | Install tmux (step 0). |
 | `bridge-session: command not found` | `~/.local/bin` is not on `PATH` (step 0); open a new shell after changing `~/.zprofile`. |
 | `install.sh: Python 3 not found on PATH` | Install Python 3.9+ (step 0). |
-| feng: `status` says `unreachable`, but `curl http://fawkes.8ty20.net:8700/healthz` works from another machine | macOS may be blocking LAN access for your terminal app. Allow it in System Settings → Privacy & Security → Local Network, then run `status` again. |
+| feng: `end-to-end: failed: URLError: [Errno 65] No route to host` (and `healthz … unreachable`), but `curl http://fawkes.8ty20.net:8700/healthz` works from another machine | macOS is blocking LAN access for your terminal app. Allow it in System Settings → Privacy & Security → Local Network, then run `status` again. If it fails only inside tmux, see the feng check in step 6. |
 | `status`: `PROBLEM: Python not found` or `script not found` | `/usr/bin/python3` went away or `~/.claude/bridge/` was deleted. Run step 3 again. |
+| `status`: `runs:` shows a Python other than `/usr/bin/python3` | `/usr/bin/python3` did not work at install time, so the installer fell back to the one that ran it. Meet step 0, then run step 3 again. |
+| `status`: `end-to-end: failed: FileNotFoundError …` | `~/.bridge-token` was moved or deleted. Repeat step 2. |
 | `status`: `end-to-end: failed: HTTP 401` | The token in `~/.bridge-token` does not match the hub's `BRIDGE_TOKEN`. Repeat step 2, then step 3. |
 | `status`: `end-to-end: failed: HTTP 400 (… hub older than this script?)` | The hub on fawkes predates `BridgePing`. Redeploy the `bridge` project in Arcane (see the end of `docs/RUNBOOK-fawkes.md`). Real events still get through. |
-| `status` shows `recent failures` | The hooks failed at those times (the reason is on each line). Fix that cause; old lines stay in `~/.claude/bridge/post.log` until it is cut down, so check the timestamps. |
+| `status` shows `recent failures` | The hooks failed at those times (the reason is on each line, times in UTC). Old lines stay until the log is cut down, and `install` does not clear it, so check the timestamps. Once the cause is fixed, clear it with `rm ~/.claude/bridge/post.log` and run `status` again. |
 | The hub page shows this host as last heard long ago | No hook has reached the hub since then. Run `status`. |
 
 **Away from the LAN** (for example feng on another network): sessions keep
 working, but each hook waits up to its 1–2 s timeout while fawkes cannot be
-reached. See *Cost* in `hooks/README.md`.
+reached. See *Cost* in `hooks/README.md`. Even when fawkes is reachable,
+every event (including every tool call) starts a short Python process,
+which costs tens of milliseconds.
 
 ## Back out
 
