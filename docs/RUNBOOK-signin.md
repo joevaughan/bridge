@@ -120,7 +120,7 @@ nothing needs reinstalling and running sessions pick it up.
   ```
 
 - **fyre, agent-shell (file on fyre).**
-  - **Where:** `C:\Users\joev.8TY20\my-agent\profiles\sara.json`, the `"bridge"`
+  - **Where:** `C:\Users\joev.8TY20\my-agent\agent-shell\profiles\sara.json`, the `"bridge"`
     object. Set `"token"` to the contents of `$HOME\.bridge-token`
     (it is `null` today):
 
@@ -184,7 +184,7 @@ When `https://bridge.8ty20.net/api/hosts` shows `"token":"own"` for all four hos
 | `/auth/login` answers `503` saying the provider has not been reached | The `bridge` container cannot reach `authentik.8ty20.net` (DNS or firewall from fawkes). The hub retries by itself. |
 | Map loads, "live" dot goes grey every minute | The proxy is buffering or timing out the event stream; check the NPM proxy host has nothing in **Advanced** that turns buffering on. |
 | A host's sessions stop appearing; its `post.log` shows HTTP 401 or 403 | 401: the token file does not match `BRIDGE_HOST_TOKENS`. 403: the token belongs to a different host name than the `--host` the hooks were installed with. Repeat step 4 for that host. |
-| agent-shell tray says "Bridge unreachable" after step 5 | `profiles\sara.json` has no token, or agent-shell was not relaunched (step 4). |
+| agent-shell tray says "Bridge unreachable" after step 5 | `agent-shell\profiles\sara.json` has no token, or agent-shell was not relaunched (step 4). |
 
 ## Good to know
 
