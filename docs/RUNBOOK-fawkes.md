@@ -47,6 +47,10 @@ runbooks. `/home/joev/sites/bridge/token` on fawkes is the one place it is kept.
   | Mode | deploy |
   | Auto-sync | on |
 
+  If Auto-sync is off (it is on fawkes today), a change to `fawkes/bridge.yml`
+  reaches Arcane only when you run the sync by hand, and reaches the container
+  only when the project is then redeployed.
+
 - **Where:** the `bridge` project's environment variables in Arcane. Set:
 
   | Variable | Value |

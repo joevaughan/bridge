@@ -5,10 +5,23 @@ in any session; each leaves the Bridge working as before. Do them in order.
 
 Every step says which system it happens on.
 
+**A setting only takes effect in a new container.** Two things that look like
+they apply a change, and do not:
+
+- **Syncing** the `bridge` git sync in Arcane only refreshes the stack file.
+- **Redeploy** can leave the old container running when Arcane sees nothing to
+  change.
+
+After every "redeploy" below, look at the container on the project page: its
+"Up" time must have restarted from zero. If it has not, use **Down**, then
+**Up**. And after a sync, check the project's environment variables are still
+all there before redeploying.
+
 Before you start: `joevaughan/bridge` PR for increment 1.2 and the matching
-`joevaughan/portainer-stacks` PR are merged, and the `bridge` container on
-fawkes has updated itself (Arcane, environment **fawkes**, project **bridge**:
-image created today).
+`joevaughan/portainer-stacks` PR are merged. Then, in Arcane
+(`https://arcane.8ty20.net`, environment **fawkes**): run the `bridge` git sync
+once so the new stack file is pulled (it does not sync by itself), and
+redeploy project **bridge** so the container is recreated from it on today's image.
 
 ---
 
