@@ -1,5 +1,5 @@
 // Pure helpers that turn API data into what the screen shows. No DOM here.
-import type { HostSeen, Session, TimelineItem } from './types';
+import type { HostAgent, HostSeen, Session, TimelineItem } from './types';
 import { isBlockingStatus } from './visual';
 
 export const HOSTS_ALWAYS = ['fyre', 'pyra', 'feng'];
@@ -122,8 +122,19 @@ export interface HostDot {
   label: string;
 }
 
+/**
+ * The agent part of a host's tooltip (1.3): "agent connected · v0.1.0" or "no agent".
+ * `agents` null means the hub reports no agents at all (older hub): say nothing.
+ */
+export function agentNote(host: string, agents: Record<string, HostAgent> | null | undefined): string {
+  if (!agents) return '';
+  const a = agents[host];
+  if (!a || !a.connected) return 'no agent';
+  return a.version ? `agent connected · v${a.version.replace(/^v/, '')}` : 'agent connected';
+}
+
 /** Per-host dots: fyre, pyra and feng always, plus any other host heard of. */
-export function hostDots(hosts: HostSeen[], sessions: Session[], now: number): HostDot[] {
+export function hostDots(hosts: HostSeen[], sessions: Session[], now: number, agents: Record<string, HostAgent> | null = null): HostDot[] {
   const seen = new Map<string, number>();
   const shared = new Set<string>();
   const note = (h: string, ms: number) => {
@@ -141,7 +152,9 @@ export function hostDots(hosts: HostSeen[], sessions: Session[], now: number): H
     const up = !!ms && now - ms < HOST_UP_MS;
     const age = ms ? fmtElapsed(now - ms) : 'never';
     const base = up ? `${host}: active, last heard ${age} ago` : ms ? `${host}: last heard ${age} ago` : `${host}: never heard from`;
-    const label = shared.has(host) ? `${base}, shared token` : base;
+    const withToken = shared.has(host) ? `${base}, shared token` : base;
+    const agent = agentNote(host, agents);
+    const label = agent ? `${withToken} · ${agent}` : withToken;
     return { host, up, age: up ? '' : age, label };
   });
 }

@@ -1,0 +1,50 @@
+name: agent
+
+# Runs the host agent's tests (unit + real-tmux integration) on pull requests
+# that touch agent/**. Nothing is built for deployment here: hosts build the
+# agent themselves (see agent/README.md).
+
+on:
+  pull_request:
+    paths:
+      - "agent/**"
+      - ".github/workflows/agent.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          check-latest: true
+          cache: npm
+          cache-dependency-path: agent/package-lock.json
+
+      - name: Install tmux (for the integration tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
+          tmux -V
+
+      - name: Test
+        working-directory: agent
+        run: |
+          npm ci
+          npm test
+
+      - name: Build and self-test
+        working-directory: agent
+        run: |
+          npm run build
+          bash -n install.sh
+          # No config on the runner: doctor reports that as a problem (exit 1);
+          # the terminal round trip must still pass.
+          node dist/main.js doctor --offline | tee doctor.txt || true
+          grep -q '^ok      terminal round trip:' doctor.txt

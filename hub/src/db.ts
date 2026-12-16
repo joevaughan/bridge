@@ -14,6 +14,20 @@ export interface HostAuth {
   shared_uses: number;
 }
 
+/** 1.3: one audit row per terminal open, keys change and close. Never terminal data. */
+export interface TerminalLogRow {
+  ts: string;
+  username: string;
+  host: string;
+  tmux: string;
+  term: string;
+  action: 'open' | 'keys_on' | 'keys_off' | 'close';
+  detail: string;
+}
+
+/** Terminal audit rows are kept longer than events. */
+export const TERMINAL_LOG_RETAIN_MS = 90 * 24 * 60 * 60 * 1000;
+
 export interface AuthSessionRow {
   hash: string;
   sub: string;
@@ -89,6 +103,12 @@ export class Store {
         sub TEXT NOT NULL, username TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
         created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, expires_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS terminal_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL, username TEXT NOT NULL, host TEXT NOT NULL, tmux TEXT NOT NULL,
+        term TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS terminal_log_ts ON terminal_log (ts);
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
@@ -169,6 +189,21 @@ export class Store {
     return Number(r.n);
   }
 
+  // ---- 1.3: terminal audit ----
+
+  addTerminalLog(r: TerminalLogRow): void {
+    this.db
+      .prepare('INSERT INTO terminal_log (ts, username, host, tmux, term, action, detail) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(r.ts, r.username, r.host, r.tmux, r.term, r.action, r.detail);
+  }
+
+  /** Newest first. */
+  listTerminalLog(limit: number): TerminalLogRow[] {
+    return this.db
+      .prepare('SELECT ts, username, host, tmux, term, action, detail FROM terminal_log ORDER BY id DESC LIMIT ?')
+      .all(limit) as unknown as TerminalLogRow[];
+  }
+
   loadSessions(): Session[] {
     const rows = this.db.prepare('SELECT * FROM sessions').all() as Array<Record<string, unknown>>;
     return rows.map(
@@ -227,6 +262,7 @@ export class Store {
     this.db
       .prepare("DELETE FROM sessions WHERE status = 'ended' AND ended_at IS NOT NULL AND ended_at < ?")
       .run(new Date(nowMs - ENDED_DROP_MS).toISOString());
+    this.db.prepare('DELETE FROM terminal_log WHERE ts < ?').run(new Date(nowMs - TERMINAL_LOG_RETAIN_MS).toISOString());
   }
 
   close(): void {
