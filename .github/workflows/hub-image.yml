@@ -9,6 +9,10 @@ on:
     paths:
       - "hub/**"
       - ".github/workflows/hub-image.yml"
+  # Rebuild every day so a new node:26-slim (a Node security release) reaches
+  # :latest without waiting for a code change. Arcane on fawkes auto-updates.
+  schedule:
+    - cron: "17 5 * * *"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +28,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 26
+          check-latest: true
           cache: npm
           cache-dependency-path: hub/package-lock.json
 
@@ -44,8 +49,22 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: hub
+          pull: true
           platforms: linux/amd64
           push: true
           tags: |
             ghcr.io/joevaughan/bridge-hub:latest
             ghcr.io/joevaughan/bridge-hub:${{ github.sha }}
+
+      # The image is already published at this point. This step only makes a
+      # lagging base image visible: it fails while node:26-slim is behind the
+      # newest Node 26 release, and passes by itself once the base catches up.
+      - name: Check the image runs the latest Node 26
+        run: |
+          image_node=$(docker run --rm ghcr.io/joevaughan/bridge-hub:${{ github.sha }} node --version)
+          latest=$(curl -fsSL https://nodejs.org/dist/index.json | jq -r '[.[] | select(.version | startswith("v26."))][0].version')
+          echo "image: $image_node   latest 26.x: $latest"
+          if [ "$image_node" != "$latest" ]; then
+            echo "::error::The hub image runs Node $image_node but $latest is out. The node:26-slim base image has not caught up yet."
+            exit 1
+          fi

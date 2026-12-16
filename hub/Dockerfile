@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM node:26-slim AS build
 WORKDIR /app
-COPY package.json package-lock.json tsconfig.json ./
+COPY package.json package-lock.json tsconfig.json .npmrc ./
 RUN npm ci
 COPY src ./src
 RUN npm run build
