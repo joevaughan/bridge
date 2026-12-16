@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Bridge</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to sessions</a>
+<header class="top">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true" focusable="false">
+      <circle cx="16" cy="16" r="10.5" fill="none" stroke="currentColor" stroke-width="3.5"/>
+      <circle cx="16" cy="16" r="2.2" fill="currentColor"/>
+    </svg>
+    <h1>Bridge</h1>
+  </div>
+  <ul class="counts" id="counts" aria-label="Summary">
+    <li class="c-blocking"><b id="n-blocking">0</b><span>blocking</span></li>
+    <li class="c-turn"><b id="n-turn">0</b><span>your turn</span></li>
+    <li class="c-working"><b id="n-working">0</b><span>working</span></li>
+  </ul>
+  <ul class="hosts" id="hosts" aria-label="Hosts"></ul>
+  <div class="conn" id="conn" role="status" data-state="connecting"><i class="led" aria-hidden="true"></i><span id="conn-text">connecting</span></div>
+</header>
+
+<div class="banner" id="banner" role="alert" hidden></div>
+
+<main id="main">
+  <p class="allclear" id="allclear" hidden>All clear. Nothing is waiting on you.</p>
+  <p class="connecting" id="connecting">Connecting to the hub&hellip;</p>
+
+  <section class="lane lane-needs" id="lane-needs" aria-labelledby="h-needs" hidden>
+    <h2 id="h-needs"><span>Needs you</span><em id="cnt-needs">0</em></h2>
+    <div class="cards" id="needs"></div>
+  </section>
+
+  <section class="lane lane-turn" id="lane-turn" aria-labelledby="h-turn" hidden>
+    <h2 id="h-turn"><span>Your turn</span><em id="cnt-turn">0</em></h2>
+    <div class="cards" id="turn"></div>
+  </section>
+
+  <section class="lane lane-working" id="lane-working" aria-labelledby="h-working" hidden>
+    <h2 id="h-working"><span>Working</span><em id="cnt-working">0</em></h2>
+    <ul class="rows" id="working"></ul>
+  </section>
+
+  <section class="lane lane-ended" id="lane-ended" aria-labelledby="h-ended" hidden>
+    <h2 id="h-ended"><span>Recently ended</span><em id="cnt-ended">0</em></h2>
+    <ul class="rows" id="ended"></ul>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

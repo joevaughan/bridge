@@ -1,0 +1,169 @@
+# Runbook: fyre (agent-shell and this machine's sessions)
+
+Everything in this file happens on **fyre** (Windows). It has two
+independent parts:
+
+- **Part A — agent-shell:** the tray badge and the notification.
+- **Part B — hooks:** make Claude Code sessions started on fyre report to the hub.
+
+Neither part can harm a session if the hub is not up yet: the shell shows
+"Bridge unreachable" and the hooks time out quietly. For the checks at the
+end of each part to pass, finish `docs/RUNBOOK-fawkes.md` first.
+
+Paths used below:
+
+| What | Where on fyre |
+| --- | --- |
+| agent-shell working copy (git repo `joevaughan/agent-core`) | `C:\Users\joev.8TY20\my-agent` |
+| The shell app inside it | `C:\Users\joev.8TY20\my-agent\agent-shell` |
+| Active profile | `C:\Users\joev.8TY20\my-agent\agent-shell\profiles\sara.json` |
+| Claude Code user settings | `C:\Users\joev.8TY20\.claude\settings.json` |
+| A checkout of this repo (you choose) | e.g. `E:\src\joev\bridge` |
+
+## Part A — agent-shell badge
+
+The change is on the branch `bridge-phase0` of `joevaughan/agent-core`
+(one commit on top of `main`; pull request open on GitHub).
+
+### A1. Get the code (PowerShell, in `C:\Users\joev.8TY20\my-agent`)
+
+```powershell
+cd C:\Users\joev.8TY20\my-agent
+git status                        # expect a clean tree on main; commit or stash anything pending first
+git fetch origin
+git switch bridge-phase0          # try the branch as it is
+```
+
+To make it permanent, merge the pull request on GitHub, then
+`git switch main; git pull`.
+
+Files the branch adds or changes, all under `agent-shell\`: `bridge.js`
+(new), `main.js`, `build\make-icon.py`, `build\icon.badge.png`,
+`build\icon.badge.ico`, `build\icon.overlay.png`, `test\bridge.test.js`
+(new), `package.json` (a `test` script), `README.md`, `BUILD.md`,
+`profiles\work.example.json`. It does not touch `profiles\sara.json`.
+
+### A2. Run the tests (PowerShell, in `C:\Users\joev.8TY20\my-agent\agent-shell`)
+
+```powershell
+cd C:\Users\joev.8TY20\my-agent\agent-shell
+npm test                          # expect 18 passing
+```
+
+### A3. Turn it on (edit one file)
+
+- **File:** `C:\Users\joev.8TY20\my-agent\agent-shell\profiles\sara.json`
+- **Where in the file:** at the top level of the JSON object, for example
+  directly after the `"ui": { … }` block. Add:
+
+```json
+"bridge": {
+  "url": "http://fawkes.8ty20.net:8700",
+  "enabled": true,
+  "token": null
+},
+```
+
+`token` stays `null` unless the hub is given a `BRIDGE_READ_TOKEN`.
+The key is read once at launch, so restart the shell after changing it.
+
+### A4. Try it from source, then build (same folder)
+
+```powershell
+npm run icon                      # regenerates build\icon.* including the badge variants
+npm start                         # run from source for a first look
+```
+
+When it behaves, build and reinstall, because the installed app is what the
+Start menu launches:
+
+```powershell
+npm run dist
+# then run  dist\Agent Shell Setup <version>.exe
+```
+
+### A5. Check
+
+With the hub up and nothing waiting: the tray tooltip reads
+`Sara — all clear`, and the first tray-menu item is a greyed
+`Bridge: all clear`. The log
+`C:\Users\joev.8TY20\my-agent\agent-shell\runtime\logs\supervisor.log`
+has a line `[bridge] connected to …`.
+
+The full 15-step checklist (toast on a new prompt, overlay on the taskbar
+button, behaviour during a hub outage, close-to-tray) is in
+`shell/NOTES.md` in this repo. Two things there need your eye because they
+could not be exercised off-machine: that Windows toasts appear and are
+clickable, and that taskbar pinning and grouping are unchanged now that the
+packaged app sets its AppUserModelID.
+
+### A6. Back out
+
+Set `"enabled": false` in `sara.json` and restart the shell; or
+`git switch main` in `C:\Users\joev.8TY20\my-agent` and rebuild.
+
+## Part B — hooks for sessions on fyre
+
+### B1. Get this repo (PowerShell)
+
+```powershell
+git clone https://github.com/joevaughan/bridge E:\src\joev\bridge
+cd E:\src\joev\bridge\hooks
+```
+
+### B2. Store the token (PowerShell)
+
+The token is the contents of `/home/joev/sites/bridge/token` on fawkes.
+
+```powershell
+Set-Content -NoNewline $HOME\.bridge-token '<TOKEN>'
+```
+
+### B3. Install (PowerShell, in `E:\src\joev\bridge\hooks`)
+
+```powershell
+.\install.ps1 install --host fyre --url http://fawkes.8ty20.net:8700 --token-file $HOME\.bridge-token --dry-run
+.\install.ps1 install --host fyre --url http://fawkes.8ty20.net:8700 --token-file $HOME\.bridge-token
+.\install.ps1 status
+```
+
+- **File changed:** `C:\Users\joev.8TY20\.claude\settings.json` — eleven
+  entries are added under its `hooks` key; nothing else is altered. The
+  dry run prints the exact diff first.
+- **Backup:** `settings.json.bridge-backup-<date>-<time>` in the same folder.
+- If PowerShell blocks the script:
+  `powershell -ExecutionPolicy Bypass -File .\install.ps1 …`, or call
+  Python directly: `py -3 bridge_hooks.py install …`.
+- `status` should end with `reachable`.
+
+The PowerShell wrappers were written for Windows PowerShell 5.1 but could
+not be run in the build workspace. If `install.ps1` misbehaves, the
+`py -3 bridge_hooks.py …` form does the same thing and is tested.
+
+### B4. Start labelled sessions
+
+Sessions already running pick the hooks up without a restart, and appear on
+the page named after their working folder. To give a session a
+`project/role` name, start it with:
+
+```powershell
+E:\src\joev\bridge\hooks\bridge-session.ps1 -Project lattice -Role dev -Directory E:\src\veoj\Lattice
+E:\src\joev\bridge\hooks\bridge-session.ps1 -Project quills-and-swoon -Role editor -Directory E:\src\veoj\quills-and-swoon
+```
+
+Extra arguments for `claude` go through `-ClaudeArgs '--model','opus'`.
+Project and role must be lower-case letters, digits and hyphens.
+
+### B5. Check
+
+In a session on fyre, ask for something that needs a permission and leave
+the prompt unanswered. Within a few seconds
+`http://fawkes.8ty20.net:8700/` shows an amber card for it, and (with
+Part A done) the shell raises one notification.
+
+### B6. Back out
+
+```powershell
+cd E:\src\joev\bridge\hooks
+.\install.ps1 uninstall
+```

@@ -1,0 +1,51 @@
+name: hub image
+
+# Builds hub/ and publishes ghcr.io/joevaughan/bridge-hub.
+# Arcane on fawkes pulls :latest (it already holds ghcr.io credentials).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "hub/**"
+      - ".github/workflows/hub-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+
+      - name: Test
+        working-directory: hub
+        run: |
+          npm ci
+          npm test
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: hub
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/joevaughan/bridge-hub:latest
+            ghcr.io/joevaughan/bridge-hub:${{ github.sha }}

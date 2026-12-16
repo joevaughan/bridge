@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# bridge-session: start or attach to a labelled Claude Code session in tmux.
+#   bridge-session <project> <role> [directory] [-- extra claude args]
+#   bridge-session --list
+# The tmux session is named <project>/<role> and BRIDGE_LABEL=<project>/<role> is set for it,
+# so the Bridge hooks can send it as X-Bridge-Label. Works with bash 3.2 (macOS).
+# Test/override knobs: BRIDGE_TMUX (tmux binary, default "tmux"), BRIDGE_CLAUDE (default "claude").
+
+TMUX_BIN=${BRIDGE_TMUX:-tmux}
+CLAUDE_BIN=${BRIDGE_CLAUDE:-claude}
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: bridge-session <project> <role> [directory] [-- extra claude args]
+       bridge-session --list
+project and role: lowercase letters, digits and '-', not starting with '-' (e.g. tintean dev).
+USAGE
+}
+
+die() { echo "bridge-session: $*" >&2; exit 1; }
+
+need_tmux() {
+  command -v "$TMUX_BIN" >/dev/null 2>&1 ||
+    die "tmux is not installed (or not on PATH). Install it first: sudo apt install tmux (Debian) or brew install tmux (macOS)."
+}
+
+valid_part() {
+  case "$1" in
+    ''|-*|*[!a-z0-9-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# Single-quote a string for a POSIX shell.
+shq() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+if [ "$1" = "--list" ] || [ "$1" = "-l" ]; then
+  need_tmux
+  found=0
+  out=$("$TMUX_BIN" list-sessions -F '#{session_name} #{session_attached} #{session_windows}' 2>/dev/null) || out=""
+  while read -r name attached windows; do
+    [ -n "$name" ] || continue
+    proj=${name%%/*}
+    role=${name#*/}
+    case "$name" in */*/*) continue ;; esac
+    [ "$proj/$role" = "$name" ] || continue
+    valid_part "$proj" && valid_part "$role" || continue
+    if [ "$attached" -gt 0 ] 2>/dev/null; then state=attached; else state=detached; fi
+    printf '%s\t%s\n' "$name" "$state"
+    found=1
+  done <<EOF_LIST
+$out
+EOF_LIST
+  [ "$found" -eq 1 ] || echo "no project/role tmux sessions running" >&2
+  exit 0
+fi
+
+if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then usage; exit 0; fi
+
+[ $# -ge 2 ] || { usage; exit 1; }
+project=$1
+role=$2
+shift 2
+valid_part "$project" || die "bad project '$project': use lowercase letters, digits and '-' only (tmux rewrites '.' and ':' in session names)."
+valid_part "$role" || die "bad role '$role': use lowercase letters, digits and '-' only (tmux rewrites '.' and ':' in session names)."
+
+dir=$PWD
+if [ $# -gt 0 ] && [ "$1" != "--" ]; then
+  dir=$1
+  shift
+fi
+if [ $# -gt 0 ]; then
+  [ "$1" = "--" ] || { usage; die "unexpected argument '$1' (put extra claude arguments after --)"; }
+  shift
+fi
+
+need_tmux
+[ -d "$dir" ] || die "directory '$dir' does not exist"
+dir=$(cd "$dir" && pwd) || die "cannot enter '$dir'"
+
+name="$project/$role"
+label=$name
+target="=$name"
+
+if ! "$TMUX_BIN" has-session -t "$target" 2>/dev/null; then
+  cmd="exec env BRIDGE_LABEL=$(shq "$label") $(shq "$CLAUDE_BIN")"
+  for a in "$@"; do cmd="$cmd $(shq "$a")"; done
+  "$TMUX_BIN" new-session -d -s "$name" -c "$dir" "$cmd" || die "tmux could not create session '$name'"
+  # Also in the session environment, so extra windows/panes opened in it carry the label.
+  "$TMUX_BIN" set-environment -t "$target" BRIDGE_LABEL "$label" 2>/dev/null
+  echo "bridge-session: created $name in $dir" >&2
+else
+  echo "bridge-session: $name already exists, attaching" >&2
+fi
+
+if [ ! -t 0 ] || [ ! -t 1 ]; then
+  echo "bridge-session: no terminal here, not attaching. Attach with: tmux attach -t '$name'" >&2
+  exit 0
+fi
+if [ -n "$TMUX" ]; then
+  exec "$TMUX_BIN" switch-client -t "$target"
+fi
+exec "$TMUX_BIN" attach-session -t "$target"

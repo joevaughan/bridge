@@ -1,0 +1,9 @@
+node_modules
+dist
+npm-debug.log
+*.db
+*.db-*
+.git
+Dockerfile
+.dockerignore
+data

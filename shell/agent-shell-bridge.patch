@@ -1,0 +1,1518 @@
+diff --git a/agent-shell/BUILD.md b/agent-shell/BUILD.md
+index 11540e2..9b7847b 100644
+--- a/agent-shell/BUILD.md
++++ b/agent-shell/BUILD.md
+@@ -1,7 +1,7 @@
+ # Packaging
+ 
+ ```
+-npm run icon    # regenerate build/icon.ico and icon.png (stdlib Python only)
++npm run icon    # regenerate build/icon.* -- app icon and the Bridge badge variants (stdlib Python only)
+ npm run pack    # unpacked app in dist/win-unpacked -- fast, for checking
+ npm run dist    # installer + portable exe in dist/
+ ```
+diff --git a/agent-shell/README.md b/agent-shell/README.md
+index c34eaa9..403833d 100644
+--- a/agent-shell/README.md
++++ b/agent-shell/README.md
+@@ -123,6 +123,46 @@ The property that matters: a copied blob **cannot** be decrypted by another
+ user or on another hardware. Personal credentials on a work clone are inert
+ by construction rather than by a rule someone has to remember.
+ 
++## Bridge: sessions waiting on you
++
++Claude Code sessions on other machines (and in terminals nobody is looking
++at) stop to ask permission or a question and then simply wait. The Bridge hub
++— a separate service on fawkes that every session's hooks report to — knows
++which ones are waiting. With the Bridge on, the shell follows the hub's event
++stream and shows it where you will see it:
++
++- **Tray tooltip** — `Sara — 2 waiting on you (1 more finished)`, `Sara — all
++  clear`, or `Sara — Bridge unreachable`.
++- **Tray icon** — gains an amber dot while anything is blocking; on Windows
++  the taskbar button gets the same dot as an overlay, on macOS the Dock shows
++  the count.
++- **Tray menu** — a first item, `Bridge: 2 waiting…`, opens the hub's page in
++  your browser.
++- **One notification per session that newly needs you** — not on every
++  update, and not again while it stays waiting. Sessions already waiting when
++  the shell starts get a single summary instead. Clicking one brings the
++  window back and opens the page.
++
++It is **off unless the profile turns it on**:
++
++```json
++"bridge": { "url": "http://fawkes.8ty20.net:8700", "enabled": true, "token": null }
++```
++
++`token` is only needed if the hub was started with `BRIDGE_READ_TOKEN`; it is
++sent as `Authorization: Bearer`. Without the key, or with `enabled: false`,
++nothing starts and nothing on screen changes.
++
++It needs the hub running; it does not replace it. If the hub is down the
++tooltip says "unreachable", the log (`runtime/logs/supervisor.log`, lines
++tagged `[bridge]`) gets one line, and the shell keeps retrying quietly in the
++background — every 30 s at most — and picks up again by itself when the hub
++comes back. Nothing else in the shell is affected.
++
++The setting is read **once at launch**: after changing `bridge` in the
++profile, quit from the tray and start the shell again. And as below, the
++installed app only gets this feature after `npm run dist` and a reinstall.
++
+ ## Known rough edges
+ 
+ - `node-pty` is a native module. After an Electron upgrade the Chat tab will
+diff --git a/agent-shell/bridge.js b/agent-shell/bridge.js
+new file mode 100644
+index 0000000..ffcfb1c
+--- /dev/null
++++ b/agent-shell/bridge.js
+@@ -0,0 +1,384 @@
++/*
++ * bridge.js — follow the Bridge hub, so no Claude Code session waits unnoticed.
++ *
++ * THE PROBLEM THIS SOLVES
++ * Claude Code sessions run on three machines (fyre, pyra, feng), mostly in
++ * terminals nobody is looking at. A session that stops to ask permission
++ * simply sits there -- for minutes, sometimes hours -- because nothing on the
++ * screen you ARE looking at says so. The Bridge hub on fawkes collects every
++ * session's lifecycle from hooks; this module is the shell's ear on it, so the
++ * one app that is always open (and always in the tray) can say "two sessions
++ * are waiting on you" without anyone having to go and look.
++ *
++ * WHY NO ELECTRON HERE
++ * Everything in this file runs under plain Node, so it can be tested with
++ * `node --test` without a 200 MB Electron download and without a display.
++ * main.js owns the tray, the overlay icon and the notifications; this file
++ * only turns a network stream into plain callbacks and plain strings.
++ *
++ * WHY HAND-ROLLED SSE
++ * The hub speaks Server-Sent Events. Node has no EventSource in the main
++ * process that would let us send an Authorization header and control the
++ * reconnect policy, and a dependency for ~60 lines of line parsing would be
++ * one more thing to audit in an app that already bundles a pty. http/https
++ * from the standard library do the job.
++ *
++ * THE RULE THAT MATTERS: A HUB OUTAGE IS NOT THE SHELL'S PROBLEM.
++ * fawkes gets powered off, rebooted, moved. The shell must not care: every
++ * failure here is caught, logged ONCE per change of state (not once per
++ * retry, or a night with fawkes off would write thousands of identical
++ * lines), and otherwise silent. Reconnection is forever, with capped
++ * exponential backoff and jitter so a restarted hub is not stampeded by every
++ * shell at the same instant.
++ */
++const http = require('http');
++const https = require('https');
++
++const BLOCKING = new Set(['needs_permission', 'needs_input']);
++
++// Real-world timings. Injectable through start({ timing }) so the tests can
++// run the whole reconnect story in milliseconds instead of minutes.
++const DEFAULT_TIMING = {
++  initialDelay: 1000,     // first retry after 1 s ...
++  maxDelay: 30000,        // ... doubling, never more than 30 s apart
++  // The hub sends a comment heartbeat every 20 s. Three missed beats means
++  // the connection is dead even if TCP has not noticed -- which, through a
++  // NAT or a sleeping laptop's Wi-Fi, it can fail to do for a very long time.
++  idleTimeout: 60000,
++};
++
++/* --- small pure helpers ---------------------------------------------- */
++
++/** Base URL without trailing slashes, or null if it is not http(s). */
++function baseUrl(url) {
++  const s = String(url || '').trim().replace(/\/+$/, '');
++  return /^https?:\/\/[^/]/i.test(s) ? s : null;
++}
++
++/** The waiting page. Only ever http(s): this goes to shell.openExternal. */
++function hubPageUrl(url) {
++  const b = baseUrl(url);
++  return b ? `${b}/` : null;
++}
++
++function eventsUrl(url) {
++  const b = baseUrl(url);
++  return b ? `${b}/api/events` : null;
++}
++
++/** One line, trimmed, cut at `max` characters with an ellipsis. */
++function excerpt(text, max = 140) {
++  const s = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
++  if (s.length <= max) return s;
++  return `${s.slice(0, max - 1).trimEnd()}…`;
++}
++
++/** `project · role (host)`, degrading gracefully when parts are missing. */
++function sessionName(s) {
++  const sess = s || {};
++  const head = [sess.project, sess.role].filter((x) => x && String(x).trim())
++    .join(' · ')
++    || sess.title || (sess.id ? `session ${String(sess.id).slice(0, 8)}` : 'a session');
++  return sess.host ? `${head} (${sess.host})` : head;
++}
++
++function notificationTitle(s) {
++  return `${sessionName(s)} needs you`;
++}
++
++function notificationBody(s) {
++  const sess = s || {};
++  const d = excerpt(sess.detail, 140);
++  if (d) return d;
++  return sess.status === 'needs_permission' ? 'Waiting for a permission decision'
++                                             : 'Waiting for your answer';
++}
++
++function summaryTitle(count) {
++  return count === 1 ? '1 session is waiting on you'
++                     : `${count} sessions are waiting on you`;
++}
++
++function summaryBody(sessions) {
++  const list = (sessions || []).slice(0, 3).map(sessionName);
++  const more = (sessions || []).length - list.length;
++  return list.join(', ') + (more > 0 ? `, and ${more} more` : '');
++}
++
++/**
++ * What goes after the agent's name in the tray tooltip.
++ * status: 'live' | 'unreachable' | anything else (connecting).
++ */
++function tooltipSuffix(status, blocking, yourTurn) {
++  if (status === 'unreachable') return 'Bridge unreachable';
++  if (status !== 'live') return 'Bridge connecting…';
++  if (blocking > 0) {
++    return `${blocking} waiting on you` + (yourTurn > 0 ? ` (${yourTurn} more finished)` : '');
++  }
++  if (yourTurn > 0) return `nothing blocking (${yourTurn} finished)`;
++  return 'all clear';
++}
++
++/** The first tray-menu item: { label, enabled }. Enabled means "opens the page". */
++function menuItem(status, blocking, yourTurn) {
++  if (status === 'unreachable') return { label: 'Bridge: unreachable', enabled: false };
++  if (status !== 'live') return { label: 'Bridge: connecting…', enabled: false };
++  if (blocking > 0) return { label: `Bridge: ${blocking} waiting…`, enabled: true };
++  // Finished sessions are not blocking, but the page is still the place to
++  // see them, so the item stays clickable rather than claiming "all clear".
++  if (yourTurn > 0) return { label: `Bridge: ${yourTurn} finished…`, enabled: true };
++  return { label: 'Bridge: all clear', enabled: false };
++}
++
++/* --- the reducer -------------------------------------------------------- */
++
++/**
++ * Previous snapshot + next hub state -> what the shell should do.
++ *
++ * Pure, so the notification rules -- the part most likely to be wrong in a
++ * way that is maddening in daily use -- are tested without Electron:
++ *   - notify when a session NEWLY becomes blocking, once;
++ *   - not again while it stays blocking (needs_permission -> needs_input is
++ *     still the same wait);
++ *   - again if it leaves blocking and later blocks again;
++ *   - on the very first state (prev null) one summary instead of a burst;
++ *   - stale sessions (no event for 12 h) never notify and never count.
++ *
++ * Counts are computed from the sessions rather than taken from the hub's
++ * numbers, so the badge and the notifications can never disagree about what
++ * "blocking" means. The hub's numbers are a fallback for a payload without
++ * a sessions array.
++ *
++ * `snapshot` in the result is what to pass back in as `prev` next time.
++ */
++function reduce(prev, state) {
++  const st = state || {};
++  const sessions = Array.isArray(st.sessions) ? st.sessions : null;
++  const live = (sessions || []).filter((s) => s && !s.stale);
++
++  const blockingNow = live.filter((s) => BLOCKING.has(s.status));
++  const blocking = sessions ? blockingNow.length : (Number(st.blocking) || 0);
++  const yourTurn = sessions ? live.filter((s) => s.status === 'done').length
++                            : (Number(st.yourTurn) || 0);
++  const working = sessions ? live.filter((s) => s.status === 'working').length
++                           : (Number(st.working) || 0);
++
++  const ids = new Set(blockingNow.map((s) => s.id));
++  let newlyBlocking = [];
++  let summaryOnConnect = null;
++  if (!prev) {
++    // First state this shell has ever seen: whatever is blocking was
++    // blocking before we were listening. One summary, not a burst.
++    if (blockingNow.length) {
++      summaryOnConnect = {
++        count: blockingNow.length,
++        title: summaryTitle(blockingNow.length),
++        body: summaryBody(blockingNow),
++      };
++    }
++  } else {
++    const before = new Set(prev.blockingIds || []);
++    newlyBlocking = blockingNow.filter((s) => !before.has(s.id));
++  }
++
++  return {
++    blocking, yourTurn, working,
++    tooltipSuffix: tooltipSuffix('live', blocking, yourTurn),
++    newlyBlocking,
++    summaryOnConnect,
++    snapshot: { blockingIds: [...ids] },
++  };
++}
++
++/* --- SSE parsing ---------------------------------------------------------- */
++
++/**
++ * A push-style SSE parser. Feed it text chunks in whatever pieces the socket
++ * delivers -- a frame split mid-line, or several frames in one chunk -- and
++ * it calls onEvent({ event, data }) once per complete frame.
++ *
++ * Follows the parts of the spec the hub uses: `event:` and `data:` fields
++ * (multi-line data joined with \n), comment lines starting with `:` ignored
++ * (the heartbeats), CRLF / LF / CR line endings, a blank line dispatches.
++ */
++function createParser(onEvent) {
++  let buf = '';
++  let event = '';
++  let data = [];
++
++  const line = (l) => {
++    if (l === '') {
++      if (data.length) onEvent({ event: event || 'message', data: data.join('\n') });
++      event = '';
++      data = [];
++      return;
++    }
++    if (l[0] === ':') return;                 // comment: a heartbeat
++    const i = l.indexOf(':');
++    const field = i === -1 ? l : l.slice(0, i);
++    let value = i === -1 ? '' : l.slice(i + 1);
++    if (value[0] === ' ') value = value.slice(1);
++    if (field === 'event') event = value;
++    else if (field === 'data') data.push(value);
++    // id / retry / unknown fields: not used by the hub, ignored.
++  };
++
++  return {
++    push(chunk) {
++      buf += chunk;
++      for (;;) {
++        const m = /\r\n|\r|\n/.exec(buf);
++        if (!m) break;
++        // A lone \r at the very end might be the first half of \r\n; wait
++        // for the next chunk rather than splitting one line ending into two.
++        if (m[0] === '\r' && m.index === buf.length - 1) break;
++        const l = buf.slice(0, m.index);
++        buf = buf.slice(m.index + m[0].length);
++        line(l);
++      }
++    },
++  };
++}
++
++/* --- the client ------------------------------------------------------------ */
++
++/** Next reconnect delay: exponential, capped, with +-20% jitter. */
++function backoffDelay(attempt, timing, random = Math.random) {
++  const base = Math.min(timing.maxDelay, timing.initialDelay * (2 ** attempt));
++  return Math.min(timing.maxDelay, Math.round(base * (0.8 + 0.4 * random())));
++}
++
++/**
++ * Follow <url>/api/events forever.
++ *
++ * @param {object} opts
++ *  - url:      the hub, e.g. http://fawkes.8ty20.net:8700
++ *  - token:    optional read token, sent as Authorization: Bearer
++ *  - onState:  (state) => void        every parsed `state` event
++ *  - onStatus: ('live'|'unreachable', reason) => void   on CHANGE only
++ *  - log:      (line) => void         once per change of status
++ *  - timing:   optional overrides of DEFAULT_TIMING (tests)
++ * @returns {{ stop(): void }}
++ */
++function start(opts) {
++  const { url, token, onState, onStatus, log } = opts || {};
++  const timing = { ...DEFAULT_TIMING, ...((opts && opts.timing) || {}) };
++  const say = (line) => { try { if (log) log(line); } catch { /* never fatal */ } };
++
++  const target = eventsUrl(url);
++  if (!target) {
++    say(`not started: "${url}" is not an http(s) URL`);
++    return { stop() {} };
++  }
++
++  let stopped = false;
++  let attempt = 0;
++  let req = null;
++  let retryTimer = null;
++  let idleTimer = null;
++  let status = null;            // last status REPORTED, so changes are logged once
++  let badFrameLogged = false;
++
++  const setStatus = (next, reason) => {
++    if (next === status) return;
++    status = next;
++    say(next === 'live' ? `connected to ${target}`
++                        : `unreachable (${reason}); retrying quietly`);
++    try { if (onStatus) onStatus(next, reason); } catch (err) {
++      say(`status handler failed: ${err.message}`);
++    }
++  };
++
++  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
++
++  const connect = () => {
++    retryTimer = null;
++    if (stopped) return;
++    let finished = false;
++
++    // One exit per attempt, however many of error/end/close/timeout fire.
++    const fail = (reason) => {
++      if (finished) return;
++      finished = true;
++      clearIdle();
++      if (req) { try { req.destroy(); } catch { /* already gone */ } }
++      req = null;
++      if (stopped) return;
++      setStatus('unreachable', reason);
++      const delay = backoffDelay(attempt, timing);
++      attempt += 1;
++      retryTimer = setTimeout(connect, delay);
++    };
++
++    const armIdle = () => {
++      clearIdle();
++      idleTimer = setTimeout(() => fail(`no data for ${Math.round(timing.idleTimeout / 1000)} s`),
++                             timing.idleTimeout);
++    };
++
++    const headers = { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' };
++    if (typeof token === 'string' && token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
++
++    try {
++      const lib = target.startsWith('https:') ? https : http;
++      req = lib.get(target, { headers }, (res) => {
++        if (res.statusCode !== 200) {
++          res.resume();
++          fail(`HTTP ${res.statusCode}`);
++          return;
++        }
++        res.setEncoding('utf8');      // multi-byte characters split across chunks stay whole
++        const parser = createParser((ev) => {
++          if (ev.event !== 'state') return;
++          let state;
++          try {
++            state = JSON.parse(ev.data);
++          } catch (err) {
++            if (!badFrameLogged) { badFrameLogged = true; say(`ignoring a malformed state event: ${err.message}`); }
++            return;
++          }
++          // Only a real state event proves the hub is there and speaking our
++          // language; an open socket alone does not reset the backoff. The
++          // state goes out BEFORE the status, so a listener never paints a
++          // momentary "all clear" between "connecting" and the real counts.
++          attempt = 0;
++          try { if (onState) onState(state); } catch (err) {
++            say(`state handler failed: ${err.message}`);
++          }
++          setStatus('live');
++        });
++        res.on('data', (chunk) => {
++          armIdle();
++          try { parser.push(chunk); } catch (err) { fail(`parse: ${err.message}`); }
++        });
++        res.on('end', () => fail('the hub closed the stream'));
++        res.on('close', () => fail('connection closed'));
++        res.on('error', (err) => fail(err.message));
++      });
++      req.on('error', (err) => fail(err.code || err.message));
++      // Covers the connect itself too: a powered-off host can leave a SYN
++      // unanswered for a long time.
++      armIdle();
++    } catch (err) {
++      fail(err.message);
++    }
++  };
++
++  connect();
++
++  return {
++    stop() {
++      stopped = true;
++      clearIdle();
++      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
++      if (req) { try { req.destroy(); } catch { /* already gone */ } req = null; }
++    },
++  };
++}
++
++module.exports = {
++  start, reduce, createParser, backoffDelay,
++  baseUrl, hubPageUrl, eventsUrl, excerpt, sessionName,
++  notificationTitle, notificationBody, summaryTitle, summaryBody,
++  tooltipSuffix, menuItem, BLOCKING, DEFAULT_TIMING,
++};
+diff --git a/agent-shell/build/icon.badge.ico b/agent-shell/build/icon.badge.ico
+new file mode 100644
+index 0000000000000000000000000000000000000000..32a630c712a994df1d9cb0c28107a5ef0ad9f841
+GIT binary patch
+literal 5049
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/agent-shell/build/icon.badge.png b/agent-shell/build/icon.badge.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..210bd5484036a99c1c9a842f92d6dea94f8a9e45
+GIT binary patch
+literal 11714
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/agent-shell/build/icon.overlay.png b/agent-shell/build/icon.overlay.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cdcd8beb9ae9b168bc058f2a556048d6716c7c7
+GIT binary patch
+literal 363
+zcmV-x0hIoUP)<h;3K|Lk000e1NJLTq001BW001Be1^@s6b9#F80003pNkl<Zc-muN
+zAQJG22=N1PJP^+Z;{8DU9}Vw^%7N7IGf)cv4U>l&{GUV&(j!la#ULN|lVLGB?k71!
+zfEx6H_&g!QJ?+H6m<UIJ%+e>t^7q&bitrTwzo<_3|J{{}|9|gSLBSv~kQ_)24oAEv
+z=m=bvgM5k2Qd}6M7Dve7b_6ueF@k+^i44&eqhpX>9MQp#%>ft*4iu#1S`Nb?Gq5F0
+zY*~$JJ|{9H<dGdPA3e^gWjPFENfYyt;~qtllmtgg!o(5^{0z{d6D6xr+j1Djl11Y&
+zf}a`*kAws{p8>sMp+)fHiH7|Q=<z};%V8MZJ_cH+enPona5-S0qF}%i;ecnu0WXLK
+zwkRI(%4kqj#{=FV85B*j0dJHJie~ws=$H(OuGygIoYJd%4gj9q)kl9EQ*r<R002ov
+JPDHLkV1ha6mihny
+
+literal 0
+HcmV?d00001
+
+diff --git a/agent-shell/build/make-icon.py b/agent-shell/build/make-icon.py
+index 44ad683..4975d0d 100644
+--- a/agent-shell/build/make-icon.py
++++ b/agent-shell/build/make-icon.py
+@@ -16,8 +16,24 @@ clone, and an "S" would be wrong the moment it becomes something else.
+ 
+ Drawn at 4x and averaged down, which is the whole anti-aliasing story.
+ 
++THE BADGE VARIANTS (the Bridge)
++--------------------------------
++When a Claude Code session somewhere is waiting on you, the tray icon swaps
++to the same mark with an amber dot in its lower-right corner -- the Bridge's
++"needs you" amber, so the tray and the hub page agree on what that colour
++means. The dot sits on a small dark halo so it stays separate from the ring
++at 16px. Windows also gets a bare dot for the taskbar overlay
++(win.setOverlayIcon), which Windows draws over the corner of the taskbar
++button at 16px.
++
++Named icon.badge.* and icon.overlay.* -- NOT icon-badge.* -- on purpose:
++package.json's `build.files` packs `build/icon.*`, and a hyphenated name
++would silently be left out of the installed app.
++
+ Usage:  python build/make-icon.py
+ Writes: build/icon.png (512) and build/icon.ico (16..256)
++        build/icon.badge.png (512) and build/icon.badge.ico (16..64)
++        build/icon.overlay.png (32)
+ """
+ import struct
+ import zlib
+@@ -27,11 +43,15 @@ HERE = Path(__file__).resolve().parent
+ 
+ BG = (0x0E, 0x14, 0x12)          # --bg
+ ACCENT = (0x58, 0xC8, 0xB4)      # --accent
++AMBER = (0xFB, 0xBF, 0x24)       # the Bridge's "needs you"
+ SS = 4                           # supersampling factor
+ 
+ 
+-def draw(size):
+-    """Render one square RGBA image, returned as a list of rows of pixels."""
++def draw(size, badge=False):
++    """Render one square RGBA image, returned as a list of rows of pixels.
++
++    badge=True adds the amber dot in the lower-right corner.
++    """
+     n = size * SS
+     cx = cy = (n - 1) / 2.0
+ 
+@@ -40,6 +60,9 @@ def draw(size):
+     r_in = n * 0.32           # inner edge of the ring
+     r_core = n * 0.15         # the solid centre
+     r_plate = n * 0.50        # the dark round plate behind everything
++    bx = by = n * 0.74        # the badge's centre, lower right
++    r_dot = n * 0.20          # the amber dot
++    r_halo = n * 0.26         # dark halo separating it from the ring
+ 
+     rows = []
+     for y in range(n):
+@@ -47,14 +70,42 @@ def draw(size):
+         dy2 = (y - cy) ** 2
+         for x in range(n):
+             d = (dy2 + (x - cx) ** 2) ** 0.5
+-            if d <= r_core or (r_in <= d <= r_out):
++            db = ((y - by) ** 2 + (x - bx) ** 2) ** 0.5 if badge else n
++            if db <= r_dot:
++                row.append((*AMBER, 255))
++            elif db <= r_halo:
++                row.append((*BG, 255))
++            elif d <= r_core or (r_in <= d <= r_out):
+                 row.append((*ACCENT, 255))
+             elif d <= r_plate:
+                 row.append((*BG, 255))
+             else:
+                 row.append((0, 0, 0, 0))      # transparent outside the plate
+         rows.append(row)
++    return downsample(rows, size)
++
+ 
++def draw_dot(size):
++    """The taskbar overlay: an amber dot on a dark halo, nothing else."""
++    n = size * SS
++    c = (n - 1) / 2.0
++    rows = []
++    for y in range(n):
++        row = []
++        for x in range(n):
++            d = ((y - c) ** 2 + (x - c) ** 2) ** 0.5
++            if d <= n * 0.38:
++                row.append((*AMBER, 255))
++            elif d <= n * 0.50:
++                row.append((*BG, 255))
++            else:
++                row.append((0, 0, 0, 0))
++        rows.append(row)
++    return downsample(rows, size)
++
++
++def downsample(rows, size):
++    """Average each SS x SS block of a supersampled image down to one pixel."""
+     # Average each SS x SS block down to one pixel. Alpha-weighted, so the
+     # edge against transparency does not darken into a grey halo.
+     out = []
+@@ -122,3 +173,13 @@ if __name__ == "__main__":
+ 
+     print(f"icon.png  512x512  {(HERE / 'icon.png').stat().st_size} bytes")
+     print(f"icon.ico  {sizes}  {(HERE / 'icon.ico').stat().st_size} bytes")
++
++    # The Bridge's variants. The badge .ico stops at 64: it is only ever a
++    # tray icon, and the 128/256 frames would add weight nobody sees.
++    (HERE / "icon.badge.png").write_bytes(png_bytes(draw(512, badge=True)))
++    tray_sizes = [16, 20, 24, 32, 40, 48, 64]
++    (HERE / "icon.badge.ico").write_bytes(
++        ico_bytes([(s, png_bytes(draw(s, badge=True))) for s in tray_sizes]))
++    (HERE / "icon.overlay.png").write_bytes(png_bytes(draw_dot(32)))
++    for name in ("icon.badge.png", "icon.badge.ico", "icon.overlay.png"):
++        print(f"{name}  {(HERE / name).stat().st_size} bytes")
+diff --git a/agent-shell/main.js b/agent-shell/main.js
+index 58e7c98..053debf 100644
+--- a/agent-shell/main.js
++++ b/agent-shell/main.js
+@@ -27,7 +27,8 @@
+  *      read what's on the chat terminal and type into it directly.
+  */
+ const { app, BrowserWindow, WebContentsView, ipcMain, shell, dialog,
+-        clipboard, nativeTheme, nativeImage, Tray, Menu } = require('electron');
++        clipboard, nativeTheme, nativeImage, Tray, Menu,
++        Notification } = require('electron');
+ const path = require('path');
+ const fs = require('fs');
+ const os = require('os');
+@@ -41,6 +42,7 @@ const control = require('./control');
+ const preflight = require('./preflight');
+ const vendor = require('./vendor');
+ const themeBridge = require('./theme-bridge');
++const bridge = require('./bridge');
+ 
+ /**
+  * Put the package managers' bin directories back on PATH.
+@@ -140,6 +142,13 @@ let overlayOpen = false;
+ let trackingWatcher = null;
+ let controlChannel = null;
+ let vendorServer = null;
++// The Bridge (bridge.js): all null unless the profile enables it. See startBridge.
++let bridgeClient = null;
++let bridgeHub = null;         // { url, token, page }, captured once at boot
++let bridgeView = null;        // { status, blocking, yourTurn } for the tray
++let bridgeSnapshot = null;    // the reducer's memory of who was blocking
++let bridgeBadged = false;
++const bridgeNotes = new Set();   // live notifications, held so a click still lands
+ 
+ /** Tab visibility, default tab and theme, with fallbacks for an older profile.
+  *
+@@ -476,9 +485,10 @@ function prepareBoardSession(vendorPort) {
+  * that is always reachable to bring the window back or to quit properly,
+  * and an agent that is meant to be "always there" should show that it is.
+  */
+-function trayIconPath() {
+-  const ico = path.join(__dirname, 'build', 'icon.ico');
+-  const png = path.join(__dirname, 'build', 'icon.png');
++function trayIconPath(name = 'icon') {
++  // `name` picks a variant: 'icon.badge' is the Bridge's amber-dot version.
++  const ico = path.join(__dirname, 'build', `${name}.ico`);
++  const png = path.join(__dirname, 'build', `${name}.png`);
+   // macOS cannot use an .ico; Windows prefers it.
+   if (process.platform === 'darwin') return fs.existsSync(png) ? png : ico;
+   return fs.existsSync(ico) ? ico : png;
+@@ -507,8 +517,8 @@ function trayIconPath() {
+  *
+  * Windows is left alone: it takes the .ico and sizes it itself.
+  */
+-function trayImage() {
+-  const img = nativeImage.createFromPath(trayIconPath());
++function trayImage(name) {
++  const img = nativeImage.createFromPath(trayIconPath(name));
+   if (img.isEmpty() || process.platform !== 'darwin') return img;
+   const small = img.resize({ width: 22, height: 22, quality: 'best' });
+   try {
+@@ -540,6 +550,7 @@ function buildTrayMenu() {
+   if (!tray) return;
+   const who = (profile && (profile.display_name || profile.name)) || 'Agent';
+   tray.setContextMenu(Menu.buildFromTemplate([
++    ...bridgeMenuItems(),
+     { label: `Show ${who}`, click: showWindow },
+     { type: 'separator' },
+     // Named so it cannot be mistaken for the X: this one stops everything.
+@@ -564,6 +575,151 @@ function createTray() {
+   tray.on('double-click', showWindow);
+ }
+ 
++/* --- the Bridge ------------------------------------------------------ */
++
++/*
++ * The Bridge hub tracks every Claude Code session on every machine; bridge.js
++ * follows its event stream. Everything below only turns that into the tray,
++ * the taskbar and notifications.
++ *
++ * Off unless the profile says `bridge.enabled: true` with an http(s) url, and
++ * then nothing here runs and nothing on screen changes. Read ONCE at boot:
++ * unlike close_to_tray, a change needs a relaunch, because a live swap would
++ * mean tearing down a network client mid-reconnect for a setting that
++ * changes about once per machine. The README says so.
++ *
++ * Every Electron call here is wrapped. The badge is a convenience, and a
++ * convenience must never take the window down -- least of all because a
++ * server on another machine is switched off.
++ */
++function bridgeConfig() {
++  const b = profile && profile.bridge;
++  if (!b || typeof b !== 'object' || b.enabled !== true) return null;
++  const page = bridge.hubPageUrl(b.url);
++  if (!page) return null;
++  return { url: b.url, token: typeof b.token === 'string' ? b.token : null, page };
++}
++
++function bridgeLog(line) {
++  try {
++    fs.appendFileSync(path.join(ROOT, 'agent-shell', 'runtime', 'logs', 'supervisor.log'),
++                      `[bridge] ${line}` + String.fromCharCode(10));
++  } catch { /* not fatal */ }
++}
++
++function openBridgePage() {
++  // hubPageUrl only ever returns http(s), so a mistyped profile cannot hand
++  // openExternal a file: or javascript: URL.
++  if (!bridgeHub) return;
++  try {
++    shell.openExternal(bridgeHub.page).catch(() => { /* no browser: nothing to do */ });
++  } catch { /* same */ }
++}
++
++/** The first tray-menu entries; empty (so the menu is unchanged) when off. */
++function bridgeMenuItems() {
++  if (!bridgeHub || !bridgeView) return [];
++  const m = bridge.menuItem(bridgeView.status, bridgeView.blocking, bridgeView.yourTurn);
++  return [{ label: m.label, enabled: m.enabled, click: openBridgePage },
++          { type: 'separator' }];
++}
++
++/** Tooltip, tray image, taskbar overlay and dock badge, all from bridgeView. */
++function applyBridgeView() {
++  if (!bridgeView) return;
++  const who = (profile && (profile.display_name || profile.name)) || 'Agent';
++  const { status, blocking, yourTurn } = bridgeView;
++  // An unreachable hub shows no badge: its last count is no longer known to
++  // be true, and the tooltip and menu already say "unreachable".
++  const badged = status === 'live' && blocking > 0;
++  const edge = badged !== bridgeBadged;
++  bridgeBadged = badged;
++
++  try {
++    if (tray) {
++      tray.setToolTip(`${who} — ${bridge.tooltipSuffix(status, blocking, yourTurn)}`);
++      if (edge) {
++        const img = trayImage(badged ? 'icon.badge' : undefined);
++        // A missing badge file gives an EMPTY image, and an empty image makes
++        // the tray icon vanish. Keep the plain one rather than lose the tray.
++        if (!img.isEmpty()) tray.setImage(img);
++      }
++      buildTrayMenu();
++    }
++  } catch (err) { bridgeLog(`tray update failed: ${err.message}`); }
++
++  // Refreshed on every update, not only on the edge: the count can change
++  // while the badge stays on (2 -> 3), and the overlay's description and the
++  // dock's number carry it.
++  try {
++    if (process.platform === 'win32' && win) {
++      if (badged) {
++        const dot = nativeImage.createFromPath(path.join(__dirname, 'build', 'icon.overlay.png'));
++        if (!dot.isEmpty()) win.setOverlayIcon(dot, `${blocking} waiting on you`);
++      } else if (edge) {
++        win.setOverlayIcon(null, '');
++      }
++    } else if (process.platform === 'darwin' && app.dock) {
++      app.dock.setBadge(badged ? String(blocking) : '');
++    } else if (process.platform === 'linux' && typeof app.setBadgeCount === 'function') {
++      app.setBadgeCount(badged ? blocking : 0);
++    }
++  } catch (err) { bridgeLog(`badge failed: ${err.message}`); }
++}
++
++function bridgeNotify(title, body) {
++  try {
++    if (!Notification.isSupported()) return;
++    const n = new Notification({ title, body });
++    // Held until it closes: a notification that is garbage-collected loses
++    // its click handler, and the click is the whole point. Capped, because
++    // 'close' is not promised on every platform.
++    bridgeNotes.add(n);
++    if (bridgeNotes.size > 20) bridgeNotes.delete(bridgeNotes.values().next().value);
++    n.on('click', () => {
++      bridgeNotes.delete(n);
++      try { showWindow(); } catch (err) { bridgeLog(`show failed: ${err.message}`); }
++      openBridgePage();
++    });
++    n.on('close', () => bridgeNotes.delete(n));
++    n.show();
++  } catch (err) { bridgeLog(`notification failed: ${err.message}`); }
++}
++
++function startBridge() {
++  const cfg = bridgeConfig();
++  if (!cfg) return;
++  bridgeHub = cfg;
++  bridgeView = { status: 'connecting', blocking: 0, yourTurn: 0 };
++  // Windows shows a toast only for a process whose AppUserModelID matches a
++  // Start-menu shortcut. The installer's shortcut carries build.appId, so the
++  // packaged app claims the same id. Not unpackaged: `npm start` has no such
++  // shortcut, and claiming one would only regroup the taskbar.
++  if (process.platform === 'win32' && app.isPackaged) {
++    try { app.setAppUserModelId(require('./package.json').build.appId); } catch { /* toasts may not show */ }
++  }
++  applyBridgeView();
++  bridgeClient = bridge.start({
++    url: cfg.url,
++    token: cfg.token,
++    log: bridgeLog,
++    onStatus: (status) => {
++      bridgeView = { ...bridgeView, status };
++      applyBridgeView();
++    },
++    onState: (state) => {
++      const r = bridge.reduce(bridgeSnapshot, state);
++      bridgeSnapshot = r.snapshot;
++      bridgeView = { status: 'live', blocking: r.blocking, yourTurn: r.yourTurn };
++      applyBridgeView();
++      if (r.summaryOnConnect) bridgeNotify(r.summaryOnConnect.title, r.summaryOnConnect.body);
++      for (const s of r.newlyBlocking) {
++        bridgeNotify(bridge.notificationTitle(s), bridge.notificationBody(s));
++      }
++    },
++  });
++}
++
+ async function createWindow() {
+   // Set explicitly so a run FROM SOURCE shows our icon too. Packaged, the
+   // executable already carries it (stamped in build/after-pack.js) -- but
+@@ -978,6 +1134,10 @@ app.whenReady().then(async () => {
+     },
+   });
+ 
++  // After the tray exists, before the pieces start: starting the pieces can
++  // take a while, and a session waiting elsewhere should not wait on them too.
++  try { startBridge(); } catch (err) { bridgeLog(`could not start: ${err.message}`); }
++
+   // The default tab may be a piece that has not started yet, so it is set
+   // here and honoured again as each piece comes up.
+   activeTab = uiConfig().defaultTab;
+@@ -1025,6 +1185,7 @@ app.on('before-quit', () => {
+   if (controlChannel) controlChannel.stop();
+   if (vendorServer) vendorServer.stop();
+   if (trackingWatcher) { try { trackingWatcher.close(); } catch { /* gone */ } }
++  if (bridgeClient) { try { bridgeClient.stop(); } catch { /* gone */ } bridgeClient = null; }
+   if (tray) { try { tray.destroy(); } catch { /* gone */ } tray = null; }
+ });
+ 
+diff --git a/agent-shell/package.json b/agent-shell/package.json
+index c9cfa04..50e77e8 100644
+--- a/agent-shell/package.json
++++ b/agent-shell/package.json
+@@ -8,7 +8,8 @@
+     "start": "electron .",
+     "icon": "python build/make-icon.py",
+     "pack": "electron-builder --dir",
+-    "dist": "electron-builder"
++    "dist": "electron-builder",
++    "test": "node --test \"test/*.test.js\""
+   },
+   "devDependencies": {
+     "electron": "^45.7.0",
+diff --git a/agent-shell/profiles/work.example.json b/agent-shell/profiles/work.example.json
+index 96578df..fedc2d6 100644
+--- a/agent-shell/profiles/work.example.json
++++ b/agent-shell/profiles/work.example.json
+@@ -40,5 +40,12 @@
+   "addons": [],
+   "_addons_note": "Empty on purpose. Discord is personal. An addon left out here is not merely hidden: its credential lives in a machine-bound store that cannot be decrypted on another machine anyway.",
+ 
++  "bridge": {
++    "url": "http://fawkes.8ty20.net:8700",
++    "enabled": false,
++    "token": null
++  },
++  "_bridge_note": "The Bridge hub shows Claude Code sessions waiting on you, from every machine, in the tray and as notifications. Off by default: it needs the hub to be reachable from this machine, which a work network may not allow. Read at launch, so restart the shell after changing it.",
++
+   "secret_dir": null
+ }
+diff --git a/agent-shell/test/bridge.test.js b/agent-shell/test/bridge.test.js
+new file mode 100644
+index 0000000..f42cb1c
+--- /dev/null
++++ b/agent-shell/test/bridge.test.js
+@@ -0,0 +1,321 @@
++/*
++ * bridge.test.js — the Bridge client without Electron.
++ *
++ *   node --test agent-shell/test/
++ *
++ * A tiny in-process SSE server stands in for the hub, and every timing is
++ * shrunk to milliseconds so the reconnect and dead-connection stories run in
++ * well under a second each.
++ */
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const http = require('node:http');
++
++const bridge = require('../bridge');
++
++const FAST = { initialDelay: 10, maxDelay: 40, idleTimeout: 150 };
++
++/** A fake hub. `handler(req, res, n)` runs for the n-th connection (0-based). */
++function fakeHub(handler) {
++  const seen = [];
++  const sockets = new Set();
++  const server = http.createServer((req, res) => {
++    const n = seen.length;
++    seen.push({ url: req.url, headers: req.headers });
++    handler(req, res, n);
++  });
++  server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
++  return new Promise((resolve) => {
++    server.listen(0, '127.0.0.1', () => {
++      resolve({
++        url: `http://127.0.0.1:${server.address().port}`,
++        seen,
++        close: () => new Promise((r) => {
++          for (const s of sockets) s.destroy();
++          server.close(() => r());
++        }),
++      });
++    });
++  });
++}
++
++function sseHead(res) {
++  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
++}
++
++function frame(obj) {
++  return `event: state\ndata: ${JSON.stringify(obj)}\n\n`;
++}
++
++function waitFor(pred, ms = 2000) {
++  return new Promise((resolve, reject) => {
++    const t0 = Date.now();
++    const tick = () => {
++      if (pred()) return resolve();
++      if (Date.now() - t0 > ms) return reject(new Error('timed out waiting'));
++      setTimeout(tick, 5);
++    };
++    tick();
++  });
++}
++
++const S = (id, status, extra) => ({
++  id, status, project: 'tintean', role: 'lead-dev', host: 'pyra', detail: '', ...extra,
++});
++
++/* --- parser ----------------------------------------------------------------- */
++
++test('parser: frames split across chunks, heartbeats and CRLF', () => {
++  const got = [];
++  const p = bridge.createParser((ev) => got.push(ev));
++  const payload = JSON.stringify({ blocking: 1, sessions: [] });
++  const stream = `: hello\n\nevent: state\r\ndata: ${payload}\r\n\r\n: heartbeat\n\nevent: state\ndata: {"a":\ndata: 1}\n\n`;
++  // Feed it one awkward piece at a time, including splitting \r from \n.
++  for (const size of [1, 3, 7]) {
++    got.length = 0;
++    for (let i = 0; i < stream.length; i += size) p.push(stream.slice(i, i + size));
++    assert.equal(got.length, 2, `chunk size ${size}`);
++    assert.deepEqual(got[0], { event: 'state', data: payload });
++    assert.deepEqual(got[1], { event: 'state', data: '{"a":\n1}' });
++  }
++});
++
++test('parser: comment-only traffic dispatches nothing', () => {
++  const got = [];
++  const p = bridge.createParser((ev) => got.push(ev));
++  p.push(': ping\n\n: ping\n\n');
++  assert.equal(got.length, 0);
++});
++
++/* --- the client --------------------------------------------------------------- */
++
++test('client: receives state split across writes, ignoring heartbeats', async () => {
++  const hub = await fakeHub((_req, res) => {
++    sseHead(res);
++    const f = frame({ blocking: 0, yourTurn: 0, working: 1, sessions: [S('a', 'working')] });
++    res.write(': heartbeat\n\n');
++    res.write(f.slice(0, 10));
++    setTimeout(() => res.write(f.slice(10)), 20);
++  });
++  const states = [];
++  const statuses = [];
++  const c = bridge.start({ url: hub.url, onState: (s) => states.push(s),
++                           onStatus: (s) => statuses.push(s), log: () => {}, timing: FAST });
++  try {
++    await waitFor(() => states.length === 1);
++    assert.equal(states[0].working, 1);
++    assert.deepEqual(statuses, ['live']);
++    assert.equal(hub.seen[0].url, '/api/events');
++    assert.equal(hub.seen[0].headers.authorization, undefined);
++  } finally { c.stop(); await hub.close(); }
++});
++
++test('client: sends the bearer token when one is set', async () => {
++  const hub = await fakeHub((_req, res) => { sseHead(res); res.write(frame({ sessions: [] })); });
++  const states = [];
++  const c = bridge.start({ url: `${hub.url}/`, token: 'sekrit', onState: (s) => states.push(s),
++                           log: () => {}, timing: FAST });
++  try {
++    await waitFor(() => states.length === 1);
++    assert.equal(hub.seen[0].headers.authorization, 'Bearer sekrit');
++    assert.equal(hub.seen[0].url, '/api/events');   // trailing slash on url tolerated
++  } finally { c.stop(); await hub.close(); }
++});
++
++test('client: reconnects after the hub drops the connection, logs once per change', async () => {
++  const hub = await fakeHub((_req, res, n) => {
++    sseHead(res);
++    res.write(frame({ sessions: [], n }));
++    if (n < 2) setTimeout(() => res.destroy(), 10);   // drop the first two
++  });
++  const states = [];
++  const statuses = [];
++  const logs = [];
++  const c = bridge.start({ url: hub.url, onState: (s) => states.push(s),
++                           onStatus: (s) => statuses.push(s), log: (l) => logs.push(l), timing: FAST });
++  try {
++    await waitFor(() => states.length === 3);
++    assert.deepEqual(states.map((s) => s.n), [0, 1, 2]);
++    assert.deepEqual(statuses, ['live', 'unreachable', 'live', 'unreachable', 'live']);
++    assert.equal(logs.length, statuses.length);     // one line per change, not per retry
++  } finally { c.stop(); await hub.close(); }
++});
++
++test('client: a non-200 answer is retried without repeated logging', async () => {
++  const hub = await fakeHub((_req, res, n) => {
++    if (n < 4) { res.writeHead(401); res.end(); return; }
++    sseHead(res); res.write(frame({ sessions: [] }));
++  });
++  const logs = [];
++  const states = [];
++  const c = bridge.start({ url: hub.url, onState: (s) => states.push(s),
++                           log: (l) => logs.push(l), timing: FAST });
++  try {
++    await waitFor(() => states.length === 1);
++    assert.equal(hub.seen.length, 5);
++    assert.equal(logs.length, 2);                   // unreachable once, then connected
++    assert.match(logs[0], /HTTP 401/);
++  } finally { c.stop(); await hub.close(); }
++});
++
++test('client: silence longer than the idle timeout is a dead connection', async () => {
++  const hub = await fakeHub((_req, res, n) => {
++    sseHead(res);
++    res.write(frame({ sessions: [], n }));
++    // Connection 0 then goes silent, holding the socket open forever.
++  });
++  const states = [];
++  const statuses = [];
++  const c = bridge.start({ url: hub.url, onState: (s) => states.push(s),
++                           onStatus: (s, why) => statuses.push([s, why]), log: () => {}, timing: FAST });
++  try {
++    await waitFor(() => states.length === 2, 3000);
++    assert.equal(statuses[1][0], 'unreachable');
++    assert.match(statuses[1][1], /no data/);
++    assert.equal(states[1].n, 1);
++  } finally { c.stop(); await hub.close(); }
++});
++
++test('client: heartbeats keep a quiet connection alive', async () => {
++  let beat = null;
++  const hub = await fakeHub((_req, res) => {
++    sseHead(res);
++    res.write(frame({ sessions: [] }));
++    beat = setInterval(() => res.write(': hb\n\n'), 40);
++  });
++  const statuses = [];
++  const c = bridge.start({ url: hub.url, onStatus: (s) => statuses.push(s), log: () => {}, timing: FAST });
++  try {
++    await new Promise((r) => setTimeout(r, 500));   // > 3x the idle timeout
++    assert.deepEqual(statuses, ['live']);
++    assert.equal(hub.seen.length, 1);
++  } finally { clearInterval(beat); c.stop(); await hub.close(); }
++});
++
++test('client: unreachable host, a throwing handler and a bad URL never throw out', async () => {
++  // Port 1 on localhost: refused immediately.
++  const logs = [];
++  const c = bridge.start({ url: 'http://127.0.0.1:1', onStatus: () => { throw new Error('boom'); },
++                           log: (l) => logs.push(l), timing: FAST });
++  await new Promise((r) => setTimeout(r, 120));
++  c.stop();
++  assert.ok(logs.some((l) => /unreachable/.test(l)));
++  assert.equal(logs.filter((l) => /unreachable/.test(l)).length, 1);
++
++  const bad = bridge.start({ url: 'fawkes:8700', log: (l) => logs.push(l) });
++  bad.stop();
++  assert.match(logs[logs.length - 1], /not an http/);
++});
++
++test('client: stop() during a live stream stops reconnecting', async () => {
++  const hub = await fakeHub((_req, res) => { sseHead(res); res.write(frame({ sessions: [] })); });
++  const states = [];
++  const c = bridge.start({ url: hub.url, onState: (s) => states.push(s), log: () => {}, timing: FAST });
++  await waitFor(() => states.length === 1);
++  c.stop();
++  await new Promise((r) => setTimeout(r, 200));
++  assert.equal(hub.seen.length, 1);
++  await hub.close();
++});
++
++test('backoff: doubles from the initial delay, capped, jittered within 20%', () => {
++  const t = { initialDelay: 1000, maxDelay: 30000 };
++  assert.equal(bridge.backoffDelay(0, t, () => 0.5), 1000);
++  assert.equal(bridge.backoffDelay(3, t, () => 0.5), 8000);
++  assert.equal(bridge.backoffDelay(10, t, () => 0.5), 30000);
++  assert.equal(bridge.backoffDelay(10, t, () => 1), 30000);   // jitter never exceeds the cap
++  assert.equal(bridge.backoffDelay(0, t, () => 0), 800);
++});
++
++/* --- the reducer ----------------------------------------------------------------- */
++
++test('reduce: first connect gives one summary, not one per session', () => {
++  const r = bridge.reduce(null, { sessions: [
++    S('a', 'needs_permission'), S('b', 'needs_input'), S('c', 'needs_input', { project: 'drveoj', role: '' }),
++    S('d', 'done'), S('e', 'working'),
++  ] });
++  assert.equal(r.blocking, 3);
++  assert.equal(r.yourTurn, 1);
++  assert.equal(r.working, 1);
++  assert.deepEqual(r.newlyBlocking, []);
++  assert.equal(r.summaryOnConnect.count, 3);
++  assert.equal(r.summaryOnConnect.title, '3 sessions are waiting on you');
++  assert.match(r.summaryOnConnect.body, /drveoj \(pyra\)/);
++  assert.equal(r.tooltipSuffix, '3 waiting on you (1 more finished)');
++});
++
++test('reduce: first connect with nothing blocking gives no summary', () => {
++  const r = bridge.reduce(null, { sessions: [S('a', 'done')] });
++  assert.equal(r.summaryOnConnect, null);
++  assert.equal(r.tooltipSuffix, 'nothing blocking (1 finished)');
++});
++
++test('reduce: notify once on newly blocking, not while it stays blocking', () => {
++  let r = bridge.reduce(null, { sessions: [S('a', 'working')] });
++  r = bridge.reduce(r.snapshot, { sessions: [S('a', 'needs_permission', { detail: 'Bash: rm -rf build' })] });
++  assert.deepEqual(r.newlyBlocking.map((s) => s.id), ['a']);
++  r = bridge.reduce(r.snapshot, { sessions: [S('a', 'needs_permission')] });
++  assert.deepEqual(r.newlyBlocking, []);
++  // Permission -> question is still the same wait.
++  r = bridge.reduce(r.snapshot, { sessions: [S('a', 'needs_input')] });
++  assert.deepEqual(r.newlyBlocking, []);
++});
++
++test('reduce: leaving blocking and blocking again notifies again', () => {
++  let r = bridge.reduce(null, { sessions: [S('a', 'needs_input')] });
++  assert.equal(r.summaryOnConnect.count, 1);
++  r = bridge.reduce(r.snapshot, { sessions: [S('a', 'working')] });
++  assert.deepEqual(r.newlyBlocking, []);
++  assert.equal(r.tooltipSuffix, 'all clear');
++  r = bridge.reduce(r.snapshot, { sessions: [S('a', 'needs_permission')] });
++  assert.deepEqual(r.newlyBlocking.map((s) => s.id), ['a']);
++  assert.equal(r.summaryOnConnect, null);
++});
++
++test('reduce: stale sessions never count or notify', () => {
++  let r = bridge.reduce(null, { blocking: 9, sessions: [S('old', 'needs_input', { stale: true })] });
++  assert.equal(r.blocking, 0);
++  assert.equal(r.summaryOnConnect, null);
++  r = bridge.reduce(r.snapshot, { sessions: [S('old', 'needs_input', { stale: true }),
++                                              S('x', 'done', { stale: true })] });
++  assert.deepEqual(r.newlyBlocking, []);
++  assert.equal(r.yourTurn, 0);
++});
++
++test('reduce: payload without sessions falls back to the hub counts', () => {
++  const r = bridge.reduce(null, { blocking: 2, yourTurn: 1, working: 4 });
++  assert.equal(r.blocking, 2);
++  assert.equal(r.working, 4);
++  assert.equal(r.summaryOnConnect, null);
++});
++
++/* --- strings ------------------------------------------------------------------------ */
++
++test('strings: titles, bodies, tooltip and menu', () => {
++  assert.equal(bridge.notificationTitle(S('a', 'needs_input')), 'tintean · lead-dev (pyra) needs you');
++  assert.equal(bridge.notificationTitle({ id: '0123456789', host: 'fyre' }), 'session 01234567 (fyre) needs you');
++  assert.equal(bridge.notificationBody(S('a', 'needs_permission')), 'Waiting for a permission decision');
++  const long = 'x'.repeat(300);
++  const body = bridge.notificationBody(S('a', 'needs_input', { detail: `  line one\n${long}` }));
++  assert.equal(body.length, 140);
++  assert.ok(body.startsWith('line one x'));
++  assert.ok(body.endsWith('…'));
++
++  assert.equal(bridge.summaryTitle(1), '1 session is waiting on you');
++  assert.equal(bridge.summaryBody([S('a'), S('b'), S('c'), S('d'), S('e')]).endsWith('and 2 more'), true);
++
++  assert.equal(bridge.tooltipSuffix('live', 2, 1), '2 waiting on you (1 more finished)');
++  assert.equal(bridge.tooltipSuffix('live', 2, 0), '2 waiting on you');
++  assert.equal(bridge.tooltipSuffix('live', 0, 0), 'all clear');
++  assert.equal(bridge.tooltipSuffix('unreachable', 2, 0), 'Bridge unreachable');
++
++  assert.deepEqual(bridge.menuItem('live', 2, 0), { label: 'Bridge: 2 waiting…', enabled: true });
++  assert.deepEqual(bridge.menuItem('live', 0, 0), { label: 'Bridge: all clear', enabled: false });
++  assert.deepEqual(bridge.menuItem('unreachable', 0, 0), { label: 'Bridge: unreachable', enabled: false });
++
++  assert.equal(bridge.hubPageUrl('http://fawkes.8ty20.net:8700'), 'http://fawkes.8ty20.net:8700/');
++  assert.equal(bridge.hubPageUrl('http://fawkes.8ty20.net:8700///'), 'http://fawkes.8ty20.net:8700/');
++  assert.equal(bridge.hubPageUrl('javascript:alert(1)'), null);
++  assert.equal(bridge.hubPageUrl(''), null);
++  assert.equal(bridge.eventsUrl('https://h.example'), 'https://h.example/api/events');
++});

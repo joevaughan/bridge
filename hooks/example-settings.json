@@ -1,0 +1,214 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 2,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion|ExitPlanMode",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 2,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 2,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 1,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 1,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 2,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 2,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 2,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 1,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 1,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
+            "timeout": 2,
+            "headers": {
+              "Authorization": "Bearer EXAMPLE-TOKEN",
+              "X-Bridge-Host": "pyra",
+              "X-Bridge-Label": "$BRIDGE_LABEL"
+            },
+            "allowedEnvVars": [
+              "BRIDGE_LABEL"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

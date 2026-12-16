@@ -1,0 +1,21 @@
+# The Bridge hub (Phase 0 collector).
+# Lives in joevaughan/portainer-stacks as fawkes/bridge.yml, git-synced by Arcane.
+#
+# Set in the Arcane project's environment (not in this file):
+#   BRIDGE_TOKEN  shared intake token; the same value goes into the hook
+#                 installer on fyre, pyra and feng
+#   BRIDGE_UID / BRIDGE_GID  owner of /home/joev/sites/bridge/data on fawkes
+#                 (output of `id -u joev` and `id -g joev`), default 1000
+services:
+  bridge:
+    image: ghcr.io/joevaughan/bridge-hub:latest
+    container_name: bridge
+    user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
+    ports:
+      - 8700:8700
+    volumes:
+      - /home/joev/sites/bridge/data:/data
+    environment:
+      - BRIDGE_TOKEN=${BRIDGE_TOKEN:?set BRIDGE_TOKEN in the Arcane project environment}
+      - TZ=Europe/London
+    restart: always
