@@ -7,10 +7,19 @@ const readToken = process.env.BRIDGE_READ_TOKEN || undefined;
 
 const allowBackdate = process.env.BRIDGE_ALLOW_BACKDATE === '1';
 
-startApp({ port, dataDir, token, readToken, allowBackdate })
+const registry = {
+  file: process.env.REGISTRY_FILE || undefined,
+  repo: process.env.REGISTRY_REPO || undefined,
+  token: process.env.REGISTRY_TOKEN || undefined,
+  ref: process.env.REGISTRY_REF || undefined,
+  path: process.env.REGISTRY_PATH || undefined,
+};
+const registrySource = registry.file ? 'file' : registry.repo ? 'github' : 'none';
+
+startApp({ port, dataDir, token, readToken, allowBackdate, uiDir: process.env.UI_DIR || undefined, registry })
   .then((app) => {
     console.log(
-      `bridge hub listening on :${app.port} data=${dataDir} intake-auth=${token ? 'on' : 'off'} read-auth=${readToken ? 'on' : 'off'}`,
+      `bridge hub listening on :${app.port} data=${dataDir} intake-auth=${token ? 'on' : 'off'} read-auth=${readToken ? 'on' : 'off'} registry=${registrySource}`,
     );
     let stopping = false;
     const stop = (sig: string) => {

@@ -446,3 +446,17 @@ test('dismissSession ends any open session by hand; a later event revives it', (
   const ended = run([[ev('SessionEnd', { reason: 'logout' })]]);
   assert.deepEqual(dismissSession(ended, at(9)), ended, 'already ended: unchanged');
 });
+
+test('need_options: AskUserQuestion options of the first question, cleared with the need', () => {
+  const opts = [{ label: 'Keep' }, { label: 'Fresh ' + 'x'.repeat(100) }, { label: 'C' }, { label: 'D' }, { label: 'E' }];
+  const q = ev('PreToolUse', { tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Q?', options: opts }, { question: 'Q2', options: [{ label: 'zz' }] }] } });
+  const asked = run([[ev('UserPromptSubmit')], [q, 1]]);
+  assert.equal(asked.status, 'needs_input');
+  assert.equal(asked.need_options.length, 4);
+  assert.equal(asked.need_options[0], 'Keep');
+  assert.equal(asked.need_options[1].length, 60);
+  assert.equal(run([[ev('UserPromptSubmit')], [q, 1], [ev('UserPromptSubmit'), 2]]).need_options.length, 0);
+  assert.deepEqual(run([[ev('UserPromptSubmit')], [q, 1], [ev('Stop', { last_assistant_message: 'x' }), 2]]).need_options, []);
+  assert.deepEqual(run([[ev('UserPromptSubmit')], [ev('PermissionRequest', { tool_name: 'Bash', tool_input: {} }), 1]]).need_options, []);
+  assert.deepEqual(run([[ev('UserPromptSubmit')], [q, 1], [ev('PermissionRequest', { tool_name: 'Bash', tool_input: {} }), 2]]).need_options, []);
+});
