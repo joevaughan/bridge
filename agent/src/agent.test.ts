@@ -111,7 +111,9 @@ test("agent: caps follow allow and tmux; inventory 'same' when nothing changed",
       (inv.tmux as { name: string }[]).map((s) => s.name),
       ["one"],
     );
-    const same = await hub.next((f) => f.t === "inventory", 3000);
+    // A brand-new session can still be settling (its shell starting changes the pane's command),
+    // so a full inventory or two may come first; once nothing changes, the short form must follow.
+    const same = await hub.next((f) => f.t === "inventory" && f.same === true, 8000);
     assert.deepEqual(same, { t: "inventory", same: true });
     r.t.newSession("two");
     const changed = await hub.next((f) => f.t === "inventory", 3000);
