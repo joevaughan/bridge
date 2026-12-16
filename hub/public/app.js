@@ -107,6 +107,42 @@
     return b;
   }
 
+  // ---- dismiss button ----------------------------------------------------------
+  // Two clicks: the first arms it, the second (within 4 s) ends the session on the hub.
+  // The updated state then arrives over the event stream like any other change.
+  function buildDismiss() {
+    var b = el('button', 'dismiss', 'dismiss');
+    b.type = 'button';
+    var t;
+    function reset() { clearTimeout(t); b.removeAttribute('data-arm'); b.disabled = false; b.textContent = 'dismiss'; }
+    b.addEventListener('click', function () {
+      var id = b._sid;
+      if (!id) return;
+      if (b.getAttribute('data-arm') !== '1') {
+        b.setAttribute('data-arm', '1');
+        b.textContent = 'dismiss?';
+        clearTimeout(t); t = setTimeout(reset, 4000);
+        return;
+      }
+      clearTimeout(t);
+      b.disabled = true; b.textContent = 'ending…';
+      fetch('/api/sessions/' + encodeURIComponent(id) + '/dismiss', {
+        method: 'POST', cache: 'no-store', headers: { 'X-Bridge-Action': 'dismiss' }
+      }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+      }).catch(function () {
+        b.disabled = false; b.removeAttribute('data-arm'); b.textContent = 'failed';
+        t = setTimeout(reset, 4000);
+      });
+    });
+    return b;
+  }
+  function bindDismiss(b, s) {
+    if (b._sid !== s.id) { b._sid = s.id; }
+    b.setAttribute('aria-label', 'Dismiss ' + who(s) + ' on ' + s.host + ' (click twice)');
+    b.title = 'End this card by hand, e.g. when its terminal was closed. It comes back if the session sends another event.';
+  }
+
   // ---- cards -------------------------------------------------------------------
   function buildCard(s) {
     var a = el('article', 'card');
@@ -120,8 +156,10 @@
     var d = el('p', 'detail');
     var sub = el('p', 'sub');
     var actions = el('div', 'actions');
+    var dis = buildDismiss();
+    actions.appendChild(dis);
     a.appendChild(meta); a.appendChild(h); a.appendChild(d); a.appendChild(sub); a.appendChild(actions);
-    a._r = { dot: dot, who: whoEl, idle: idle, pill: pill, h: h, d: d, sub: sub, actions: actions, cmd: null };
+    a._r = { dot: dot, who: whoEl, idle: idle, pill: pill, h: h, d: d, sub: sub, actions: actions, dis: dis, copy: null, cmd: null };
     return a;
   }
   function updateCard(a, s) {
@@ -141,10 +179,11 @@
     setText(r.sub, subText);
     var cmd = (s.label && s.host !== 'fyre') ? 'tmux attach -t ' + shq(s.label) : '';
     if (cmd !== (r.cmd || '')) {
-      while (r.actions.firstChild) r.actions.removeChild(r.actions.firstChild);
-      if (cmd) r.actions.appendChild(buildCopy(cmd));
+      if (r.copy) { r.copy.remove(); r.copy = null; }
+      if (cmd) { r.copy = buildCopy(cmd); r.actions.insertBefore(r.copy, r.dis); }
       r.cmd = cmd;
     }
+    bindDismiss(r.dis, s);
   }
 
   // ---- rows ----------------------------------------------------------------------
@@ -152,8 +191,9 @@
     var li = el('li', 'row');
     var dot = el('i', 'pdot'); dot.setAttribute('aria-hidden', 'true');
     var w = el('span', 'who'), host = el('span', 'host'), what = el('span', 'what'), st = el('span', 'state');
-    li.appendChild(dot); li.appendChild(w); li.appendChild(host); li.appendChild(what); li.appendChild(st);
-    li._r = { dot: dot, who: w, host: host, what: what, st: st };
+    var dis = buildDismiss();
+    li.appendChild(dot); li.appendChild(w); li.appendChild(host); li.appendChild(what); li.appendChild(st); li.appendChild(dis);
+    li._r = { dot: dot, who: w, host: host, what: what, st: st, dis: dis };
     return li;
   }
   function updateRow(li, s) {
@@ -177,6 +217,9 @@
     r.st.setAttribute('data-prefix', label.trim());
     r.st.setAttribute('data-suffix', kind === 'ended' ? ' ago' : sub);
     setText(r.st, label + elapsedSince(since) + (kind === 'ended' ? ' ago' : sub));
+    // Ended rows have nothing to dismiss; stale rows sit in the ended lane but are still open.
+    r.dis.hidden = s.status === 'ended';
+    bindDismiss(r.dis, s);
   }
   function syncRows(container, items, kind) {
     sync(container, items, function () { var li = buildRow(); li.setAttribute('data-kind', kind); return li; }, updateRow);

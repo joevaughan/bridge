@@ -8,6 +8,7 @@ import {
   HostSeen,
   PING_EVENT,
   applyEvent,
+  dismissSession,
   isDropped,
   visibleSessions,
   waitingSessions,
@@ -40,6 +41,8 @@ const TICK_MS = 30_000;
 const PRUNE_MS = 60 * 60 * 1000;
 const BROADCAST_DELAY_MS = 100;
 const COOKIE = 'bridge_read';
+/** Required on page actions. A cross-site form or simple fetch cannot set it, so it stops CSRF. */
+const ACTION_HEADER = 'x-bridge-action';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -304,6 +307,38 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     return false;
   }
 
+  // ---- Page actions -----------------------------------------------------------
+
+  /** POST /api/sessions/<id>/dismiss: end a stuck session by hand. Same auth as reading. */
+  function handleDismiss(req: http.IncomingMessage, res: http.ServerResponse, url: URL, rawId: string): void {
+    req.resume();
+    if (req.method !== 'POST') return empty(res, 405, { Allow: 'POST' });
+    if (!readAuth(req, res, url)) return json(res, 401, { error: 'unauthorized' });
+    if (clean(req.headers[ACTION_HEADER], 40) !== 'dismiss') return json(res, 403, { error: 'missing X-Bridge-Action: dismiss' });
+    let id: string;
+    try {
+      id = decodeURIComponent(rawId);
+    } catch {
+      return empty(res, 400);
+    }
+    const prev = sessions.get(id);
+    if (!prev || isDropped(prev, now())) return json(res, 404, { error: 'no such session' });
+    if (prev.status === 'ended') return json(res, 200, { ok: true, changed: false });
+    const ts = new Date(now()).toISOString();
+    try {
+      const next = dismissSession(prev, ts);
+      sessions.set(id, next);
+      store.saveSession(next);
+      store.saveEvent(ts, id, next.host, 'BridgeDismiss', '{"by":"page"}');
+      scheduleBroadcast();
+      log(`${ts} ${logSafe(next.host)} ${logSafe(next.label || next.project || id.slice(0, 8))} BridgeDismiss -> ended`);
+    } catch (e) {
+      log(`dismiss error: ${(e as Error).message}`);
+      return json(res, 500, { error: 'dismiss failed' });
+    }
+    return json(res, 200, { ok: true, changed: true });
+  }
+
   function handleEvents(req: http.IncomingMessage, res: http.ServerResponse): void {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -356,6 +391,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const p = url.pathname;
 
     if (p === '/hooks/claude') return handleIntake(req, res);
+    const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
+    if (dm) return handleDismiss(req, res, url, dm[1]);
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       req.resume();

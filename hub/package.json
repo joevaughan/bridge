@@ -5,16 +5,16 @@
   "description": "The Bridge hub: collects Claude Code hook events and serves the waiting page",
   "type": "commonjs",
   "engines": {
-    "node": ">=22"
+    "node": ">=26"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "start": "node --disable-warning=ExperimentalWarning dist/server.js",
-    "test": "npm run build && node --disable-warning=ExperimentalWarning --test \"dist/**/*.test.js\"",
+    "start": "node dist/server.js",
+    "test": "npm run build && node --test \"dist/**/*.test.js\"",
     "demo": "node scripts/demo.mjs"
   },
   "devDependencies": {
-    "@types/node": "^22.20.8",
+    "@types/node": "^26.6.12",
     "typescript": "^7.0.2"
   }
 }

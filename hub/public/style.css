@@ -143,6 +143,15 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px clamp(16px, 4vw, 40px) 6
 .copy:hover { border-color: #3a4a85; color: var(--text); }
 .copy[data-done="1"] { border-color: #14532d; color: var(--green); }
 .copy[data-done="1"] .act { color: var(--green); }
+.dismiss {
+  margin-left: auto; flex: none; padding: 5px 10px; border-radius: 8px; cursor: pointer;
+  background: transparent; border: 1px solid var(--line); color: var(--muted);
+  font: 11px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; white-space: nowrap;
+}
+.dismiss:hover { border-color: #3a4a85; color: var(--text2); }
+.dismiss[data-arm="1"] { border-color: var(--red); color: var(--red); }
+.dismiss:disabled { cursor: default; opacity: .6; }
+.dismiss[hidden] { display: none; }
 
 @media (prefers-reduced-motion: no-preference) {
   .card.blocking { animation: pulse 3.6s ease-in-out infinite; }
@@ -155,7 +164,7 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px clamp(16px, 4vw, 40px) 6
 /* ---- compact rows ---- */
 .rows { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); overflow: hidden; }
 .row {
-  display: grid; grid-template-columns: 10px minmax(120px, 280px) 54px minmax(0, 1fr) auto; align-items: center; gap: 12px;
+  display: grid; grid-template-columns: 10px minmax(120px, 280px) 54px minmax(0, 1fr) auto 84px; align-items: center; gap: 12px;
   padding: 9px 16px; border-top: 1px solid #1a2342; font-size: 13.5px; color: var(--text2);
 }
 .row:first-child { border-top: 0; }
@@ -163,6 +172,7 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px clamp(16px, 4vw, 40px) 6
 .row .host { font: 12px var(--font-mono); color: var(--muted); }
 .row .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); }
 .row .state { font: 12px var(--font-mono); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.row .dismiss { padding: 3px 8px; justify-self: end; }
 .row .state b { font-weight: 600; color: var(--text2); }
 .lane-ended .row .who, .lane-ended .row .what { color: var(--muted); }
 .lane-ended .pdot { opacity: .55; }
@@ -176,7 +186,8 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px clamp(16px, 4vw, 40px) 6
   .card .meta { flex-wrap: wrap; row-gap: 6px; }
   .card .meta .who { flex-basis: calc(100% - 24px); white-space: normal; }
   .card .meta .pill { margin-left: 20px; }
-  .row { grid-template-columns: 10px minmax(0, 1fr) auto; grid-template-areas: "d who state" ". what what"; row-gap: 2px; }
+  .row { grid-template-columns: 10px minmax(0, 1fr) auto auto; grid-template-areas: "d who state x" ". what what what"; row-gap: 2px; }
+  .row .dismiss { grid-area: x; }
   .row .pdot { grid-area: d; }
   .row .who { grid-area: who; }
   .row .host { display: none; }

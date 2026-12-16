@@ -48,7 +48,7 @@ The intake token is generated on fawkes and kept in
 
 ## What has and has not been tested
 
-Tested in the build workspace: hub unit and integration tests (58), installer
+Tested in the build workspace: hub unit and integration tests (61), installer
 and hook-script tests (53), `bridge-session` against a real tmux (19 checks), the agent-shell
 bridge module (18 tests), the installer's generated hook config replayed
 against a running hub, the shell module following the running hub's event

@@ -456,3 +456,66 @@ test('hosts: every accepted event records the host; BridgePing records it and no
     await app.close();
   }
 });
+
+function dismiss(base: string, id: string, headers: Record<string, string> = { 'X-Bridge-Action': 'dismiss' }) {
+  return fetch(base + '/api/sessions/' + encodeURIComponent(id) + '/dismiss', { method: 'POST', headers });
+}
+
+test('dismiss: ends a stuck session, logs a BridgeDismiss event, survives a restart', async () => {
+  const dataDir = tmp();
+  let { app, base } = await boot({}, dataDir);
+  try {
+    await post(base, E('a', 'PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'x' } }), { 'X-Bridge-Label': 'lattice/dev' });
+    await post(base, E('b', 'UserPromptSubmit', { prompt: 'go' }));
+    assert.equal(((await (await fetch(base + '/api/waiting')).json()) as any).blocking, 1);
+
+    const r = await dismiss(base, 'a');
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { ok: true, changed: true });
+    const w = (await (await fetch(base + '/api/waiting')).json()) as any;
+    assert.equal(w.blocking, 0);
+    const a = ((await (await fetch(base + '/api/sessions')).json()) as any).sessions.find((s: any) => s.id === 'a');
+    assert.equal(a.status, 'ended');
+    assert.equal(a.end_reason, 'dismissed');
+
+    // a stuck working row can be dismissed too; dismissing twice is harmless
+    assert.equal((await dismiss(base, 'b')).status, 200);
+    assert.deepEqual(await (await dismiss(base, 'b')).json(), { ok: true, changed: false });
+    assert.equal((await dismiss(base, 'nope')).status, 404);
+
+    await app.close();
+    ({ app, base } = await boot({}, dataDir));
+    const after = ((await (await fetch(base + '/api/sessions')).json()) as any).sessions;
+    assert.equal(after.find((s: any) => s.id === 'a').end_reason, 'dismissed');
+
+    // the session was alive after all: its next event brings it back
+    await post(base, E('a', 'PostToolUse', { tool_name: 'Bash' }));
+    const back = ((await (await fetch(base + '/api/sessions')).json()) as any).sessions.find((s: any) => s.id === 'a');
+    assert.equal(back.status, 'working');
+  } finally {
+    await app.close();
+  }
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dataDir, 'bridge.db'));
+  const rows = db.prepare("SELECT session_id, host FROM events WHERE event = 'BridgeDismiss' ORDER BY session_id").all() as any[];
+  db.close();
+  assert.deepEqual(rows.map((x) => [x.session_id, x.host]), [['a', 'pyra'], ['b', 'pyra']]);
+});
+
+test('dismiss: POST only, needs X-Bridge-Action, and the read token when one is set', async () => {
+  const { app, base } = await boot({ readToken: 'rt', token: 'it' });
+  try {
+    await post(base, E('a', 'Stop'), { Authorization: 'Bearer it' });
+    const url = base + '/api/sessions/a/dismiss';
+    assert.equal((await fetch(url, { headers: { Authorization: 'Bearer rt' } })).status, 405);
+    assert.equal((await dismiss(base, 'a')).status, 401);
+    assert.equal((await dismiss(base, 'a', { 'X-Bridge-Action': 'dismiss', Authorization: 'Bearer it' })).status, 401, 'intake token is not enough');
+    // a cross-site form post carries the cookie only on same-site; without the header it is refused anyway
+    assert.equal((await dismiss(base, 'a', { Authorization: 'Bearer rt' })).status, 403);
+    assert.equal((await dismiss(base, 'a', { Authorization: 'Bearer rt', 'X-Bridge-Action': 'other' })).status, 403);
+    const ok = await dismiss(base, 'a', { Authorization: 'Bearer rt', 'X-Bridge-Action': 'dismiss' });
+    assert.equal(ok.status, 200);
+  } finally {
+    await app.close();
+  }
+});

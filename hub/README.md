@@ -1,6 +1,6 @@
 # Bridge hub
 
-The collector for the Bridge (see `../docs/CONTRACT.md`, section 1). It receives Claude Code hook events from every host, keeps one row per session in SQLite, and serves a static waiting page plus a small JSON/SSE API. Node 22, TypeScript, no runtime dependencies (`node:http`, `node:sqlite`).
+The collector for the Bridge (see `../docs/CONTRACT.md`, section 1). It receives Claude Code hook events from every host, keeps one row per session in SQLite, and serves a static waiting page plus a small JSON/SSE API. Node 26, TypeScript, no runtime dependencies (`node:http`, `node:sqlite`).
 
 ## Environment
 
@@ -16,6 +16,7 @@ The collector for the Bridge (see `../docs/CONTRACT.md`, section 1). It receives
 
 - `POST /hooks/claude` intake. Headers `X-Bridge-Host` (required), `X-Bridge-Label` (optional `project/role`). Always an empty body: `200`, `400` (bad host/body), `401` (bad token), `413` (over 1 MB). `hook_event_name: "BridgePing"` (from `bridge_hooks.py status`, no `session_id`) only records the host as heard from.
 - `GET /healthz`, `GET /api/sessions`, `GET /api/waiting`, `GET /api/hosts`, `GET /api/events` (SSE, `event: state`, which also carries `hosts`), `GET /` (page from `public/`).
+- `POST /api/sessions/<id>/dismiss` with `X-Bridge-Action: dismiss`: ends a stuck session by hand (`end_reason` `dismissed`). Same auth as the read endpoints. The page's **dismiss** button uses it.
 
 Hosts: every accepted event (and every `BridgePing`) updates that host's `last_seen` in the `hosts` table, kept across restarts. The page shows each host's last-heard age, so a host whose hooks stopped working stands out.
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyEvent, Session, excerpt, deriveProjectRole, permissionDetail,
   waitingSessions, visibleSessions, isStale, countSessions, toApi,
+  dismissSession, DISMISS_REASON,
 } from './state';
 
 const H = { host: 'pyra', label: '' };
@@ -421,4 +422,27 @@ test('Notification needs_input keeps an existing needs_input detail/kind/tool, f
   const filled = run([[ev('UserPromptSubmit')], [ev('Notification', { notification_type: 'elicitation_dialog', message: 'Pick' }), 1]]);
   assert.equal(filled.detail, 'Pick');
   assert.equal(filled.need_kind, 'notification');
+});
+
+test('dismissSession ends any open session by hand; a later event revives it', () => {
+  for (const first of [
+    ev('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'ls' } }),
+    ev('UserPromptSubmit', { prompt: 'go' }),
+    ev('Stop', { last_assistant_message: 'done' }),
+  ]) {
+    const before = run([[first]]);
+    const d = dismissSession(before, at(5));
+    assert.equal(d.status, 'ended');
+    assert.equal(d.ended_at, at(5));
+    assert.equal(d.end_reason, DISMISS_REASON);
+    assert.equal(d.need_kind, '');
+    assert.equal(d.last_event_at, before.last_event_at, 'not a hook event');
+    assert.notEqual(before.status, 'ended', 'prev is not mutated');
+    const back = applyEvent(d, H, { session_id: 's1', hook_event_name: 'UserPromptSubmit', prompt: 'again' }, at(6));
+    assert.equal(back.status, 'working');
+    assert.equal(back.ended_at, null);
+    assert.equal(back.end_reason, null);
+  }
+  const ended = run([[ev('SessionEnd', { reason: 'logout' })]]);
+  assert.deepEqual(dismissSession(ended, at(9)), ended, 'already ended: unchanged');
 });

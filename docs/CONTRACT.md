@@ -11,7 +11,7 @@ patch. If a part needs something not written here, it adds a note to
 
 ## 1. Hub ("collector", the seed of the Phase 1 hub)
 
-- Node 22+, TypeScript, as few dependencies as practical. SQLite via `node:sqlite`.
+- Node 26+, TypeScript, as few dependencies as practical. SQLite via `node:sqlite`.
 - Listens on `PORT` (default **8700**). Data directory `DATA_DIR` (default `/data`).
 - One container, no Docker socket, no SSH keys.
 
@@ -156,6 +156,15 @@ Rules:
 - `GET /api/hosts` → `{"hosts":[{"host","last_seen","last_kind"}…]}`, sorted
   by host. `last_kind` is `event` or `ping`. Kept across restarts.
 - `GET /` — the waiting page (static files from `hub/public`).
+- `POST /api/sessions/<id>/dismiss` with header `X-Bridge-Action: dismiss` —
+  ends a session by hand (a card left behind when its terminal was closed
+  without `SessionEnd`): status `ended`, `end_reason` `dismissed`, and a
+  `BridgeDismiss` row in the event log. Same auth as the read endpoints; the
+  header is required so that another site cannot trigger it from a browser
+  (403 without it). `{"ok":true,"changed":true}`, or `changed:false` if the
+  session had already ended; 404 for an unknown session. A later hook event
+  from the session revives it as after any `SessionEnd`. The page offers it as
+  a two-click **dismiss** button on every card and open row.
 
 Read endpoints are open on the LAN in Phase 0. If env `BRIDGE_READ_TOKEN` is
 set they require it, as `Authorization: Bearer`, or once as `?token=` which

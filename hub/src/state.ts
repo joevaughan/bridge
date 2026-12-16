@@ -332,6 +332,23 @@ export function applyEvent(
   return s;
 }
 
+/** end_reason of a session ended by hand from the page. */
+export const DISMISS_REASON = 'dismissed';
+
+/**
+ * End a session by hand (a card stuck because its terminal died without
+ * SessionEnd). Never mutates `prev`. If the session is in fact alive, its next
+ * event moves it out of `ended` again, as after any SessionEnd.
+ */
+export function dismissSession(prev: Session, nowIso: string): Session {
+  const s: Session = { ...prev };
+  if (s.status === 'ended') return s;
+  setStatus(s, 'ended', nowIso);
+  s.ended_at = nowIso;
+  s.end_reason = DISMISS_REASON;
+  return s;
+}
+
 // ---- Derived views --------------------------------------------------------
 
 export function isBlocking(s: Session): boolean {
