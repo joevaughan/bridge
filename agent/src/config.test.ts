@@ -65,7 +65,8 @@ test("config: invalid JSON says where, and names pasted non-breaking spaces", ()
   const good = '{\n  "url": "wss://bridge.example",\n  "host": "feng"\n}';
   assert.equal(parseConfig(good).host, "feng");
   // The same text with its indentation turned into non-breaking spaces, as a paste can do.
-  const pasted = good.replace(/\n {2}/g, "\n  ");
+  // Code point 160 is spelled out so the source holds no invisible characters.
+  const pasted = good.replace(/\n {2}/g, "\n" + String.fromCharCode(160).repeat(2));
   assert.throws(
     () => parseConfig(pasted),
     (e: Error) => /not valid JSON \(.*position 2.*\)/.test(e.message) && /non-breaking/.test(e.message) && /single line/.test(e.message),

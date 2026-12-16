@@ -2,7 +2,7 @@
 # Install the Bridge host agent as a per-user service.
 #
 #   agent/install.sh install   [--dry-run]   write and start the service
-#   agent/install.sh status    [--dry-run]   service state and the last 20 log lines
+#   agent/install.sh status    [--dry-run]   service state and the log since it last started
 #   agent/install.sh uninstall [--dry-run]   stop and remove the service
 #
 # Linux: systemd user unit ~/.config/systemd/user/bridge-agent.service
@@ -217,6 +217,29 @@ check_config() {
   "$NODE_BIN" "$MAIN" check-config || die "the config is not usable (see the PROBLEM line above); nothing was installed. Fix it, check with: $NODE_BIN $MAIN doctor"
 }
 
+# Read log lines on stdin; print only those of the service's current run (from
+# its last "starting" line, at most 20), so failures from before the last
+# restart cannot be taken for the present state. If the agent has not managed
+# to start at all, say so and show the last few lines.
+this_run() {
+  awk '
+    { line[NR] = $0 }
+    /bridge-agent: starting / { start = NR }
+    END {
+      if (NR == 0) { print "  (no log lines yet)"; exit }
+      if (!start) {
+        print "  the agent has not started successfully; its last lines:"
+        from = NR - 4
+      } else {
+        print "  since the agent last started:"
+        from = start
+        if (NR - from > 19) from = NR - 19
+      }
+      if (from < 1) from = 1
+      for (i = from; i <= NR; i++) print "  " line[i]
+    }'
+}
+
 linger_hint() {
   _user="${USER:-$(id -un)}"
   _linger=$(loginctl show-user "$_user" --property=Linger 2>/dev/null || true)
@@ -240,8 +263,13 @@ case "$OS" in
         say "check it with: $AGENT_DIR/install.sh status"
         ;;
       status)
-        run systemctl --user --no-pager status "$UNIT" || true
-        run journalctl --user -u "$UNIT" -n 20 --no-pager || true
+        # -n 0: systemctl would otherwise append its own tail of old log lines.
+        run systemctl --user --no-pager -n 0 status "$UNIT" || true
+        if [ "$DRY" = 1 ]; then
+          say "would run: journalctl --user -u $UNIT -n 20 --no-pager"
+        else
+          journalctl --user -u "$UNIT" -n 300 --no-pager -o cat 2>/dev/null | this_run || true
+        fi
         ;;
       uninstall)
         run systemctl --user disable --now "$UNIT" || true
@@ -273,8 +301,8 @@ case "$OS" in
         else
           say "$LABEL is not loaded"
         fi
-        say "last 20 log lines ($MAC_LOG):"
-        if [ "$DRY" = 1 ]; then say "would run: tail -n 20 $MAC_LOG"; elif [ -f "$MAC_LOG" ]; then tail -n 20 "$MAC_LOG"; else say "no log yet at $MAC_LOG"; fi
+        say "log ($MAC_LOG):"
+        if [ "$DRY" = 1 ]; then say "would run: tail -n 20 $MAC_LOG"; elif [ -f "$MAC_LOG" ]; then tail -n 300 "$MAC_LOG" | this_run; else say "  no log yet"; fi
         ;;
       uninstall)
         run launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
