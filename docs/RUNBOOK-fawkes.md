@@ -78,6 +78,13 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8700/hooks/cla
 
 curl -s http://localhost:8700/api/waiting                   # yourTurn is 1: the smoke-test card
 
+# the end-to-end ping that `bridge_hooks.py status` sends: no session, updates hosts
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8700/hooks/claude \
+  -H "Authorization: Bearer $T" -H 'X-Bridge-Host: fawkes' -H 'Content-Type: application/json' \
+  -d '{"hook_event_name":"BridgePing"}'
+# expect: 200
+curl -s http://localhost:8700/api/hosts                     # lists fawkes, last_kind "ping"
+
 # end the smoke-test session so the page is clean
 curl -s -o /dev/null -X POST http://localhost:8700/hooks/claude \
   -H "Authorization: Bearer $T" -H 'X-Bridge-Host: fawkes' -H 'Content-Type: application/json' \
@@ -104,3 +111,10 @@ A push to `main` in `joevaughan/bridge` that touches `hub/` publishes a new
 `:latest`. Arcane's image-update check on fawkes then shows the `bridge`
 project as having an update; redeploy it there. State survives in
 `/home/joev/sites/bridge/data/bridge.db`.
+
+Redeploy promptly after a hub change that the hooks depend on. Until the hub
+is redeployed, `bridge_hooks.py status` on the other machines can report
+`end-to-end: failed: HTTP 400 (… hub older than this script?)`: the running hub
+predates `BridgePing`. Real hook events still get through. After a redeploy,
+`curl -s http://localhost:8700/api/hosts` answering (not 404) confirms the
+new hub is running.

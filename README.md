@@ -57,5 +57,12 @@ stream, and the page rendered at 1440 px and 400 px.
 Tested on fyre (2026-12-16): real Claude Code sessions firing the command
 hooks into the live hub, and `install.ps1` under PowerShell 7.
 
-Not tested: the Docker image build outside CI; the hooks on pyra and feng;
+Tested on fawkes (2026-12-16): the CI-built image deployed through Arcane,
+the runbook checks, a redeploy that kept existing sessions, and `BridgePing`
+updating `/api/hosts`.
+
+Tested on pyra and feng (2026-12-16): real Claude Code sessions, with
+`bridge-session` labels, reporting to the live hub.
+
+Not tested: the Docker image build outside CI;
 Windows PowerShell 5.1; Electron's tray, overlay and notifications on Windows.
