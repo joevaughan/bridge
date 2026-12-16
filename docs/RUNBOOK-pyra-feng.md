@@ -52,8 +52,10 @@ is private from the moment it is created:
 ```
 
 - **File changed:** `~/.claude/settings.json` — eleven entries are added
-  under its `hooks` key; nothing else is altered. The dry run prints the
-  exact diff first.
+  under its `hooks` key. No other setting changes, but the whole file is
+  rewritten with 2-space indentation (the backup keeps the original), and if
+  `allowedHttpHookUrls` / `httpHookAllowedEnvVars` exist the hub URL and
+  `BRIDGE_LABEL` are added to them. The dry run prints the exact diff first.
 - **Backup:** `~/.claude/settings.json.bridge-backup-<date>-<time>`.
 - The last line of `status` should say `reachable (HTTP 200)`. If it says
   `unreachable (...)`, see *If something is wrong* below.

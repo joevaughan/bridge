@@ -163,7 +163,8 @@ ssh joev@fawkes.8ty20.net cat /home/joev/sites/bridge/token | Set-Content -NoNew
 - If PowerShell blocks the script:
   `powershell -ExecutionPolicy Bypass -File .\install.ps1 …`, or call
   Python directly: `py -3 bridge_hooks.py install …`.
-- `status` should end with `reachable`.
+- The last line of `status` should say `reachable (HTTP 200)`. If it says
+  `unreachable (...)`, see *If something is wrong* below.
 
 The PowerShell wrappers were written for Windows PowerShell 5.1 but could
 not be run in the build workspace. If `install.ps1` misbehaves, the
@@ -195,6 +196,20 @@ few seconds
 `http://fawkes.8ty20.net:8700/` shows an amber card for it, and (with
 Part A done) the shell raises one notification.
 
+### If something is wrong
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `install.ps1` is blocked by execution policy | `powershell -ExecutionPolicy Bypass -File .\install.ps1 …`, or `py -3 bridge_hooks.py …` (B3). |
+| `install.ps1: Python 3 not found` | Install Python 3.9+ so that `py -3` or `python` works. |
+| `status` says `unreachable (...)` | Check the hub from fyre: `curl.exe http://fawkes.8ty20.net:8700/healthz` should print `{"ok":true}`. If it does not, see the troubleshooting table in `docs/RUNBOOK-fawkes.md`. |
+| `status` says `reachable`, but no card ever appears | Most likely the token in `$HOME\.bridge-token` does not match the hub's `BRIDGE_TOKEN` (`/healthz` does not check the token, so `status` cannot catch this). Repeat B2, then B3. |
+| Cards appear but the shell shows `Bridge unreachable` | Check `"url"` in the `bridge` block of `sara.json` (A3) and restart the shell. |
+
+**Away from the LAN:** sessions keep working, but each hook can add up to
+its 1–2 s timeout while fawkes cannot be reached. See *Cost when the
+collector is down* in `hooks/README.md`.
+
 ### B6. Back out
 
 ```powershell
@@ -202,3 +217,5 @@ cd E:\src\joev\bridge\hooks
 .\install.ps1 uninstall
 Remove-Item $HOME\.bridge-token
 ```
+
+This removes the hooks and the token. To remove the badge too, see A6.
