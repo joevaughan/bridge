@@ -2,20 +2,32 @@ import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Session, HostSeen, ENDED_DROP_MS, EVENT_RETAIN_MS } from './state';
+import type { NewTransition, Transition } from './timeline';
 
 export const RAW_MAX = 16 * 1024;
 
 const COLS = [
   'id', 'host', 'label', 'project', 'role', 'cwd', 'title', 'model', 'permission_mode',
   'status', 'status_since', 'detail', 'last_prompt', 'idle', 'subagents',
-  'started_at', 'last_event_at', 'ended_at', 'end_reason', 'need_kind', 'need_tool', 'need_agent',
+  'started_at', 'last_event_at', 'ended_at', 'end_reason', 'need_kind', 'need_tool', 'need_agent', 'need_options',
 ] as const;
+
+function parseOptions(v: unknown): string[] {
+  if (typeof v !== 'string') return [];
+  try {
+    const a: unknown = JSON.parse(v);
+    return Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 export class Store {
   private db: DatabaseSync;
   private upsert;
   private insertEvent;
   private upsertHost;
+  private insertTransition;
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -30,7 +42,8 @@ export class Store {
         last_prompt TEXT NOT NULL, idle INTEGER NOT NULL, subagents INTEGER NOT NULL,
         started_at TEXT NOT NULL, last_event_at TEXT NOT NULL, ended_at TEXT, end_reason TEXT,
         need_kind TEXT NOT NULL DEFAULT '', need_tool TEXT NOT NULL DEFAULT '',
-        need_agent TEXT NOT NULL DEFAULT ''
+        need_agent TEXT NOT NULL DEFAULT '',
+        need_options TEXT NOT NULL DEFAULT '[]'
       );
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,10 +55,19 @@ export class Store {
       CREATE TABLE IF NOT EXISTS hosts (
         host TEXT PRIMARY KEY, last_seen TEXT NOT NULL, last_kind TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS transitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL, session_id TEXT NOT NULL, host TEXT NOT NULL,
+        from_status TEXT NOT NULL, to_status TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS transitions_ts ON transitions (ts);
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN need_agent TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.some((c) => c.name === 'need_options')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN need_options TEXT NOT NULL DEFAULT '[]'");
     }
     this.upsert = this.db.prepare(
       `INSERT OR REPLACE INTO sessions (${COLS.join(',')}) VALUES (${COLS.map(() => '?').join(',')})`,
@@ -55,6 +77,9 @@ export class Store {
     );
     this.upsertHost = this.db.prepare(
       'INSERT OR REPLACE INTO hosts (host, last_seen, last_kind) VALUES (?, ?, ?)',
+    );
+    this.insertTransition = this.db.prepare(
+      'INSERT INTO transitions (ts, session_id, host, from_status, to_status, kind, summary) VALUES (?, ?, ?, ?, ?, ?, ?)',
     );
   }
 
@@ -68,20 +93,47 @@ export class Store {
 
   loadSessions(): Session[] {
     const rows = this.db.prepare('SELECT * FROM sessions').all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({ ...(r as object), idle: r.idle === 1 || r.idle === 1n }) as unknown as Session);
+    return rows.map(
+      (r) =>
+        ({
+          ...(r as object),
+          idle: r.idle === 1 || r.idle === 1n,
+          need_options: parseOptions(r.need_options),
+        }) as unknown as Session,
+    );
   }
 
   saveSession(s: Session): void {
     this.upsert.run(
       s.id, s.host, s.label, s.project, s.role, s.cwd, s.title, s.model, s.permission_mode,
       s.status, s.status_since, s.detail, s.last_prompt, s.idle ? 1 : 0, s.subagents,
-      s.started_at, s.last_event_at, s.ended_at, s.end_reason, s.need_kind, s.need_tool, s.need_agent,
+      s.started_at, s.last_event_at, s.ended_at, s.end_reason, s.need_kind, s.need_tool, s.need_agent, JSON.stringify(s.need_options),
     );
   }
 
   /** Stores at most 16 KB of the raw JSON text. */
   saveEvent(ts: string, sessionId: string, host: string, event: string, raw: string): void {
     this.insertEvent.run(ts, sessionId, host, event.slice(0, 100), raw.length > RAW_MAX ? raw.slice(0, RAW_MAX) : raw);
+  }
+
+  /** Records a transition and returns it with its id. */
+  saveTransition(t: NewTransition): Transition {
+    const r = this.insertTransition.run(t.ts, t.session_id, t.host, t.from_status, t.to_status, t.kind, t.summary);
+    return { ...t, id: Number(r.lastInsertRowid) };
+  }
+
+  /** Newest first by id. `before` is an exclusive id. */
+  listTransitions(limit: number, before?: number): Transition[] {
+    const rows =
+      before === undefined
+        ? this.db.prepare('SELECT * FROM transitions ORDER BY id DESC LIMIT ?').all(limit)
+        : this.db.prepare('SELECT * FROM transitions WHERE id < ? ORDER BY id DESC LIMIT ?').all(before, limit);
+    return rows as unknown as Transition[];
+  }
+
+  countTransitions(): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS n FROM transitions').get() as { n: number | bigint };
+    return Number(r.n);
   }
 
   countEvents(): number {
@@ -91,7 +143,9 @@ export class Store {
 
   /** Delete events older than 14 days and ended sessions past the 30 minute drop. */
   prune(nowMs: number): void {
-    this.db.prepare('DELETE FROM events WHERE ts < ?').run(new Date(nowMs - EVENT_RETAIN_MS).toISOString());
+    const cutoff = new Date(nowMs - EVENT_RETAIN_MS).toISOString();
+    this.db.prepare('DELETE FROM events WHERE ts < ?').run(cutoff);
+    this.db.prepare('DELETE FROM transitions WHERE ts < ?').run(cutoff);
     this.db
       .prepare("DELETE FROM sessions WHERE status = 'ended' AND ended_at IS NOT NULL AND ended_at < ?")
       .run(new Date(nowMs - ENDED_DROP_MS).toISOString());

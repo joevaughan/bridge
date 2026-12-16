@@ -1,0 +1,73 @@
+# Demo registry for scripts/demo.mjs. Run the hub with
+#   REGISTRY_FILE=scripts/demo-registry.yaml
+# The order of `projects` is the order of slots on the map.
+version: 1
+
+workspaces:
+  - id: drveoj
+    name: DrVeoj
+  - id: tintean
+    name: Tinteán
+  - id: studio
+    name: Studio
+
+projects:
+  - id: quills-and-swoon        # also matches the project part of a bridge-session label
+    name: Quills & Swoon
+    workspace: drveoj
+    colour: "#B197FC"
+    paths:
+      - { host: fyre, path: 'E:\src\veoj\quills-and-swoon' }
+
+  - id: lattice
+    name: Lattice
+    workspace: drveoj
+    colour: "#A3E635"
+    paths:
+      - { host: fyre, path: 'E:\src\veoj\lattice' }
+      - { host: pyra, path: /home/joe/src/lattice }
+
+  - id: back-issues
+    name: Back Issues
+    workspace: drveoj
+    colour: "#FB7185"
+    paths:
+      - { host: fyre, path: 'E:\src\veoj\back-issues' }
+      - { host: feng, path: /Users/joe/src/back-issues }
+
+  - id: tintean
+    name: Tinteán
+    workspace: tintean
+    colour: "#38BDF8"
+    paths:
+      - { host: fyre, path: 'E:\src\tintean' }
+      - { host: pyra, path: /home/joe/src/tintean }
+
+  - id: tintean-addon
+    name: Tinteán addon
+    workspace: tintean
+    colour: "#34D399"
+    paths:
+      - { host: pyra, path: /home/joe/src/tintean-addon }
+
+  - id: sparks-and-shrapnel
+    name: Sparks & Shrapnel
+    workspace: studio
+    colour: "#E879F9"
+    paths:
+      - { host: fyre, path: 'E:\src\sparks-and-shrapnel' }
+      - { host: feng, path: /Users/joe/src/sparks-and-shrapnel }
+
+  - id: sparks-audio             # no sessions in the demo: drawn dim on the map
+    name: Sparks audio
+    workspace: studio
+    colour: "#818CF8"
+    paths:
+      - { host: feng, path: /Users/joe/src/sparks-audio }
+
+  - id: bridge-tools
+    name: Bridge tools
+    workspace: studio
+    colour: "#2DD4BF"
+    paths:
+      - { path: /home/joe/src/bridge }

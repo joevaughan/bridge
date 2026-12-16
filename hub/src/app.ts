@@ -3,8 +3,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { Store } from './db';
+import { RegistryLoader, LoaderOptions, RegistryState } from './registry-loader';
+import { projectFields, ProjectFields } from './registry';
+import { Transition, NewTransition, eventTransition, dismissTransition, toItem } from './timeline';
 import {
   Session,
+  ApiSession,
   HostSeen,
   PING_EVENT,
   applyEvent,
@@ -23,7 +27,12 @@ export interface AppOptions {
   readToken?: string;
   /** Test/demo only: accept X-Bridge-Time as the event time. */
   allowBackdate?: boolean;
+  /** The Phase 0 page, served at /list/. */
   publicDir?: string;
+  /** The built Bridge screen, served at /. Default: ../ui/dist next to the compiled server. */
+  uiDir?: string;
+  /** Where the registry comes from. Default: no registry. */
+  registry?: Omit<LoaderOptions, 'onChange' | 'log' | 'now'>;
   /** Receives one line per intake event. Defaults to console.log. */
   log?: (line: string) => void;
   /** Injectable clock for tests. */
@@ -44,6 +53,9 @@ const COOKIE = 'bridge_read';
 /** Required on page actions. A cross-site form or simple fetch cannot set it, so it stops CSRF. */
 const ACTION_HEADER = 'x-bridge-action';
 
+const TIMELINE_DEFAULT = 50;
+const TIMELINE_MAX = 200;
+
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -52,6 +64,15 @@ const MIME: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
   '.ico': 'image/x-icon',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
 };
 
@@ -60,7 +81,7 @@ const SEC_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
   'Content-Security-Policy':
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
 function digest(s: string): Buffer {
@@ -126,11 +147,29 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   const now = opts.now ?? Date.now;
   const log = opts.log ?? ((l: string) => console.log(l));
   const publicDir = path.resolve(opts.publicDir ?? path.join(__dirname, '..', 'public'));
+  const uiDir = path.resolve(opts.uiDir ?? path.join(__dirname, '..', 'ui', 'dist'));
   const store = new Store(opts.dataDir);
   const sessions = new Map<string, Session>();
   for (const s of store.loadSessions()) sessions.set(s.id, s);
   const hosts = new Map<string, HostSeen>();
   for (const h of store.loadHosts()) hosts.set(h.host, h);
+
+  // The registry: read at start (a file at once, GitHub in the background) and kept fresh.
+  const loader = new RegistryLoader({
+    ...(opts.registry ?? {}),
+    now,
+    log,
+    onChange: () => broadcastRegistry(),
+  });
+  const registryState = (): RegistryState => loader.state;
+
+  type FullSession = ApiSession & ProjectFields;
+
+  /** Section 1.2: resolved when a session leaves the hub, never stored. */
+  function decorate(list: ApiSession[]): FullSession[] {
+    const reg = registryState().registry;
+    return list.map((s) => ({ ...s, ...projectFields(reg, s) }));
+  }
 
   function hostList(): HostSeen[] {
     return [...hosts.values()].sort((a, b) => a.host.localeCompare(b.host));
@@ -156,7 +195,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   function statePayload(): string {
     const list = visibleSessions(sessions.values(), now());
     const c = countSessions(list);
-    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: list, hosts: hostList() });
+    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: decorate(list), hosts: hostList() });
   }
 
   function sendState(res: http.ServerResponse, payload: string): void {
@@ -168,6 +207,24 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const payload = statePayload();
     lastBroadcast = payload;
     for (const c of clients) sendState(c, payload);
+  }
+
+  /** Stores a transition and tells the SSE clients. Call after the session map is updated. */
+  function recordTransition(nt: NewTransition | null): void {
+    if (!nt) return;
+    const t: Transition = store.saveTransition(nt);
+    if (clients.size === 0) return;
+    const data = JSON.stringify(toItem(t, sessions.get(t.session_id), registryState().registry));
+    for (const c of clients) c.write(`event: timeline\ndata: ${data}\n\n`);
+  }
+
+  /** The registry changed: `registry` event, then a fresh `state` (sessions re-home). */
+  function broadcastRegistry(): void {
+    if (clients.size === 0) return;
+    const data = JSON.stringify({ loaded_at: registryState().loaded_at });
+    for (const c of clients) c.write(`event: registry\ndata: ${data}\n\n`);
+    if (broadcastTimer) clearTimeout(broadcastTimer);
+    broadcast();
   }
 
   function scheduleBroadcast(): void {
@@ -279,6 +336,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         sessions.set(id, next);
         store.saveSession(next);
         store.saveEvent(ts, id, host, name, raw);
+        recordTransition(eventTransition(prev, next, ts));
         seen(host, ts, 'event');
         line = `${ts} ${logSafe(host)} ${logSafe(next.label || next.project || id.slice(0, 8))} ${logSafe(name)} -> ${next.status}`;
         scheduleBroadcast();
@@ -330,6 +388,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       sessions.set(id, next);
       store.saveSession(next);
       store.saveEvent(ts, id, next.host, 'BridgeDismiss', '{"by":"page"}');
+      recordTransition(dismissTransition(prev, ts));
       scheduleBroadcast();
       log(`${ts} ${logSafe(next.host)} ${logSafe(next.label || next.project || id.slice(0, 8))} BridgeDismiss -> ended`);
     } catch (e) {
@@ -355,7 +414,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     req.on('close', () => clients.delete(res));
   }
 
-  function serveStatic(pathname: string, res: http.ServerResponse): void {
+  /**
+   * Serves a file below `root`. `pathname` is the URL path relative to the root's
+   * mount point (it starts with `/`). Files below an `assets/` folder of the UI are
+   * content-hashed, so they are cached for a year; everything else is revalidated.
+   */
+  function serveStatic(root: string, pathname: string, res: http.ServerResponse, hashedAssets = false): void {
     let rel: string;
     try {
       rel = decodeURIComponent(pathname);
@@ -364,20 +428,51 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     if (rel.includes('\0')) return empty(res, 400);
     if (rel.endsWith('/')) rel += 'index.html';
-    const file = path.resolve(publicDir, '.' + path.sep + rel.replace(/^\/+/, ''));
-    if (file !== publicDir && !file.startsWith(publicDir + path.sep)) return empty(res, 404);
+    const file = path.resolve(root, '.' + path.sep + rel.replace(/^\/+/, ''));
+    if (file !== root && !file.startsWith(root + path.sep)) return empty(res, 404);
+    const immutable = hashedAssets && file.startsWith(path.join(root, 'assets') + path.sep);
     fs.stat(file, (err, st) => {
       if (err || !st.isFile()) return empty(res, 404);
       const type = MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
       res.writeHead(200, {
         'Content-Type': type,
         'Content-Length': String(st.size),
-        'Cache-Control': 'no-cache',
+        'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
         ...SEC_HEADERS,
       });
       const stream = fs.createReadStream(file);
       stream.on('error', () => res.destroy());
       stream.pipe(res);
+    });
+  }
+
+  /** GET /api/timeline?limit=&before=. Bad parameters are an empty 400, as in intake. */
+  function handleTimeline(res: http.ServerResponse, url: URL): void {
+    const num = (name: string): number | undefined | null => {
+      const all = url.searchParams.getAll(name);
+      if (all.length === 0) return undefined;
+      if (all.length > 1 || !/^\d{1,15}$/.test(all[0])) return null;
+      return Number(all[0]);
+    };
+    const limit = num('limit');
+    const before = num('before');
+    if (limit === null || before === null) return empty(res, 400);
+    if (limit !== undefined && (limit < 1 || limit > TIMELINE_MAX)) return empty(res, 400);
+    const reg = registryState().registry;
+    const rows = store.listTransitions(limit ?? TIMELINE_DEFAULT, before);
+    return json(res, 200, { items: rows.map((t) => toItem(t, sessions.get(t.session_id), reg)) });
+  }
+
+  function handleRegistry(res: http.ServerResponse): void {
+    const st = registryState();
+    return json(res, 200, {
+      source: st.source,
+      loaded_at: st.loaded_at,
+      error: st.error,
+      workspaces: st.registry ? st.registry.workspaces : [],
+      projects: st.registry
+        ? st.registry.projects.map((p) => ({ id: p.id, name: p.name, workspace: p.workspace, colour: p.colour, slot: p.slot }))
+        : [],
     });
   }
 
@@ -412,17 +507,27 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
 
     if (p === '/api/sessions') {
-      return json(res, 200, { sessions: visibleSessions(sessions.values(), now()) });
+      return json(res, 200, { sessions: decorate(visibleSessions(sessions.values(), now())) });
     }
     if (p === '/api/waiting') {
       const list = waitingSessions(sessions.values(), now());
       const c = countSessions(list);
-      return json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: list });
+      return json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: decorate(list) });
     }
     if (p === '/api/hosts') return json(res, 200, { hosts: hostList() });
     if (p === '/api/events') return handleEvents(req, res);
+    if (p === '/api/registry') return handleRegistry(res);
+    if (p === '/api/timeline') return handleTimeline(res, url);
     if (p.startsWith('/api/')) return empty(res, 404);
-    return serveStatic(p, res);
+
+    // The Phase 0 page lives at /list/; the Bridge screen (ui/dist) at /.
+    if (p === '/list') return empty(res, 302, { Location: '/list/' + url.search });
+    if (p.startsWith('/list/')) return serveStatic(publicDir, p.slice('/list'.length), res);
+    if (p === '/' && !fs.existsSync(path.join(uiDir, 'index.html'))) {
+      // A dev checkout that has not built the UI.
+      return empty(res, 302, { Location: '/list/' });
+    }
+    return serveStatic(uiDir, p, res, true);
   }
 
   const server = http.createServer(handler);
@@ -439,6 +544,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     clearInterval(tickTimer);
     clearInterval(pruneTimer);
     clearInterval(heartbeatTimer);
+    loader.stop();
     if (broadcastTimer) clearTimeout(broadcastTimer);
     for (const c of clients) {
       try {
@@ -456,7 +562,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   }
 
   return new Promise((resolve, reject) => {
+    loader.start();
     server.once('error', (e) => {
+      loader.stop();
       store.close();
       reject(e);
     });

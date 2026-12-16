@@ -35,6 +35,8 @@ export interface Session {
   need_tool: string;
   // Agent context that raised the need: the event's agent_id, '' for the main agent.
   need_agent: string;
+  // Option labels of an AskUserQuestion need (at most 4, 60 chars each), else [].
+  need_options: string[];
 }
 
 /** When the hub last heard from a host: any accepted event, or a BridgePing. */
@@ -62,6 +64,8 @@ export const ENDED_DROP_MS = 30 * 60 * 1000;
 export const EVENT_RETAIN_MS = 14 * 24 * 60 * 60 * 1000;
 export const DETAIL_MAX = 280;
 export const PROMPT_MAX = 140;
+export const OPTIONS_MAX = 4;
+export const OPTION_LABEL_MAX = 60;
 export const BACKGROUND_NOTE = 'background work still running';
 
 type Obj = Record<string, unknown>;
@@ -100,6 +104,19 @@ export function deriveProjectRole(label: string, cwd: string): { project: string
   }
   if (i < 0 && label !== '') return { project: label, role: '' };
   return { project: lastSegment(cwd), role: '' };
+}
+
+/** Labels of the first question's options: at most 4, each cut to 60 characters. */
+export function questionOptions(options: unknown): string[] {
+  if (!Array.isArray(options)) return [];
+  const out: string[] = [];
+  for (const o of options) {
+    if (out.length >= OPTIONS_MAX) break;
+    if (!isObj(o)) continue;
+    const label = excerpt(o.label, OPTION_LABEL_MAX);
+    if (label) out.push(label);
+  }
+  return out;
 }
 
 function compactJson(v: unknown): string {
@@ -150,6 +167,7 @@ export function newSession(id: string, intake: Intake, nowIso: string): Session 
     need_kind: '',
     need_tool: '',
     need_agent: '',
+    need_options: [],
   };
 }
 
@@ -166,6 +184,7 @@ function setStatus(s: Session, next: Status, nowIso: string): void {
       s.need_kind = '';
       s.need_tool = '';
       s.need_agent = '';
+      s.need_options = [];
     }
     if (next === 'working' || next === 'ready') s.detail = '';
   }
@@ -249,6 +268,7 @@ export function applyEvent(
       s.need_kind = 'permission';
       s.need_tool = tool.slice(0, 100);
       s.need_agent = agentId;
+      s.need_options = [];
       break;
     }
     case 'PreToolUse': {
@@ -256,20 +276,26 @@ export function applyEvent(
       if (tool === 'AskUserQuestion') {
         setStatus(s, 'needs_input', nowIso);
         let q = '';
+        let options: string[] = [];
         if (isObj(ev.tool_input) && Array.isArray(ev.tool_input.questions)) {
           const first = ev.tool_input.questions[0];
-          if (isObj(first)) q = excerpt(first.question, DETAIL_MAX);
+          if (isObj(first)) {
+            q = excerpt(first.question, DETAIL_MAX);
+            options = questionOptions(first.options);
+          }
         }
         s.detail = q || 'Asked you a question';
         s.need_kind = 'question';
         s.need_tool = 'AskUserQuestion';
         s.need_agent = agentId;
+        s.need_options = options;
       } else if (tool === 'ExitPlanMode') {
         setStatus(s, 'needs_input', nowIso);
         s.detail = 'Plan ready for approval';
         s.need_kind = 'plan';
         s.need_tool = 'ExitPlanMode';
         s.need_agent = agentId;
+        s.need_options = [];
       }
       break;
     }
@@ -284,6 +310,7 @@ export function applyEvent(
           s.need_kind = 'permission';
           s.need_tool = '';
           s.need_agent = agentId;
+          s.need_options = [];
         }
       } else if (
         type === 'elicitation_dialog' ||
@@ -297,6 +324,7 @@ export function applyEvent(
           s.need_kind = 'notification';
           s.need_tool = '';
           s.need_agent = agentId;
+          s.need_options = [];
         }
       } else if (type === 'idle_prompt') {
         if (s.status === 'done') s.idle = true;

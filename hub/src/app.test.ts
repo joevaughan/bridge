@@ -148,6 +148,7 @@ test('read token: required for read endpoints, healthz stays open, ?token= sets 
     assert.equal((await fetch(base + '/healthz')).status, 200);
     assert.equal((await fetch(base + '/api/sessions')).status, 401);
     assert.equal((await fetch(base + '/')).status, 401);
+    assert.equal((await fetch(base + '/list/')).status, 401);
     assert.equal((await fetch(base + '/api/sessions', { headers: { Authorization: 'Bearer rt' } })).status, 200);
     const q = await fetch(base + '/api/sessions?token=rt');
     assert.equal(q.status, 200);
@@ -172,18 +173,19 @@ test('safeEqual compares correctly', () => {
   assert.equal(safeEqual('', ''), true);
 });
 
-test('static: serves the page, blocks traversal, 404s unknown files', async () => {
+test('static: /list/ serves the Phase 0 page, blocks traversal, 404s unknown files', async () => {
   const pub = tmp();
   fs.writeFileSync(path.join(pub, 'index.html'), '<!doctype html><title>t</title>');
-  const { app, base } = await boot({ publicDir: pub });
+  const { app, base } = await boot({ publicDir: pub, uiDir: path.join(pub, 'no-ui') });
   try {
-    const r = await fetch(base + '/');
+    const r = await fetch(base + '/list/');
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-type') ?? '', /text\/html/);
-    assert.equal((await fetch(base + '/nope.js')).status, 404);
-    assert.equal((await fetch(base + '/..%2f..%2fetc/passwd')).status, 404);
+    assert.equal((await fetch(base + '/list/nope.js')).status, 404);
+    assert.equal((await fetch(base + '/list/..%2f..%2fetc/passwd')).status, 404);
+    assert.equal((await fetch(base + '/list/%2e%2e/%2e%2e/etc/passwd')).status, 404);
     const raw = await new Promise<number>((resolve) => {
-      http.get({ host: '127.0.0.1', port: app.port, path: '/../../etc/passwd' }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+      http.get({ host: '127.0.0.1', port: app.port, path: '/list/../../etc/passwd' }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
     });
     assert.equal(raw, 404);
   } finally {
@@ -191,14 +193,14 @@ test('static: serves the page, blocks traversal, 404s unknown files', async () =
   }
 });
 
-test('real public/index.html is served and makes no external requests', async () => {
+test('real public/index.html is served at /list/ and makes no external requests', async () => {
   const { app, base } = await boot();
   try {
-    const html = await (await fetch(base + '/')).text();
+    const html = await (await fetch(base + '/list/')).text();
     assert.match(html, /Bridge/);
     assert.doesNotMatch(html, /https?:\/\//);
     for (const f of ['app.js', 'style.css']) {
-      const r = await fetch(base + '/' + f);
+      const r = await fetch(base + '/list/' + f);
       assert.equal(r.status, 200);
       const t = await r.text();
       assert.doesNotMatch(t, /https?:\/\/(?!www\.w3\.org)/);
@@ -314,7 +316,7 @@ test('SSE: state on connect and again on change', async () => {
     const seen: any[] = [];
     let posted = false;
     await readSse(base, (name, data) => {
-      assert.equal(name, 'state');
+      if (name !== 'state') return false; // `timeline` events are covered in phase1.test.ts
       seen.push(data);
       if (!posted) {
         posted = true;

@@ -7,3 +7,28 @@
 3. **UserPromptSubmit timeout wording.** The hooks reference says a `UserPromptSubmit` http hook "that reaches its timeout is canceled"; unclear whether that cancels only the hook or the prompt. Timeout is 2 s; not verified.
 4. **Contract 2 vs token storage.** The Bearer token is a literal in settings.json (as specified); alternative would be `Authorization: Bearer $BRIDGE_TOKEN` with `allowedEnvVars`, but that needs the variable in every session environment. Left as specified.
 5. `uninstall` leaves any `allowedHttpHookUrls` / `httpHookAllowedEnvVars` entries it (or the user) added; it cannot tell whose they are.
+
+## phase 1.1 hub
+
+1. **Creation with a non-`ready` first event.** A session first seen records one `started` transition, whose `to_status` is whatever the first event produced (`working`, `done`, even `ended`); no second `working`/`finished` row follows. Literal reading of "one transition each time a status changes, including its creation". Same for revival after `ended`: one `started` (`from_status` `ended`), not `started` plus `working`.
+2. **Registry strictness.** `version` must be `1` (absent or other = rejected); `workspaces` and `projects` must be lists (may be empty); workspace ids follow the project id pattern and must be unique; `colour` is kept as written (case not normalised); a `paths` entry needs at least one folder name (`/` alone is rejected, it would capture every session); host comparison ignores case. The spec only lists some of this.
+3. **Case rule for paths.** PHASE1 1.2 does not say whose path decides "compared case-insensitively". Implemented: case-insensitive when the registry entry or the session's `cwd` looks like a Windows path (drive letter or `\`).
+4. **Label match is exact** (`project` part of the label equals the id, case-sensitive); a label with an empty project part (`/role`) never matches.
+5. **`registry` SSE event also fires when only `error` changes** (a rejected edit, a fetch failure, recovery), with the same data `{"loaded_at":…}` (unchanged then). The UI should refetch `/api/registry` on every `registry` event. Not sent on connect.
+6. **`/api/timeline` parameters.** `before=0` is accepted (empty result); a repeated parameter, an empty value, a sign, a decimal or an exponent is 400. Items are ordered by id, which is arrival order; with `BRIDGE_ALLOW_BACKDATE` ids can disagree with `ts` unless events are sent oldest first (the demo does).
+7. **Registry load at start.** A file is read before the hub listens; GitHub is fetched in the background, so the first seconds after a start can show every session as unregistered (an SSE `registry` + `state` follows).
+8. **Dockerfile** assumes `ui/package.json`, `ui/package-lock.json` and `ui/.npmrc` exist (the Node policy requires the last); it was not built (no Docker daemon here).
+9. **Phase 0 page under `/list/`** needed no change: its files are referenced relatively and its API calls are root-relative. The old root URLs (`/app.js`, `/style.css`) now 404.
+
+## phase 1.1 ui
+
+1. **Map `role="img"` with focusable nodes.** Done as briefed, but ARIA treats an `img`'s children as presentational, so some screen readers may not announce the node links inside it. `role="group"` with the same `aria-label` would expose them. Which do we want?
+2. **Registry colours close to amber or the ok-green.** A project coloured e.g. `#F59E0B` or `#34D399` would blur "amber = waiting on you" and "green = all clear". Should registry validation reject or warn on hues near those two?
+3. **Stale sessions in the right column.** PHASE1.md lists three lanes; stale sessions (open, no events for 12 h) are shown last in **Working**, muted and labelled `stale`, so they can be dismissed. There is no **Recently ended** lane on this screen (still on `/list/`).
+4. **`+n` on satellites** is read as the overflow beyond the three drawn satellites (4 subagents: three dots and `+1`); the card row still says `+4 agents`.
+5. **Cluster hosts** are the hosts of the project's open sessions (`paths` are not in `/api/registry`); a project with none shows `quiet`.
+6. **Unsorted always reserves the last slot**, so unregistered sessions appearing never moves a project; the cost is an empty cell at the bottom right when there are none.
+7. **Node order inside a cluster is role then id** (as briefed), so a blocking node can sit on the far side of its cluster and its tether crosses the cluster. Giving waiting sessions the YOU-facing slots would read better but move nodes when status changes.
+8. **400 px**: the columns stack (cards first) and the map is shown as a scaled overview whose labels are too small to read. Alternatives: hide it below ~700 px, or let it scroll sideways at full size.
+9. **Timeline window.** The UI fetches `/api/timeline?limit=200` at start and after every reconnect. The rule "show `working` only after `asked`/`finished`" needs the item before it, which may be older than the fetched 200 on a very busy hub; it is then hidden.
+10. **Hub serving.** The build emits `favicon` and fonts under `dist/assets/`; the hub needs `font/woff2` and `image/svg+xml` MIME types there. All font subsets ship (~350 KB); the browser downloads only the Latin ones by `unicode-range`.
