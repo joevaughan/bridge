@@ -96,6 +96,37 @@ Then, from any machine on the LAN, open `http://fawkes.8ty20.net:8700/`.
 Expect the Bridge page with "All clear. Nothing is waiting on you." (the
 smoke-test session shows under *Recently ended* for 30 minutes).
 
+## Phase 1.1: connect the project registry
+
+Do this after `joevaughan/bridge` PR #2 and `joevaughan/portainer-stacks` PR #1 are merged.
+
+1. **Create the token (browser, GitHub).**
+   - **Where:** `https://github.com/settings/personal-access-tokens/new`
+   - Token name `bridge-registry-read`; resource owner `joevaughan`;
+     Repository access: **Only select repositories** → `joevaughan/bridge-registry`;
+     Repository permissions: **Contents: Read-only** (Metadata is added by itself). Nothing else.
+   - Copy the token; GitHub shows it once.
+
+2. **Give it to the hub (Arcane UI).**
+   - **Where:** `https://arcane.8ty20.net`, environment **fawkes**, project **bridge**,
+     the project's environment variables (the same place `BRIDGE_TOKEN` is set). Add:
+
+     | Variable | Value |
+     | --- | --- |
+     | `REGISTRY_REPO` | `joevaughan/bridge-registry` |
+     | `REGISTRY_TOKEN` | the token from step 1 |
+
+   - Redeploy the project.
+
+3. **Verify (any browser on the LAN).**
+   - `http://fawkes.8ty20.net:8700/api/registry` shows `"error": null` and ten projects.
+   - `http://fawkes.8ty20.net:8700/` shows the map with a cluster per project;
+     `http://fawkes.8ty20.net:8700/list/` is the Phase 0 page.
+
+The hub re-reads the registry every five minutes, so a later edit to
+`registry.yaml` in `joevaughan/bridge-registry` needs no redeploy. A bad edit
+keeps the last good registry and shows the reason under `error`.
+
 ## If something is wrong
 
 | Symptom | Cause and fix |

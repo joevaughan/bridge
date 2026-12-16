@@ -1,4 +1,4 @@
-# The Bridge hub (Phase 0 collector).
+# The Bridge hub.
 # Lives in joevaughan/portainer-stacks as fawkes/bridge.yml, git-synced by Arcane.
 #
 # Set in the Arcane project's environment (not in this file):
@@ -6,6 +6,10 @@
 #                 installer on fyre, pyra and feng
 #   BRIDGE_UID / BRIDGE_GID  owner of /home/joev/sites/bridge/data on fawkes
 #                 (output of `id -u joev` and `id -g joev`), default 1000
+#   REGISTRY_REPO   optional: the project registry, joevaughan/bridge-registry
+#   REGISTRY_TOKEN  optional: fine-grained GitHub token, read-only Contents on
+#                 that one repo. With both empty the hub runs without a
+#                 registry and every session shows as Unsorted.
 services:
   bridge:
     image: ghcr.io/joevaughan/bridge-hub:latest
@@ -17,5 +21,7 @@ services:
       - /home/joev/sites/bridge/data:/data
     environment:
       - BRIDGE_TOKEN=${BRIDGE_TOKEN:?set BRIDGE_TOKEN in the Arcane project environment}
+      - REGISTRY_REPO=${REGISTRY_REPO:-}
+      - REGISTRY_TOKEN=${REGISTRY_TOKEN:-}
       - TZ=Europe/London
     restart: always
