@@ -641,3 +641,199 @@ Runtime dependency added: `ws`.
   install, check on the screen; the Nginx Proxy Manager WebSocket setting;
   how to switch terminals or keys off on one host; uninstall.
 - A CI workflow that runs the agent's tests on pull requests touching `agent/**`.
+
+---
+
+# Increment 1.4: fyre, through agent-shell
+
+Goal: fyre joins the other hosts. The Bridge lives in a tab of agent-shell,
+and Claude Code sessions on fyre can be watched and driven from the Bridge
+like those on pyra. This closes Phase 1: **one view shows every session on
+every host**.
+
+fyre has no tmux. agent-shell already hosts a real terminal (Electron 45,
+`@lydell/node-pty`, xterm 6) for its Chat tab, so agent-shell is the
+terminal host on fyre, and it carries the Bridge agent inside it.
+
+**Who builds what**
+
+| Part | Repository | Built and proven where |
+| --- | --- | --- |
+| The agent as a library, with pluggable terminals (15) | `joevaughan/bridge`, `agent/` | The cloud workspace: Linux, real tmux, plus Node 22 and 24 for the library |
+| Hub and screen additions (16) | `joevaughan/bridge`, `hub/` | The cloud workspace |
+| The Bridge tab, session terminals, the embedded agent (17) | `joevaughan/agent-core`, `agent-shell/` | **On fyre**, by the Claude Code session there, which can run what it builds |
+
+The brief for the fyre session is `docs/HANDOFF-1.4-fyre.md`.
+
+**Rules for the whole increment**
+- Nothing changes on merge of the bridge-repo part: the daemon on pyra, feng
+  and fawkes behaves as in 1.3 (same frames, same tests passing).
+- All the 1.3 rules stand: terminals and transcripts only in sign-in mode and
+  only for a person; the host's own `allow` switch; the hub keeps the mode.
+
+## 15. The agent as a library (`agent/`)
+
+### 15.1 Entry points
+
+- The CLI and daemon are unchanged (`dist/main.js`; Node `>=26.15.0`).
+- New library entry `bridge-agent` → `dist/embed.js` (with types). It must
+  load and run on **Node 22 and later** and on **Windows**, because Electron
+  carries its own Node. No native modules, runtime dependency `ws` only.
+  The package keeps `engines.node >=26.15.0` for the daemon; say in the
+  README that an embedder installs it from a tarball and why the engines
+  field does not apply to it.
+
+```ts
+import { createAgent } from "bridge-agent";
+
+const agent = createAgent({
+  url: "wss://bridge.8ty20.net",          // same rule as the daemon: wss, or ws for localhost
+  host: "fyre",
+  token: () => readTokenSomehow(),         // called at every connection attempt; string or Promise<string>
+  allow: { transcripts: true, terminals: true, keys: true },
+  terminals: myProvider,                   // a TerminalProvider, or null for none
+  transcripts: { projectsRoot },           // or false; default ~/.claude/projects
+  runtime: { name: "electron", version: process.versions.electron },
+  log: (line) => {},                       // one line per state change; never secrets, terminal bytes or transcript text
+});
+agent.start();                             // connects, reconnects with the daemon's back-off
+agent.on("state", (s) => {});              // { connected, since, lastError }
+await agent.stop();                        // closes every terminal handle, then the socket
+```
+
+### 15.2 Terminal providers
+
+Where terminals come from is behind one interface. The tmux code of 1.3
+becomes `TmuxProvider` (exported), used by the daemon exactly as before.
+
+```ts
+interface TerminalProvider {
+  readonly kind: string;                              // "tmux", "shell", ...
+  list(): Promise<TerminalInfo[]>;                    // what exists now; feeds the inventory
+  open(name: string, size: { cols: number; rows: number }): Promise<TerminalHandle>;
+}
+interface TerminalInfo {
+  name: string;                                       // what the hub links to a session's label
+  id: string;
+  created?: string;                                   // ISO time
+  attached: number;                                   // local viewers, 0 if unknown
+  panes: { id: string; active: boolean; cwd: string | null; command: string | null;
+           pid: number | null; tty?: string | null; cols: number; rows: number }[];
+}
+interface TerminalHandle {
+  readonly pane: string;
+  readonly cols: number;                              // the real size now
+  readonly rows: number;
+  snapshot(): Promise<Uint8Array>;                    // bytes that repaint the current screen from a blank terminal
+  onData(cb: (bytes: Uint8Array) => void): void;      // output from now on, in order
+  onSize(cb: (cols: number, rows: number) => void): void;
+  onExit(cb: (reason: string) => void): void;         // one lower-case word, e.g. "session_ended"
+  setMode(mode: "watch" | "keys"): Promise<"watch" | "keys">;   // answers the mode now in force
+  input(bytes: Uint8Array): void;                     // the agent calls this only in keys mode
+  resize(cols: number, rows: number): void;           // only in keys mode; a provider may decline and say so through onSize
+  close(): void;                                      // idempotent; must release everything
+}
+```
+
+Rules the agent enforces around any provider (so an embedder cannot get them
+wrong): a name is opened only if it is in the provider's latest `list()`;
+`input` and `resize` are never forwarded outside keys mode; `allow.keys:
+false` never reaches `setMode("keys")`; at most 4 open handles; every handle
+is closed when the socket drops or the agent stops; 1 MB back-pressure with a
+fresh snapshot, as in 1.3.
+
+Rules a provider must meet: watching must not resize or disturb the real
+terminal; `snapshot()` followed by `onData` must lose and duplicate nothing
+that matters to the picture (a full repaint is acceptable); `close()` leaves
+nothing running that the provider started for the viewer.
+
+### 15.3 Conformance harness
+
+`runProviderConformance(provider, { name })` (exported): given a provider and
+the name of a terminal that is running a plain echo of its input (the caller
+starts it: `cat` on Unix, a tiny Node echo script elsewhere), it checks the
+rules above through the public interface and returns
+`{ ok: boolean, checks: { name: string, ok: boolean, detail: string }[] }`:
+listing; open and snapshot; output arrives; input in keys mode comes back;
+size reported; watch does not change the size; resize in keys mode is applied
+or declined through `onSize`; close is idempotent; exit is reported when the
+terminal ends. The tmux provider must pass it in this repository's tests; the
+agent-shell provider must pass it on fyre.
+
+### 15.4 Inventory and versions
+
+- The inventory's `tmux` list is the provider's `list()` (the field name stays
+  for compatibility). Claude process discovery stays as in 1.3 on Linux and
+  macOS and is **skipped on Windows** (the list is empty there).
+- `hello` gains three optional fields; older hubs ignore unknown fields is
+  NOT assumed, so the hub part (16) ships first:
+  `"runtime":{"name":"node"|"electron","version":…}`,
+  `"system_node":<version of the `node` found on PATH, or null>`,
+  `"terminal_kind":<provider.kind or null>`.
+  `"node"` stays the version the agent itself runs on.
+- Transcripts work on Windows (`%USERPROFILE%\.claude\projects`), with the
+  same path rule: built only from a validated session id, never leaving the
+  projects folder after resolving links.
+
+## 16. Hub and screen
+
+- The hub accepts the three new `hello` fields (validated: short strings, or
+  null) and shows them in `/api/hosts[].agent` as `runtime`, `system_node`,
+  `terminal_kind`. Absent fields stay absent (1.3 agents unchanged).
+- `/api/hosts[].agent.node_ok`: true when `system_node` (or, when that is
+  absent, `node`) is at least 26.15.0; false otherwise; absent when neither
+  is known. The floor is the Node policy's (`CONTRACT.md` section 5), held in
+  one constant.
+- Screen: the host tooltip shows the Node version and, when `node_ok` is
+  false, the host name in the header carries a small warning mark and the
+  tooltip says "Node <version> is below 26.15.0". The terminal drawer's chip
+  shows the terminal's name as before; its title says "tmux session" or
+  "shell terminal" from `terminal_kind`.
+- Nothing else changes: a shell-hosted terminal is linked to a session the
+  same way as tmux (terminal name equals the session's label).
+
+## 17. agent-shell (`joevaughan/agent-core`, built on fyre)
+
+Stated as outcomes; the how is the fyre session's, within agent-shell's
+existing conventions.
+
+1. **A Bridge tab.** A tab like the existing ones, showing the Bridge screen
+   from the address in the profile (`bridge.public_url`, default
+   `https://bridge.8ty20.net`). It keeps its sign-in between launches (its own
+   persistent session partition). It may navigate only to that origin and to
+   the sign-in origins listed in the profile (`bridge.signin_origins`, default
+   `["https://authentik.8ty20.net"]`); any other link opens in the system
+   browser. No Node integration, context isolation on, sandbox on, no preload
+   that exposes anything, every permission request denied. The tab's dot
+   reflects whether the hub answers. The tray's Bridge menu item opens this
+   tab instead of a browser.
+2. **Session terminals.** agent-shell can start more Claude Code sessions,
+   each in its own terminal that the shell owns, labelled `project/role`
+   (the label reaches the hooks, so the hub sees it), in a folder picked by
+   hand, with recent folders remembered; project ids for the label are
+   offered from the hub's `/api/registry`. They are visible and usable
+   inside agent-shell, survive tab switches, and end cleanly with the app.
+   The existing Chat session is one of them, under a label from the profile.
+3. **The embedded agent.** agent-shell runs `createAgent` with a provider
+   over those terminals, `host` and token from the profile (`bridge.host`,
+   `bridge.token`), the `allow` switches from the profile (`bridge.allow`).
+   Watching from the Bridge never resizes or types into a terminal. With the
+   keys, typing reaches it. A resize from the Bridge is declined while the
+   terminal is on screen in agent-shell (the local size wins) and applied
+   otherwise. The snapshot repaints the current screen (for example from a
+   headless terminal model kept per session).
+4. **Proven on fyre.** The conformance harness passes against the real
+   provider on Windows; agent-shell's own tests pass; and by hand: fyre shows
+   `agent.connected` on `/api/hosts` with `terminal_kind: "shell"`, a fyre
+   session's card has Terminal and Transcript, watching and taking the keys
+   work from a browser on another machine, and closing agent-shell ends the
+   sessions and the agent connection.
+
+## 18. Delivery for 1.4
+
+- Bridge repo, one pull request: sections 15 and 16, tests (the daemon's 1.3
+  tests unchanged and passing; the library's tests also run on Node 22 and 24
+  in CI), `docs/HANDOFF-1.4-fyre.md`, and how to produce the tarball the
+  shell installs (`npm pack` in `agent/`).
+- agent-core repo, one pull request from the fyre session: section 17, with
+  its report of what was run on fyre and what was not.
