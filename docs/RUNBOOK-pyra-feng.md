@@ -128,8 +128,10 @@ tmux session, open a second window (`C-b c`) and run:
 ```
 
 The `end-to-end` line must say `ok` here as well. If it says
-`No route to host`, see the Local Network row below. (Not yet confirmed on
-feng; record the result here once checked.)
+`No route to host`, see the Local Network row below. (Checked on feng on
+2026-12-16: `ok` inside tmux too, and a labelled session's events reached
+the hub. Keep the check: a macOS update or a different terminal app could
+change this.)
 
 ## If something is wrong
 
