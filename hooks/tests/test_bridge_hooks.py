@@ -1,4 +1,5 @@
 import copy
+import shutil
 import io
 import json
 import os
@@ -41,7 +42,13 @@ class Base(unittest.TestCase):
         self.path = self.dir / ".claude" / "settings.json"
 
     def install(self, *extra, host="pyra", url=URL, token="tok-ABCD1234"):
+        if "--python" not in extra:  # deterministic: never depends on which launchers this machine has
+            extra = extra + ("--python", sys.executable)
         return run("install", "--host", host, "--url", url, "--token", token, "--settings", str(self.path), *extra)
+
+    @property
+    def poster(self):
+        return self.path.parent / "bridge" / "bridge_post.py"
 
     def load(self):
         return json.loads(self.path.read_text(encoding="utf-8"))
@@ -61,7 +68,7 @@ class InstallShape(Base):
         data = self.load()
         self.assertEqual(list(data), ["hooks"])
         self.assertEqual(list(data["hooks"]), [e for e, _, _ in bh.EVENTS])
-        self.assertNotIn("SessionStart", data["hooks"])
+        self.assertIn("SessionStart", data["hooks"])
         self.assertTrue(self.path.read_bytes().endswith(b"}\n"))
         self.assertEqual(self.backups(), [])  # nothing to back up
 
@@ -75,54 +82,131 @@ class InstallShape(Base):
         self.install()
         hooks = self.load()["hooks"]
         short = {"PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop"}
-        self.assertEqual(len(hooks), 11)
+        self.assertEqual(len(hooks), 12)
         for event, groups in hooks.items():
             self.assertEqual(len(groups), 1)
             (h,) = groups[0]["hooks"]
-            self.assertEqual(h["type"], "http")
-            self.assertEqual(h["url"], FULL)
-            self.assertEqual(h["timeout"], 1 if event in short else 2, event)
-            self.assertEqual(h["headers"], {
-                "Authorization": "Bearer tok-ABCD1234",
-                "X-Bridge-Host": "pyra",
-                "X-Bridge-Label": "$BRIDGE_LABEL",
-            })
-            self.assertEqual(h["allowedEnvVars"], ["BRIDGE_LABEL"])
-            self.assertNotIn("async", h)
-            self.assertNotIn("onFailure", h)
+            post = 1 if event in short else 2
+            self.assertEqual(h, {
+                "type": "command",
+                "command": os.path.abspath(sys.executable),
+                "args": [str(self.poster), "--host", "pyra", "--url", FULL, "--token", "tok-ABCD1234",
+                         "--timeout", str(post)],
+                "timeout": post + bh.STARTUP_HEADROOM,
+            }, event)
             if event == "PreToolUse":
                 self.assertEqual(groups[0]["matcher"], "AskUserQuestion|ExitPlanMode")
             else:
                 self.assertNotIn("matcher", groups[0])
 
-    def test_old_sessionstart_handler_removed_foreign_kept(self):
-        old = bh.build_handler(FULL, "pyra", "oldtok1234", 2)
+    def test_legacy_http_handlers_replaced_in_place_foreign_kept(self):
+        old = bh.build_legacy_http_handler(FULL, "pyra", "oldtok1234", 2)
         mine = {"type": "command", "command": "echo start"}
-        self.write({"hooks": {"SessionStart": [{"hooks": [old]}, {"matcher": "startup", "hooks": [mine]}]}})
+        self.write({"hooks": {"SessionStart": [{"hooks": [old]}, {"matcher": "startup", "hooks": [mine]}],
+                              "Stop": [{"hooks": [mine, old]}]}})
         self.assertEqual(self.install()[0], 0)
-        ss = self.load()["hooks"]["SessionStart"]
-        self.assertEqual(ss, [{"matcher": "startup", "hooks": [mine]}])
-        # only-ours SessionStart is pruned entirely
-        self.write({"hooks": {"SessionStart": [{"hooks": [old]}]}})
-        self.install()
-        self.assertNotIn("SessionStart", self.load()["hooks"])
+        hooks = self.load()["hooks"]
+        self.assertEqual(hooks["SessionStart"][1], {"matcher": "startup", "hooks": [mine]})
+        self.assertTrue(bh.is_command(hooks["SessionStart"][0]["hooks"][0]))
+        self.assertEqual(hooks["Stop"][0]["hooks"][0], mine)
+        self.assertTrue(bh.is_command(hooks["Stop"][0]["hooks"][1]))
+        self.assertNotIn("oldtok1234", self.path.read_text())
+        self.assertFalse(any(bh.is_legacy_http(h) for _, h in bh.find_ours(self.load())))
 
-    def test_status_detects_install_on_other_events_only(self):
-        old = bh.build_handler(FULL, "pyra", "oldtok1234", 2)
-        self.write({"hooks": {"SessionStart": [{"hooks": [old]}]}})
+    def test_status_warns_about_legacy_http_handlers(self):
+        old = bh.build_legacy_http_handler(FULL, "pyra", "oldtok1234", 2)
+        self.write({"hooks": {"Stop": [{"hooks": [old]}]}})
         code, out = run("status", "--settings", str(self.path), "--url", "http://127.0.0.1:1")
         self.assertIn("installed (1 handlers on 1 events)", out)
+        self.assertIn("old http handler", out)
+        self.assertIn("****1234", out)
+        self.assertNotIn("oldtok1234", out)
+
+    def test_python_option(self):
+        self.assertEqual(self.install("--python", sys.executable)[0], 0)
+        self.assertEqual(self.load()["hooks"]["Stop"][0]["hooks"][0]["command"], os.path.abspath(sys.executable))
+        code, out = self.install("--python", str(self.dir / "no-such-python"))
+        self.assertEqual(code, 1)
+        self.assertIn("--python", out)
+
+    def test_python_choice_prefers_the_upgrade_proof_launcher(self):
+        fake = [("/no/such/launcher", ["-3"]), (sys.executable, [])]
+        orig = bh.python_candidates
+        bh.python_candidates = lambda: fake
+        try:
+            self.assertEqual(bh.choose_python(), (sys.executable, []))  # first one does not run: skipped
+            fake.insert(0, (sys.executable, ["-I"]))
+            self.assertEqual(bh.choose_python(), (sys.executable, ["-I"]))
+            fake[:] = [("/no/such/launcher", ["-3"])]
+            with self.assertRaises(bh.UsageError):
+                bh.choose_python()
+        finally:
+            bh.python_candidates = orig
+        if os.name == "nt":
+            self.assertTrue(any(p == ["-3"] for _, p in bh.python_candidates()) or not shutil.which("py"))
+
+    def test_launcher_prefix_comes_before_the_script(self):
+        h = bh.build_handler(FULL, "fyre", "t-123456", 2, python=("C:/Windows/py.exe", ["-3"]), poster="/x/bridge_post.py")
+        self.assertEqual(h["command"], "C:/Windows/py.exe")
+        self.assertEqual(h["args"][:2], ["-3", "/x/bridge_post.py"])
+        self.assertTrue(bh.is_command(h))
+        self.assertEqual(bh.handler_poster(h), "/x/bridge_post.py")
+        self.assertEqual(bh.handler_host(h), "fyre")
+
+
+class Copy(Base):
+    def test_install_copies_the_script_and_hooks_run_the_copy(self):
+        self.install()
+        self.assertEqual(self.poster.read_bytes(), bh.POSTER_SRC.read_bytes())
+        for _, h in bh.find_ours(self.load()):
+            self.assertEqual(bh.handler_poster(h), str(self.poster))
+            self.assertNotIn(str(bh.POSTER_SRC.parent), json.dumps(h))  # nothing points into the checkout
+
+    def test_dry_run_copies_nothing_and_says_so(self):
+        code, out = self.install("--dry-run")
+        self.assertIn("Would copy bridge_post.py", out)
+        self.assertFalse(self.poster.exists())
+
+    def test_reinstall_refreshes_a_changed_copy(self):
+        self.install()
+        self.poster.write_text("# stale\n")
+        self.install()
+        self.assertEqual(self.poster.read_bytes(), bh.POSTER_SRC.read_bytes())
+
+    def test_uninstall_removes_copy_and_log_but_not_other_files(self):
+        self.install()
+        log = self.poster.with_name("post.log")
+        log.write_text("x\n")
+        code, out = run("uninstall", "--settings", str(self.path), "--dry-run")
+        self.assertIn("Would remove", out)
+        self.assertTrue(self.poster.exists())
+        run("uninstall", "--settings", str(self.path))
+        self.assertFalse(self.poster.parent.exists())
+        self.install()
+        (self.poster.parent / "keep.txt").write_text("mine")
+        run("uninstall", "--settings", str(self.path))
+        self.assertEqual([p.name for p in self.poster.parent.iterdir()], ["keep.txt"])
+
+    def test_install_over_a_repo_path_install_moves_to_the_copy(self):
+        old = bh.build_handler(FULL, "pyra", "tok-ABCD1234", 2, poster=str(bh.POSTER_SRC))
+        self.write({"hooks": {"Stop": [{"hooks": [old]}]}})
+        self.install()
+        (h,) = self.load()["hooks"]["Stop"][0]["hooks"]
+        self.assertEqual(bh.handler_poster(h), str(self.poster))
 
     def test_url_already_with_path_is_not_doubled(self):
         self.install(url=FULL + "/")
-        self.assertEqual(self.load()["hooks"]["Stop"][0]["hooks"][0]["url"], FULL)
+        self.assertEqual(bh._arg(self.load()["hooks"]["Stop"][0]["hooks"][0], "--url"), FULL)
 
     def test_token_file(self):
         tf = self.dir / "tok"
         tf.write_text("filetoken99\n")
         code, _ = run("install", "--host", "feng", "--url", URL, "--token-file", str(tf), "--settings", str(self.path))
         self.assertEqual(code, 0)
-        self.assertEqual(self.load()["hooks"]["Stop"][0]["hooks"][0]["headers"]["Authorization"], "Bearer filetoken99")
+        h = self.load()["hooks"]["Stop"][0]["hooks"][0]
+        self.assertEqual(bh._arg(h, "--token-file"), str(tf.resolve()))
+        self.assertIsNone(bh._arg(h, "--token"))
+        self.assertNotIn("filetoken99", self.path.read_text())  # only the path is stored
 
 
 class Merge(Base):
@@ -181,9 +265,9 @@ class Merge(Base):
                 continue
             ours = [h for g in groups for h in g["hooks"] if bh.is_ours(h)]
             self.assertEqual(len(ours), 1, event)
-            self.assertEqual(ours[0]["url"], "https://hub.example.net:9000/hooks/claude")
-            self.assertEqual(ours[0]["headers"]["X-Bridge-Host"], "feng")
-            self.assertEqual(ours[0]["headers"]["Authorization"], "Bearer new-token-9999")
+            self.assertEqual(bh._arg(ours[0], "--url"), "https://hub.example.net:9000/hooks/claude")
+            self.assertEqual(bh._arg(ours[0], "--host"), "feng")
+            self.assertEqual(bh._arg(ours[0], "--token"), "new-token-9999")
             self.assertEqual([len(g["hooks"]) for g in groups], [len(g["hooks"]) for g in before["hooks"][event]])
         self.assertNotIn("old", self.path.read_text())
 
@@ -213,7 +297,7 @@ class Merge(Base):
         self.install(token="zzzz-9999")
         grp = self.load()["hooks"]["Stop"][0]
         self.assertEqual(grp["hooks"][0]["command"], "first")
-        self.assertEqual(grp["hooks"][1]["headers"]["Authorization"], "Bearer zzzz-9999")
+        self.assertEqual(bh._arg(grp["hooks"][1], "--token"), "zzzz-9999")
 
     def test_uninstall_roundtrip_byte_identical(self):
         self.write(self.original())
@@ -256,42 +340,18 @@ class Merge(Base):
 
 
 class Allowlists(Base):
-    def test_not_created_when_absent(self):
+    def test_http_hook_allowlists_left_alone(self):
+        # Command hooks are not subject to them: never created, never changed.
         self.write({})
         self.install()
         data = self.load()
         self.assertNotIn("allowedHttpHookUrls", data)
         self.assertNotIn("httpHookAllowedEnvVars", data)
-
-    def test_added_when_defined(self):
         self.write({"allowedHttpHookUrls": ["https://hooks.example.com/*"], "httpHookAllowedEnvVars": ["FOO"]})
         self.install()
         data = self.load()
-        self.assertEqual(data["allowedHttpHookUrls"], ["https://hooks.example.com/*", FULL])
-        self.assertEqual(data["httpHookAllowedEnvVars"], ["FOO", "BRIDGE_LABEL"])
-        first = self.path.read_bytes()
-        self.install()
-        self.assertEqual(self.path.read_bytes(), first)  # not added twice
-
-    def test_not_added_when_wildcard_already_covers(self):
-        self.write({"allowedHttpHookUrls": ["http://fawkes.8ty20.net:*"], "httpHookAllowedEnvVars": ["BRIDGE_LABEL"]})
-        self.install()
-        data = self.load()
-        self.assertEqual(data["allowedHttpHookUrls"], ["http://fawkes.8ty20.net:*"])
-        self.assertEqual(data["httpHookAllowedEnvVars"], ["BRIDGE_LABEL"])
-
-    def test_empty_list_still_gets_entries(self):
-        self.write({"allowedHttpHookUrls": [], "httpHookAllowedEnvVars": []})
-        self.install()
-        data = self.load()
-        self.assertEqual(data["allowedHttpHookUrls"], [FULL])
-        self.assertEqual(data["httpHookAllowedEnvVars"], ["BRIDGE_LABEL"])
-
-    def test_wrong_type_refused(self):
-        self.write({"allowedHttpHookUrls": "x"})
-        before = self.path.read_bytes()
-        self.assertEqual(self.install()[0], 2)
-        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(data["allowedHttpHookUrls"], ["https://hooks.example.com/*"])
+        self.assertEqual(data["httpHookAllowedEnvVars"], ["FOO"])
 
 
 class Safety(Base):
@@ -325,7 +385,7 @@ class Safety(Base):
         self.assertEqual(len(b), 5)
         # newest backup holds the state before the last install
         last = json.loads(b[-1].read_text())
-        self.assertEqual(last["hooks"]["Stop"][0]["hooks"][0]["headers"]["Authorization"], "Bearer token-0006")
+        self.assertEqual(bh._arg(last["hooks"]["Stop"][0]["hooks"][0], "--token"), "token-0006")
         self.assertTrue(all(p.name.startswith("settings.json.bridge-backup-") for p in b))
 
     def test_dry_run_writes_nothing(self):
@@ -352,11 +412,16 @@ class Safety(Base):
     def test_dry_run_never_prints_the_token(self):
         code, out = self.install("--dry-run")
         self.assertNotIn("tok-ABCD1234", out)
-        self.assertIn('"Bearer ****1234"', out)
+        self.assertIn('"****1234"', out)
         self.install()
         code, out = run("uninstall", "--dry-run", "--settings", str(self.path))
         self.assertNotIn("tok-ABCD1234", out)
-        self.assertIn('"Bearer ****1234"', out)
+        self.assertIn('"****1234"', out)
+        # an old http handler's token is masked too
+        self.write({"hooks": {"Stop": [{"hooks": [bh.build_legacy_http_handler(FULL, "pyra", "legacy-QRST", 2)]}]}})
+        code, out = self.install("--dry-run")
+        self.assertNotIn("legacy-QRST", out)
+        self.assertIn("****QRST", out)
         # reinstall with a new token: neither the old nor the new one is printed
         code, out = self.install("--dry-run", token="new-WXYZ5678")
         self.assertNotIn("tok-ABCD1234", out)
@@ -368,7 +433,8 @@ class Safety(Base):
 
     def test_no_temp_files_left(self):
         self.install()
-        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["settings.json"])
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["bridge", "settings.json"])
+        self.assertEqual([p.name for p in self.poster.parent.iterdir()], ["bridge_post.py"])
 
     def test_symlink_target_is_written_through(self):
         if os.name == "nt":
@@ -455,10 +521,20 @@ class Paths(Base):
 
 
 class _Health(BaseHTTPRequestHandler):
+    token = "SECRET-TOKEN-WXYZ"
+
     def do_GET(self):
         self.send_response(200 if self.path == "/healthz" else 404)
         self.end_headers()
         self.wfile.write(b'{"ok":true}')
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        ok = (self.path == "/hooks/claude" and self.headers.get("Authorization") == "Bearer " + self.token
+              and json.loads(body).get("hook_event_name") == "BridgePing")
+        self.send_response(200 if ok else 401)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, *a):
         pass
@@ -481,7 +557,7 @@ class Status(Base):
         self.install(url=base, token="SECRET-TOKEN-WXYZ")
         code, out = run("status", "--settings", str(self.path))
         self.assertEqual(code, 0)
-        self.assertIn("installed (11 handlers on 11 events)", out)
+        self.assertIn("installed (12 handlers on 12 events)", out)
         self.assertIn("pyra", out)
         self.assertIn(base + "/hooks/claude", out)
         self.assertIn("WXYZ", out)
@@ -489,6 +565,37 @@ class Status(Base):
         self.assertNotIn("SECRET-TOKEN-WXYZ", out)
         self.assertIn("reachable", out)
         self.assertNotIn("unreachable", out)
+
+    def hub(self):
+        srv = HTTPServer(("127.0.0.1", 0), _Health)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return "http://127.0.0.1:%d" % srv.server_address[1]
+
+    def test_end_to_end_check_runs_the_installed_hook(self):
+        base = self.hub()
+        self.install(url=base, token="SECRET-TOKEN-WXYZ")
+        code, out = run("status", "--settings", str(self.path))
+        self.assertIn("end-to-end: ok: hub accepted a test event (HTTP 200)", out)
+        self.assertIn(str(self.poster), out)
+        self.install(url=base, token="WRONG-TOKEN-1234")
+        code, out = run("status", "--settings", str(self.path))
+        self.assertIn("end-to-end: failed: HTTP 401 (token does not match", out)
+        self.assertNotIn("WRONG-TOKEN-1234", out)
+
+    def test_missing_script_and_logged_failures_are_reported(self):
+        self.install(url="http://127.0.0.1:1")
+        self.poster.with_name("post.log").write_text("".join("2026-12-16T10:0%dZ Stop HTTP 401\n" % i for i in range(5)))
+        code, out = run("status", "--settings", str(self.path))
+        self.assertIn("end-to-end: failed:", out)
+        self.assertIn("recent failures", out)
+        self.assertIn("10:04Z Stop", out)
+        self.assertNotIn("10:01Z", out)  # only the last three
+        self.poster.unlink()
+        code, out = run("status", "--settings", str(self.path))
+        self.assertIn("PROBLEM: script not found", out)
+        self.assertNotIn("end-to-end", out)
 
     def test_unreachable(self):
         self.install(url="http://127.0.0.1:1")

@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Claude Code command hook: forward the hook input to the Bridge collector.
+
+bridge_hooks.py copies this file to ~/.claude/bridge/ and registers it as a
+`type: "command"` hook (Claude Code refuses `type: "http"` hooks to LAN
+addresses). It reads the hook's JSON from stdin and POSTs it unchanged to
+<url> with the same headers the HTTP hooks used:
+
+    Authorization: Bearer <token>
+    X-Bridge-Host: <host>
+    X-Bridge-Label: $BRIDGE_LABEL (empty when unset)
+
+As a hook it never prints anything and always exits 0, so it cannot block,
+change or add to what Claude Code does. A failure is appended instead to
+post.log next to this file (time, event, reason; never the token), kept
+under 64 KB. `bridge_hooks.py status` shows the latest lines.
+
+    bridge_post.py --host NAME --url URL (--token-file PATH | --token T) [--timeout S] [--check]
+
+--check sends a BridgePing instead of reading stdin, prints the outcome and
+exits 1 on failure: this is what `bridge_hooks.py status` runs.
+
+Stdlib only; Python 3.9+.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+LABEL_VAR = "BRIDGE_LABEL"
+PING_EVENT = "BridgePing"
+LOG_NAME = "post.log"
+LOG_MAX = 64 * 1024
+FLAGS = ("--host", "--url", "--token", "--token-file", "--timeout")
+
+
+def parse(argv):
+    opts = {"--timeout": "2"}
+    it = iter(argv)
+    for arg in it:
+        if arg in FLAGS:
+            opts[arg] = next(it, "")
+        elif arg == "--check":
+            opts["--check"] = True
+    return opts
+
+
+def token_of(opts) -> str:
+    if opts.get("--token-file"):
+        with open(os.path.expanduser(opts["--token-file"]), encoding="utf-8") as fh:
+            return fh.read().strip()
+    return (opts.get("--token") or "").strip()
+
+
+def post(opts, body: bytes, env) -> int:
+    """POST body; return the HTTP status. Raises on any failure."""
+    url, host = opts.get("--url"), opts.get("--host")
+    if not url or not host:
+        raise ValueError("missing --url or --host")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + token_of(opts),
+        "X-Bridge-Host": host,
+        "X-Bridge-Label": env.get(LABEL_VAR, ""),
+    })
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=float(opts["--timeout"])) as resp:
+        resp.read()
+        return resp.status
+
+
+def reason_of(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        hint = {401: " (token does not match the hub's BRIDGE_TOKEN)",
+                400: " (hub rejected the event; for a BridgePing: hub older than this script?)"}
+        return "HTTP %d%s" % (exc.code, hint.get(exc.code, ""))
+    reason = getattr(exc, "reason", None) or exc
+    return ("%s: %s" % (type(exc).__name__, reason)).replace("\n", " ")[:300]
+
+
+def log_failure(event: str, reason: str, log_path: str) -> None:
+    try:
+        line = "%s %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), event or "?", reason)
+        if os.path.exists(log_path) and os.path.getsize(log_path) > LOG_MAX:
+            with open(log_path, "rb") as fh:
+                fh.seek(-LOG_MAX // 2, os.SEEK_END)
+                tail = fh.read()
+            tail = tail[tail.find(b"\n") + 1:]
+            with open(log_path, "wb") as fh:
+                fh.write(tail)
+        with open(log_path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+    except Exception:
+        pass
+
+
+def event_name(body: bytes) -> str:
+    try:
+        name = json.loads(body.decode("utf-8")).get("hook_event_name")
+        return name if isinstance(name, str) else ""
+    except Exception:
+        return ""
+
+
+def main(argv=None, stdin=None, env=None, log_path=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    env = os.environ if env is None else env
+    log_path = log_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG_NAME)
+    opts = parse(argv)
+    if opts.get("--check"):
+        try:
+            status = post(opts, json.dumps({"hook_event_name": PING_EVENT}).encode("utf-8"), env)
+            print("ok: hub accepted a test event (HTTP %d)" % status)
+            return 0
+        except Exception as exc:
+            print("failed: " + reason_of(exc))
+            return 1
+    body = b""
+    try:
+        body = (stdin or sys.stdin.buffer).read()
+        post(opts, body, env)
+    except Exception as exc:  # unreachable hub, bad token, timeout ...: log, stay silent
+        log_failure(event_name(body), reason_of(exc), log_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

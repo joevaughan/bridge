@@ -5,6 +5,8 @@ import * as crypto from 'node:crypto';
 import { Store } from './db';
 import {
   Session,
+  HostSeen,
+  PING_EVENT,
   applyEvent,
   isDropped,
   visibleSessions,
@@ -124,6 +126,18 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   const store = new Store(opts.dataDir);
   const sessions = new Map<string, Session>();
   for (const s of store.loadSessions()) sessions.set(s.id, s);
+  const hosts = new Map<string, HostSeen>();
+  for (const h of store.loadHosts()) hosts.set(h.host, h);
+
+  function hostList(): HostSeen[] {
+    return [...hosts.values()].sort((a, b) => a.host.localeCompare(b.host));
+  }
+
+  function seen(host: string, ts: string, kind: HostSeen['last_kind']): void {
+    const h: HostSeen = { host, last_seen: ts, last_kind: kind };
+    hosts.set(host, h);
+    store.saveHost(h);
+  }
 
   const clients = new Set<http.ServerResponse>();
   let lastBroadcast = '';
@@ -139,7 +153,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   function statePayload(): string {
     const list = visibleSessions(sessions.values(), now());
     const c = countSessions(list);
-    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: list });
+    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: list, hosts: hostList() });
   }
 
   function sendState(res: http.ServerResponse, payload: string): void {
@@ -228,8 +242,21 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       } catch {
         return empty(res, 400);
       }
+      if (typeof ev !== 'object' || ev === null || Array.isArray(ev)) return empty(res, 400);
+      if ((ev as Record<string, unknown>).hook_event_name === PING_EVENT) {
+        // End-to-end check from bridge_hooks.py status: the host is alive; no session, no event row.
+        const ts = eventTime || new Date(now()).toISOString();
+        try {
+          seen(host, ts, 'ping');
+          scheduleBroadcast();
+        } catch (e) {
+          log(`intake error: ${(e as Error).message}`);
+        }
+        empty(res, 200);
+        log(`${ts} ${logSafe(host)} ${PING_EVENT}`);
+        return;
+      }
       if (
-        typeof ev !== 'object' || ev === null || Array.isArray(ev) ||
         typeof (ev as Record<string, unknown>).session_id !== 'string' ||
         (ev as Record<string, unknown>).session_id === '' ||
         ((ev as Record<string, unknown>).session_id as string).length > 200 ||
@@ -249,6 +276,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         sessions.set(id, next);
         store.saveSession(next);
         store.saveEvent(ts, id, host, name, raw);
+        seen(host, ts, 'event');
         line = `${ts} ${logSafe(host)} ${logSafe(next.label || next.project || id.slice(0, 8))} ${logSafe(name)} -> ${next.status}`;
         scheduleBroadcast();
       } catch (e) {
@@ -354,6 +382,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const c = countSessions(list);
       return json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: list });
     }
+    if (p === '/api/hosts') return json(res, 200, { hosts: hostList() });
     if (p === '/api/events') return handleEvents(req, res);
     if (p.startsWith('/api/')) return empty(res, 404);
     return serveStatic(p, res);

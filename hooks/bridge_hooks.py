@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,9 +31,23 @@ LABEL_VAR = "BRIDGE_LABEL"
 BACKUP_KEEP = 5
 BACKUP_INFIX = ".bridge-backup-"
 PRETOOL_MATCHER = "AskUserQuestion|ExitPlanMode"
+POSTER_NAME = "bridge_post.py"
+# The script in this checkout. install copies it into <settings dir>/bridge/ and the
+# hooks run that copy, so moving or switching this checkout does not affect them.
+POSTER_SRC = Path(__file__).resolve().with_name(POSTER_NAME)
+BRIDGE_DIR = "bridge"
+LOG_NAME = "post.log"
+PY_CHECK = "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"
+# Seconds added to the POST timeout for the hook's own timeout: Python startup.
+STARTUP_HEADROOM = 3
 
-# (event, timeout seconds, matcher or None) in registration order.
+# (event, POST timeout seconds, matcher or None) in registration order.
+# The hooks are `type: "command"` hooks running bridge_post.py: Claude Code
+# refuses `type: "http"` hooks whose host resolves to a private (LAN) address.
+# They are synchronous on purpose: the hub applies events in arrival order,
+# and `async` hooks run as independent background processes.
 EVENTS = [
+    ("SessionStart", 2, None),
     ("UserPromptSubmit", 2, None),
     ("PreToolUse", 2, PRETOOL_MATCHER),
     ("PermissionRequest", 2, None),
@@ -167,7 +182,26 @@ def base_url_of(url: str) -> str:
     return url[: -len(HOOK_PATH)] if url.endswith(HOOK_PATH) else url
 
 
-def build_handler(url: str, host: str, token: str, timeout: int) -> dict:
+def build_handler(url: str, host: str, token, timeout: int, token_file=None, python=None,
+                  poster=None) -> dict:
+    """A command hook in exec form (`command` + `args`): no shell, no quoting.
+
+    python is (executable, [leading args]), e.g. ("C:/Windows/py.exe", ["-3"]).
+    """
+    exe, prefix = python or (sys.executable, [])
+    args = list(prefix) + [str(poster or POSTER_SRC), "--host", host, "--url", url]
+    args += ["--token-file", token_file] if token_file else ["--token", token]
+    args += ["--timeout", str(timeout)]
+    return {
+        "type": "command",
+        "command": exe,
+        "args": args,
+        "timeout": timeout + STARTUP_HEADROOM,
+    }
+
+
+def build_legacy_http_handler(url: str, host: str, token: str, timeout: int) -> dict:
+    """The `type: "http"` handler older versions installed (recognised, never written)."""
     return {
         "type": "http",
         "url": url,
@@ -198,7 +232,17 @@ def _header(handler: dict, name: str):
     return None
 
 
-def is_ours(handler) -> bool:
+def _arg(handler: dict, name: str):
+    """Value following `name` in a command handler's args, or None."""
+    args = handler.get("args")
+    if isinstance(args, list):
+        for i, a in enumerate(args[:-1]):
+            if a == name and isinstance(args[i + 1], str):
+                return args[i + 1]
+    return None
+
+
+def is_legacy_http(handler) -> bool:
     if not isinstance(handler, dict) or handler.get("type") != "http":
         return False
     url = handler.get("url")
@@ -207,6 +251,54 @@ def is_ours(handler) -> bool:
     if not urlsplit(url).path.endswith(HOOK_PATH):
         return False
     return _header(handler, "X-Bridge-Host") is not None
+
+
+def _poster_index(handler: dict):
+    args = handler.get("args")
+    if isinstance(args, list):
+        for i, a in enumerate(args[:3]):
+            if isinstance(a, str) and re.split(r"[\\/]", a)[-1] == POSTER_NAME:
+                return i
+    return None
+
+
+def handler_poster(handler: dict):
+    i = _poster_index(handler)
+    return handler["args"][i] if i is not None else None
+
+
+def is_command(handler) -> bool:
+    if not isinstance(handler, dict) or handler.get("type") != "command":
+        return False
+    return _poster_index(handler) is not None and _arg(handler, "--host") is not None
+
+
+def is_ours(handler) -> bool:
+    """A Bridge handler: the current command hook, or the HTTP hook older versions wrote."""
+    return is_command(handler) or is_legacy_http(handler)
+
+
+def handler_host(h: dict):
+    return _arg(h, "--host") if is_command(h) else _header(h, "X-Bridge-Host")
+
+
+def handler_url(h: dict):
+    return _arg(h, "--url") if is_command(h) else h.get("url")
+
+
+def handler_token(h: dict):
+    """The inline token, or None (token file, or no token)."""
+    if is_command(h):
+        return _arg(h, "--token")
+    auth = _header(h, "Authorization") or ""
+    return auth[len("Bearer "):] if auth.startswith("Bearer ") else None
+
+
+def handler_token_desc(h: dict) -> str:
+    tf = _arg(h, "--token-file") if is_command(h) else None
+    if tf:
+        return "file " + tf + ("" if os.path.isfile(os.path.expanduser(tf)) else " (MISSING)")
+    return mask(handler_token(h))
 
 
 def _check_shapes(data: dict):
@@ -223,25 +315,15 @@ def _check_shapes(data: dict):
                 raise Refused("hooks.%s contains an entry that is not a {matcher, hooks} group. Nothing was changed." % event)
 
 
-def url_allowed(url: str, patterns) -> bool:
-    for pat in patterns:
-        if not isinstance(pat, str):
-            continue
-        rx = ".*".join(re.escape(part) for part in pat.split("*"))
-        if re.fullmatch(rx, url, re.IGNORECASE):
-            return True
-    return False
-
-
-def apply_install(data: dict, host: str, base: str, token: str) -> dict:
-    """Mutate and return data."""
+def apply_install(data: dict, host: str, base: str, token, token_file=None, python=None, poster=None) -> dict:
+    """Mutate and return data. Older `type: "http"` Bridge handlers are replaced in place."""
     _check_shapes(data)
     url = hook_url(base)
     if "hooks" not in data:
         data["hooks"] = {}
     hooks = data["hooks"]
     for event, timeout, matcher in EVENTS:
-        handler = build_handler(url, host, token, timeout)
+        handler = build_handler(url, host, token, timeout, token_file=token_file, python=python, poster=poster)
         groups = hooks.setdefault(event, [])
         placed = False
         for group in list(groups):
@@ -268,18 +350,6 @@ def apply_install(data: dict, host: str, base: str, token: str) -> dict:
     for event in list(hooks.keys()):
         if event not in current:
             _strip_event(hooks, event)
-    allowed = data.get("allowedHttpHookUrls")
-    if "allowedHttpHookUrls" in data:
-        if not isinstance(allowed, list):
-            raise Refused("allowedHttpHookUrls is not an array. Nothing was changed.")
-        if not url_allowed(url, allowed):
-            allowed.append(url)
-    envs = data.get("httpHookAllowedEnvVars")
-    if "httpHookAllowedEnvVars" in data:
-        if not isinstance(envs, list):
-            raise Refused("httpHookAllowedEnvVars is not an array. Nothing was changed.")
-        if LABEL_VAR not in envs:
-            envs.append(LABEL_VAR)
     return data
 
 
@@ -393,7 +463,7 @@ def mask_bearers(text: str) -> str:
 
 # --------------------------------------------------------------------------- commands
 
-def _commit(path: Path, old_text, new_text: str, dry_run: bool, out) -> int:
+def _commit(path: Path, old_text, new_text: str, dry_run: bool, out, secrets=()) -> int:
     """Write (or diff) and return 0 if changed, 1 if already identical."""
     if old_text is not None and old_text == new_text:
         out.write("No change: %s already up to date.\n" % path)
@@ -402,41 +472,132 @@ def _commit(path: Path, old_text, new_text: str, dry_run: bool, out) -> int:
         diff = difflib.unified_diff(
             (old_text or "").splitlines(keepends=True), new_text.splitlines(keepends=True),
             fromfile=str(path) + (" (missing)" if old_text is None else ""), tofile=str(path) + " (after)")
-        text = mask_bearers("".join(diff))
+        text = "".join(diff)
+        for secret in sorted({x for x in secrets if x}, key=len, reverse=True):
+            text = text.replace(secret, mask(secret))
+        text = mask_bearers(text)
         out.write(text if text else "(no textual change)\n")
         out.write("\nDry run: nothing was written.\n")
         return 1
     return 0
 
 
+def _old_tokens(data: dict):
+    return {handler_token(h) for _, h in find_ours(data)} - {None}
+
+
+def bridge_dir(settings_path: Path) -> Path:
+    """<settings dir>/bridge: where the hooks' copy of bridge_post.py and its log live."""
+    return settings_path.parent / BRIDGE_DIR
+
+
+def _python_works(exe: str, prefix) -> bool:
+    try:
+        return subprocess.run([exe] + list(prefix) + ["-c", PY_CHECK], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def python_candidates():
+    """Interpreters to try, most upgrade-proof first.
+
+    Windows: the `py` launcher, whose path stays the same across Python upgrades.
+    Linux and macOS: /usr/bin/python3 (the system interpreter). Then the Python
+    running this installer, whose path can change when Python is upgraded.
+    """
+    out = []
+    if os.name == "nt":
+        launcher = shutil.which("py")
+        windir = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        if not launcher and windir and os.path.isfile(os.path.join(windir, "py.exe")):
+            launcher = os.path.join(windir, "py.exe")
+        if launcher:
+            out.append((os.path.abspath(launcher), ["-3"]))
+    elif os.path.isfile("/usr/bin/python3"):
+        out.append(("/usr/bin/python3", []))
+    if sys.executable:
+        out.append((sys.executable, []))
+    return out
+
+
+def choose_python(explicit=None):
+    if explicit:
+        exe = os.path.abspath(explicit)
+        if not os.path.isfile(exe) or not _python_works(exe, []):
+            raise UsageError("--python %r is not a working Python 3.9+" % explicit)
+        return exe, []
+    for exe, prefix in python_candidates():
+        if _python_works(exe, prefix):
+            return exe, prefix
+    raise UsageError("no working Python 3.9+ found to run the hooks; pass --python")
+
+
+def _install_poster(dest: Path, dry_run: bool, out) -> None:
+    src = POSTER_SRC.read_bytes()
+    if dest.is_file() and dest.read_bytes() == src:
+        return
+    if dry_run:
+        out.write("Would copy %s to %s\n" % (POSTER_NAME, dest))
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(src)
+    os.replace(tmp, dest)
+
+
 def cmd_install(args, out) -> int:
     validate_host(args.host)
     validate_url(args.url)
-    token = args.token
+    token, token_file = args.token, None
     if args.token_file:
+        token_file = str(Path(os.path.expanduser(args.token_file)).resolve())
         try:
-            token = Path(os.path.expanduser(args.token_file)).read_text(encoding="utf-8").strip()
+            token = Path(token_file).read_text(encoding="utf-8").strip()
         except OSError as exc:
             raise UsageError("cannot read --token-file: %s" % exc)
     validate_token(token)
+    python = choose_python(args.python)
     path = resolve_settings_path(args.settings)
+    poster = bridge_dir(path) / POSTER_NAME
     data, old_text = read_settings(path)
-    apply_install(data, args.host, args.url, token)
+    secrets = _old_tokens(data) | {token}
+    apply_install(data, args.host, args.url, None if token_file else token, token_file=token_file,
+                  python=python, poster=poster)
     new_text = dump(data)
-    if _commit(path, old_text, new_text, args.dry_run, out):
+    # The script goes in place before the settings that point at it.
+    _install_poster(poster, args.dry_run, out)
+    if _commit(path, old_text, new_text, args.dry_run, out, secrets):
         return EXIT_OK
     real, backup = atomic_write(path, new_text)
     out.write("Bridge hooks installed for host '%s'.\n" % args.host)
     out.write("  file:    %s\n" % real)
     out.write("  url:     %s\n" % hook_url(args.url))
     out.write("  events:  %s\n" % ", ".join(e for e, _, _ in EVENTS))
-    out.write("  token:   %s\n" % mask(token))
+    out.write("  runs:    %s\n" % " ".join([python[0]] + python[1] + [str(poster)]))
+    out.write("  token:   %s\n" % ("file " + token_file if token_file else mask(token)))
     if backup:
         out.write("  backup:  %s\n" % backup)
-    out.write("Running sessions: Claude Code watches settings files and applies hook edits without a restart\n"
-              "(docs: https://code.claude.com/docs/en/settings#when-edits-take-effect). If a session shows nothing on the\n"
-              "Bridge page, restart it. Labels (%s) are read when a session starts: start labelled sessions with bridge-session.\n" % LABEL_VAR)
+    out.write("Running sessions pick the hooks up without a restart (they appear at their next event). Labels (%s) are\n"
+              "read when a session starts: start labelled sessions with bridge-session.\n"
+              "Failures are logged to %s; check with: status\n" % (LABEL_VAR, poster.with_name(LOG_NAME)))
     return EXIT_OK
+
+
+def _remove_bridge_dir(d: Path, dry_run: bool, out) -> None:
+    files = [d / POSTER_NAME, d / LOG_NAME]
+    present = [f for f in files if f.is_file()]
+    if not present:
+        return
+    if dry_run:
+        out.write("Would remove %s\n" % ", ".join(str(f) for f in present))
+        return
+    for f in present:
+        f.unlink()
+    try:
+        d.rmdir()  # only if nothing else is in it
+    except OSError:
+        pass
 
 
 def cmd_uninstall(args, out) -> int:
@@ -445,18 +606,21 @@ def cmd_uninstall(args, out) -> int:
         out.write("Nothing to do: %s does not exist.\n" % path)
         return EXIT_OK
     data, old_text = read_settings(path)
+    secrets = _old_tokens(data)
     removed = apply_uninstall(data)
     if not removed:
+        _remove_bridge_dir(bridge_dir(path), args.dry_run, out)
         out.write("Nothing to do: no Bridge hooks found in %s.\n" % path)
         return EXIT_OK
     new_text = dump(data)
-    if _commit(path, old_text, new_text, args.dry_run, out):
+    if _commit(path, old_text, new_text, args.dry_run, out, secrets):
+        _remove_bridge_dir(bridge_dir(path), True, out)
         return EXIT_OK
     real, backup = atomic_write(path, new_text)
+    _remove_bridge_dir(bridge_dir(path), False, out)
     out.write("Removed %d Bridge hook handler(s) from %s.\n" % (removed, real))
     if backup:
         out.write("  backup: %s\n" % backup)
-    out.write("allowedHttpHookUrls / httpHookAllowedEnvVars entries (if you have those keys) were left in place.\n")
     return EXIT_OK
 
 
@@ -473,6 +637,46 @@ def check_health(base: str, timeout: float = 2.0):
         return False, str(reason)
 
 
+def _tail(path: Path, n: int):
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return lines[-n:]
+
+
+def _status_command_hooks(handlers, out) -> None:
+    """Check the files the hooks need, run one end to end, show recent failures."""
+    if not handlers:
+        return
+    h = handlers[0]
+    exe, poster = h.get("command"), handler_poster(h)
+    out.write("  runs:    %s\n" % " ".join(str(x) for x in [exe] + h["args"][:_poster_index(h) + 1]))
+    problems = []
+    if not (isinstance(exe, str) and (os.path.isfile(exe) or shutil.which(exe))):
+        problems.append("Python not found: %s" % exe)
+    if not (poster and os.path.isfile(poster)):
+        problems.append("script not found: %s" % poster)
+    for p in problems:
+        out.write("  PROBLEM: %s; run install again.\n" % p)
+    if not problems:
+        try:
+            proc = subprocess.run([exe] + h["args"] + ["--check"], stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, timeout=int(h.get("timeout", 5)) + 10)
+            result = (proc.stdout.strip() or proc.stderr.strip() or "no output (exit %d)" % proc.returncode)
+            result = result.splitlines()[-1]
+        except (OSError, subprocess.SubprocessError) as exc:
+            result = "failed: could not run the hook (%s)" % exc
+        out.write("  end-to-end: %s\n" % result)
+    if poster:
+        log = Path(poster).with_name(LOG_NAME)
+        recent = _tail(log, 3)
+        if recent:
+            out.write("  recent failures (%s):\n" % log)
+            for line in recent:
+                out.write("    %s\n" % line)
+
+
 def cmd_status(args, out) -> int:
     path = resolve_settings_path(args.settings)
     data, _ = read_settings(path)
@@ -484,17 +688,21 @@ def cmd_status(args, out) -> int:
     else:
         events = sorted({e for e, _ in ours})
         missing = [e for e, _, _ in EVENTS if e not in events]
-        hosts = sorted({str(_header(h, "X-Bridge-Host")) for _, h in ours})
-        urls = sorted({h["url"] for _, h in ours})
-        tokens = sorted({mask((_header(h, "Authorization") or "").replace("Bearer ", "", 1)) for _, h in ours})
+        hosts = sorted({str(handler_host(h)) for _, h in ours})
+        urls = sorted({str(handler_url(h)) for _, h in ours})
+        tokens = sorted({handler_token_desc(h) for _, h in ours})
+        legacy = sum(1 for _, h in ours if is_legacy_http(h))
         out.write("Bridge hooks: installed (%d handlers on %d events)\n" % (len(ours), len(events)))
         out.write("  host:    %s\n" % ", ".join(hosts))
         out.write("  url:     %s\n" % ", ".join(urls))
-        out.write("  token:   %s (last 4 characters only)\n" % ", ".join(tokens))
+        out.write("  token:   %s\n" % ", ".join(tokens))
+        if legacy:
+            out.write("  WARNING: %d old http handler(s), which Claude Code blocks for LAN addresses; run install again.\n" % legacy)
         if missing:
             out.write("  missing events: %s\n" % ", ".join(missing))
         if len(hosts) > 1 or len(urls) > 1:
             out.write("  WARNING: handlers disagree about host/url; run install again.\n")
+        _status_command_hooks([h for _, h in ours if is_command(h)], out)
         if not base:
             base = base_url_of(urls[0])
     if base:
@@ -517,6 +725,7 @@ def build_parser():
     g = i.add_mutually_exclusive_group(required=True)
     g.add_argument("--token", help="intake bearer token")
     g.add_argument("--token-file", help="file holding the token")
+    i.add_argument("--python", help="Python 3 executable the hooks run (default: the one running this installer)")
     i.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")
     u = sub.add_parser("uninstall", parents=[common], help="remove the Bridge hooks")
     u.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")

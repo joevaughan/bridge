@@ -153,29 +153,37 @@ ssh joev@fawkes.8ty20.net cat /home/joev/sites/bridge/token | Set-Content -NoNew
 .\install.ps1 status
 ```
 
-- **File changed:** `C:\Users\joev.8TY20\.claude\settings.json` — eleven
-  entries are added under its `hooks` key. No other setting changes, but the
-  whole file is rewritten with 2-space indentation, and if
-  `allowedHttpHookUrls` / `httpHookAllowedEnvVars` exist the hub URL and
-  `BRIDGE_LABEL` are added to them (neither exists on fyre today). The dry
-  run prints the exact diff first.
+- **Files changed:**
+  - `C:\Users\joev.8TY20\.claude\settings.json`: twelve command-hook
+    entries under its `hooks` key. No other setting changes, but the whole
+    file is rewritten with 2-space indentation. The dry run prints the exact
+    diff first, with any token masked. The settings file holds only the
+    token file's path, never the token.
+  - `C:\Users\joev.8TY20\.claude\bridge\bridge_post.py`: a copy of the hook
+    script. The hooks run this copy with `C:\WINDOWS\py.exe -3`, so moving
+    this checkout or upgrading Python does not break them. After pulling a
+    new version of this repo, run `install` again to refresh the copy.
 - **Backup:** `settings.json.bridge-backup-<date>-<time>` in the same folder.
 - If PowerShell blocks the script:
   `powershell -ExecutionPolicy Bypass -File .\install.ps1 …`, or call
   Python directly: `py -3 bridge_hooks.py install …`.
-- The last line of `status` should say `reachable (HTTP 200)`. If it says
-  `unreachable (...)`, see *If something is wrong* below.
+- `status` should show:
+  - `end-to-end: ok: hub accepted a test event (HTTP 200)`: it ran the
+    installed hook exactly as Claude Code does. This one line proves Python,
+    the script, the token and the network.
+  - `hub …/healthz: reachable (HTTP 200)`.
+  - No `PROBLEM:` lines and no `recent failures`. Otherwise see *If
+    something is wrong* below.
 
-The PowerShell wrappers were written for Windows PowerShell 5.1 but could
-not be run in the build workspace. If `install.ps1` misbehaves, the
-`py -3 bridge_hooks.py …` form does the same thing and is tested.
+Why command hooks: Claude Code refuses `http` hooks to LAN addresses such as
+fawkes (`HTTP hook blocked: … private/link-local address`). See
+`hooks/README.md`.
 
 ### B4. Start labelled sessions
 
 Sessions already running pick the hooks up without a restart, and appear on
-the page named after their working folder. They show up at their next
-prompt or tool call, not straight away, because there is no `SessionStart`
-hook. To give a session a
+the page named after their working folder at their next prompt or tool call.
+New sessions appear as soon as they start. To give a session a
 `project/role` name, start it with:
 
 ```powershell
@@ -202,13 +210,17 @@ Part A done) the shell raises one notification.
 | --- | --- |
 | `install.ps1` is blocked by execution policy | `powershell -ExecutionPolicy Bypass -File .\install.ps1 …`, or `py -3 bridge_hooks.py …` (B3). |
 | `install.ps1: Python 3 not found` | Install Python 3.9+ so that `py -3` or `python` works. |
-| `status` says `unreachable (...)` | Check the hub from fyre: `curl.exe http://fawkes.8ty20.net:8700/healthz` should print `{"ok":true}`. If it does not, see the troubleshooting table in `docs/RUNBOOK-fawkes.md`. |
-| `status` says `reachable`, but no card ever appears | Most likely the token in `$HOME\.bridge-token` does not match the hub's `BRIDGE_TOKEN` (`/healthz` does not check the token, so `status` cannot catch this). Repeat B2, then B3. |
+| `status`: `PROBLEM: Python not found` or `script not found` | Python was removed or `~\.claude\bridge\` was deleted. Run B3 again. |
+| `status`: `end-to-end: failed: HTTP 401` | The token in `$HOME\.bridge-token` does not match the hub's `BRIDGE_TOKEN`. Repeat B2, then B3. |
+| `status`: `end-to-end: failed: HTTP 400 (… hub older than this script?)` | The hub on fawkes predates `BridgePing`. Redeploy the `bridge` project in Arcane (see the end of `docs/RUNBOOK-fawkes.md`). Real events still get through. |
+| `status`: `end-to-end: failed: URLError …` and `unreachable` | fyre cannot reach fawkes. `curl.exe http://fawkes.8ty20.net:8700/healthz` should print `{"ok":true}`; if it does not, see the troubleshooting table in `docs/RUNBOOK-fawkes.md`. |
+| `status` shows `recent failures` | The hooks failed at those times (the reason is on each line). Fix that cause; old lines stay in `~\.claude\bridge\post.log` until it is cut down, so check the timestamps. |
+| The hub page shows fyre as last heard long ago | No hook has reached the hub since then. Run `status`. |
 | Cards appear but the shell shows `Bridge unreachable` | Check `"url"` in the `bridge` block of `sara.json` (A3) and restart the shell. |
 
-**Away from the LAN:** sessions keep working, but each hook can add up to
-its 1–2 s timeout while fawkes cannot be reached. See *Cost when the
-collector is down* in `hooks/README.md`.
+**Away from the LAN:** sessions keep working, but each hook waits up to its
+1–2 s timeout while fawkes cannot be reached. Normally a hook costs about
+160 ms on fyre. See *Cost* in `hooks/README.md`.
 
 ### B6. Back out
 
@@ -218,4 +230,6 @@ cd E:\src\joev\bridge\hooks
 Remove-Item $HOME\.bridge-token
 ```
 
-This removes the hooks and the token. To remove the badge too, see A6.
+This removes the hooks, the script copy and its log in
+`C:\Users\joev.8TY20\.claude\bridge\`, and the token. To remove the badge too,
+see A6.

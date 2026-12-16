@@ -37,6 +37,17 @@ export interface Session {
   need_agent: string;
 }
 
+/** When the hub last heard from a host: any accepted event, or a BridgePing. */
+export interface HostSeen {
+  host: string;
+  last_seen: string;
+  /** 'event' (a Claude Code hook) or 'ping' (bridge_hooks.py status). */
+  last_kind: 'event' | 'ping';
+}
+
+/** Hook event name of the installer's end-to-end check: updates hosts only. */
+export const PING_EVENT = 'BridgePing';
+
 export interface ApiSession extends Session {
   stale: boolean;
 }

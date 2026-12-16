@@ -418,3 +418,41 @@ test('need_agent is persisted across a restart', async () => {
     await app.close();
   }
 });
+
+test('hosts: every accepted event records the host; BridgePing records it and nothing else', async () => {
+  const t0 = Date.parse('2026-12-16T10:00:00.000Z');
+  let clock = t0;
+  const dataDir = tmp();
+  let { app, base } = await boot({ token: 'sekrit', now: () => clock }, dataDir);
+  const auth = { Authorization: 'Bearer sekrit' };
+  try {
+    // A ping needs the token, has an empty 200 body, and needs no session_id.
+    assert.equal((await post(base, { hook_event_name: 'BridgePing' }, { 'X-Bridge-Host': 'fyre' })).status, 401);
+    const r = await post(base, { hook_event_name: 'BridgePing' }, { ...auth, 'X-Bridge-Host': 'fyre' });
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), '');
+    clock += 60_000;
+    await post(base, E('a', 'Stop'), { ...auth, 'X-Bridge-Host': 'pyra' });
+    const sessions = (await (await fetch(base + '/api/sessions')).json()) as { sessions: Array<{ host: string }> };
+    assert.deepEqual(sessions.sessions.map((s) => s.host), ['pyra']); // the ping made no session
+    const j = (await (await fetch(base + '/api/hosts')).json()) as { hosts: unknown[] };
+    assert.deepEqual(j.hosts, [
+      { host: 'fyre', last_seen: '2026-12-16T10:00:00.000Z', last_kind: 'ping' },
+      { host: 'pyra', last_seen: '2026-12-16T10:01:00.000Z', last_kind: 'event' },
+    ]);
+    // Rejected requests do not count as hearing from a host.
+    await post(base, E('b', 'Stop'), { 'X-Bridge-Host': 'feng' });
+    await post(base, '{bad', { ...auth, 'X-Bridge-Host': 'feng' });
+    // Survives a restart, and is part of the SSE state.
+    await app.close();
+    ({ app, base } = await boot({ token: 'sekrit', now: () => clock }, dataDir));
+    let state: any;
+    await readSse(base, (_name, data) => {
+      state = data;
+      return true;
+    });
+    assert.deepEqual(state.hosts.map((h: { host: string }) => h.host), ['fyre', 'pyra']);
+  } finally {
+    await app.close();
+  }
+});

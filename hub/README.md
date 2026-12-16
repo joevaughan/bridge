@@ -14,8 +14,10 @@ The collector for the Bridge (see `../docs/CONTRACT.md`, section 1). It receives
 
 ## Endpoints
 
-- `POST /hooks/claude` intake. Headers `X-Bridge-Host` (required), `X-Bridge-Label` (optional `project/role`). Always an empty body: `200`, `400` (bad host/body), `401` (bad token), `413` (over 1 MB).
-- `GET /healthz`, `GET /api/sessions`, `GET /api/waiting`, `GET /api/events` (SSE, `event: state`), `GET /` (page from `public/`).
+- `POST /hooks/claude` intake. Headers `X-Bridge-Host` (required), `X-Bridge-Label` (optional `project/role`). Always an empty body: `200`, `400` (bad host/body), `401` (bad token), `413` (over 1 MB). `hook_event_name: "BridgePing"` (from `bridge_hooks.py status`, no `session_id`) only records the host as heard from.
+- `GET /healthz`, `GET /api/sessions`, `GET /api/waiting`, `GET /api/hosts`, `GET /api/events` (SSE, `event: state`, which also carries `hosts`), `GET /` (page from `public/`).
+
+Hosts: every accepted event (and every `BridgePing`) updates that host's `last_seen` in the `hosts` table, kept across restarts. The page shows each host's last-heard age, so a host whose hooks stopped working stands out.
 
 Session rows carry three additive fields beyond the contract: `need_kind`, `need_tool` and `need_agent`. They record what the session is blocked on (`need_agent` is the `agent_id` that raised the need, empty for the main agent) and drive the page headlines.
 

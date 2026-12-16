@@ -230,13 +230,16 @@
     var ul = $('hosts');
     sync(ul, names.map(function (n) { return { id: n }; }), function (it) {
       var li = el('li'); var d = el('i', 'hd'); d.setAttribute('aria-hidden', 'true');
-      li.appendChild(d); li.appendChild(el('span', 'hn', it.id)); return li;
+      li.appendChild(d); li.appendChild(el('span', 'hn', it.id)); li.appendChild(el('span', 'ha')); return li;
     }, function (li, it) {
       var seen = hostSeen[it.id];
       var up = seen && (Date.now() - seen) < HOST_UP_MS;
+      var age = seen ? fmtElapsed(Date.now() - seen) : '';
       li.setAttribute('data-up', up ? '1' : '0');
-      li.title = seen ? it.id + ': last event ' + elapsedSince(new Date(seen).toISOString()) + ' ago' : it.id + ': no events seen';
-      li.setAttribute('aria-label', it.id + (up ? ' active' : ' idle or unseen'));
+      // Show the age once a host has been quiet a while, so a host whose hooks broke is noticed.
+      setText(li.lastChild, up ? '' : (seen ? age : 'never'));
+      li.title = seen ? it.id + ': last heard ' + age + ' ago' : it.id + ': never heard from';
+      li.setAttribute('aria-label', it.id + (up ? ' active' : (seen ? ' last heard ' + age + ' ago' : ' never heard from')));
     });
   }
 
@@ -279,6 +282,12 @@
       var data;
       try { data = JSON.parse(ev.data); } catch (e) { return; }
       if (!data || !Array.isArray(data.sessions)) return;
+      if (Array.isArray(data.hosts)) {
+        data.hosts.forEach(function (h) {
+          var t = Date.parse(h && h.last_seen);
+          if (h && typeof h.host === 'string' && isFinite(t) && (!hostSeen[h.host] || hostSeen[h.host] < t)) hostSeen[h.host] = t;
+        });
+      }
       state.sessions = data.sessions; state.got = true; state.connected = true; state.lastAt = Date.now(); retry = 0;
       $('banner').hidden = true;
       setConn('live', 'live');

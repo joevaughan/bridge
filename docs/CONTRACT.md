@@ -34,6 +34,9 @@ Response rules (these protect the sessions, do not relax them):
   that is not a JSON object with `session_id` and `hook_event_name`: `400`,
   empty body. (Non-2xx is a non-blocking error for Claude Code.)
 - Unknown `hook_event_name`: store the event, change no state, `200`.
+- `hook_event_name: "BridgePing"` (sent by `bridge_hooks.py status`; no
+  `session_id` needed): record the host as heard from, create no session and
+  no event row, `200`. Every other accepted event also records its host.
 - Body limit 1 MB (`413`, empty body, beyond it). Store at most 16 KB of the raw JSON per event (truncate).
 
 ### 1.2 Hook input fields used
@@ -42,12 +45,10 @@ Common to all events: `session_id`, `transcript_path`, `cwd`,
 `permission_mode` (not on every event), `hook_event_name`, and when inside a
 subagent `agent_id`, `agent_type`.
 
-`SessionStart` supports only `command` and `mcp_tool` hooks, not `http`, so the
-installers do **not** register it in Phase 0: a session first appears on the
-hub at its first prompt or tool event. The hub still handles `SessionStart`
-correctly if one ever arrives (Phase 1 host agents will send it).
+The installers register all of these as command hooks (section 2), so a
+session appears on the hub as soon as it starts.
 
-Events handled by the hub (all but `SessionStart` are registered by the installers):
+Events handled by the hub (all registered by the installers):
 
 | Event | Extra fields used |
 | --- | --- |
@@ -150,7 +151,10 @@ Rules:
 - `GET /api/events` — Server-Sent Events. On connect and on every state
   change send `event: state` with data
   `{"blocking":N,"yourTurn":M,"working":K,"sessions":[Session…]}` (all
-  sessions as in `/api/sessions`). Comment heartbeat every 20 s.
+  sessions as in `/api/sessions`), plus `"hosts":[HostSeen…]`. Comment
+  heartbeat every 20 s.
+- `GET /api/hosts` → `{"hosts":[{"host","last_seen","last_kind"}…]}`, sorted
+  by host. `last_kind` is `event` or `ping`. Kept across restarts.
 - `GET /` — the waiting page (static files from `hub/public`).
 
 Read endpoints are open on the LAN in Phase 0. If env `BRIDGE_READ_TOKEN` is
@@ -169,7 +173,8 @@ Single static page, vanilla JS, no build step, **no external requests**
   headings, `Inter, system-ui` body, `'JetBrains Mono', ui-monospace` for
   metadata (use local fonts if present; never fetch).
 - Header: amber ring mark + "Bridge", counts, per-host dots (a host is
-  green if it sent any event in the last 15 minutes, else grey).
+  green if it was heard from in the last 15 minutes, else grey with how long
+  ago it was last heard, or "never"), from the hub's `hosts` list.
 - Lanes in this order: **Needs you** (large cards: `project · role · host`,
   a pill with `blocking · 12 min` that ticks live, headline = what it needs,
   detail, and a copyable hint such as `tmux attach -t <label>` when a label
@@ -187,24 +192,32 @@ Installed in the **user** settings file, `~/.claude/settings.json`
 (`C:\Users\<user>\.claude\settings.json` on Windows), merged without touching
 anything else in the file.
 
+The hooks are **command hooks** (`type: "command"`), not HTTP hooks: Claude
+Code refuses `type: "http"` hooks whose host resolves to a private (LAN)
+address, which fawkes is. Each hook runs `bridge_post.py`, which POSTs the
+hook's stdin JSON to `/hooks/claude` with the headers of section 1.1.
+
 Constraints taken from the Claude Code hooks reference:
 
-- HTTP hook fields: `type: "http"`, `url`, `headers`, `allowedEnvVars`,
-  `timeout` (seconds). Header values interpolate `$VAR` only for variables
-  listed in `allowedEnvVars`; unlisted variables become empty strings.
-- **Default HTTP hook timeout is 600 s.** Every Bridge hook must set a short
-  timeout. Connection failure, non-2xx and timeout are non-blocking.
-- `"async": true` exists only for `type: "command"` hooks.
-- `SessionEnd` hooks share a 1.5 s budget.
-- If `allowedHttpHookUrls` or `httpHookAllowedEnvVars` is already defined in
-  the settings file, the hub URL / env var must be added to it.
+- Exec form: `command` (the Python executable) plus `args`, no shell.
+- **Default command hook timeout is 600 s.** Every Bridge hook sets a short
+  `timeout`. A failure or timeout is non-blocking. The script prints nothing
+  (stdout on `UserPromptSubmit` and `SessionStart` would reach Claude's
+  context) and always exits 0.
+- Hooks are synchronous: `async: true` hooks are independent background
+  processes whose events could reach the hub out of order.
+- `SessionEnd` hooks share a 1.5 s budget unless a hook sets a longer
+  `timeout`.
+- The installer copies `bridge_post.py` to `~/.claude/bridge/` and the hooks
+  run that copy with an upgrade-proof Python (`py -3` on Windows,
+  `/usr/bin/python3` elsewhere). Failures go to `~/.claude/bridge/post.log`.
 
 Requirement: with the hub unreachable (fawkes powered off), a session must
 not be slowed by more than ~1 s per hook and must never be blocked.
 
 Per-session label: the environment variable `BRIDGE_LABEL` (`project/role`),
-set by the `bridge-session` helper before it starts `claude`, sent as
-`X-Bridge-Label`.
+set by the `bridge-session` helper before it starts `claude`, inherited by the
+hook process and sent as `X-Bridge-Label`.
 
 ## 3. agent-shell (fyre, and any machine the shell runs on)
 

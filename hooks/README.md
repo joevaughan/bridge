@@ -1,65 +1,91 @@
 # Bridge hooks (per host)
 
 Every Claude Code session reports its lifecycle to the collector at
-`http://fawkes.8ty20.net:8700/hooks/claude` through **HTTP hooks** installed in the
-**user** settings file. Nothing else on the machine is changed.
+`http://fawkes.8ty20.net:8700/hooks/claude`. The reporting is done by **command hooks** in the
+**user** settings file: each runs a small stdlib Python script, `bridge_post.py`, which POSTs the
+hook's input JSON to the collector.
 
-| Host | OS | Settings file that is changed |
-| --- | --- | --- |
-| fyre | Windows 11 | `C:\Users\joev.8TY20\.claude\settings.json` |
-| pyra | Debian 13 | `~/.claude/settings.json` (`/home/<user>/.claude/settings.json`) |
-| feng | macOS | `~/.claude/settings.json` (`/Users/<user>/.claude/settings.json`) |
+| Host | OS | Settings file that is changed | Script and log |
+| --- | --- | --- | --- |
+| fyre | Windows 11 | `C:\Users\joev.8TY20\.claude\settings.json` | `C:\Users\joev.8TY20\.claude\bridge\` |
+| pyra | Debian 13 | `~/.claude/settings.json` | `~/.claude/bridge/` |
+| feng | macOS | `~/.claude/settings.json` | `~/.claude/bridge/` |
 
 What is in this directory: `bridge_hooks.py` (installer, Python 3.9+, stdlib only),
-`install.sh` / `install.ps1` (wrappers), `bridge-session` / `bridge-session.ps1`
-(label helpers), `example-settings.json` (generated output), `tests/`.
+`bridge_post.py` (the hook script the installer copies into place), `install.sh` / `install.ps1`
+(wrappers), `bridge-session` / `bridge-session.ps1` (label helpers), `example-settings.json`
+(generated output), `tests/`.
 
-The installer needs the **intake token** (the hub's `BRIDGE_TOKEN`). Put it in a file
-so it does not land in shell history, e.g. `~/.bridge-token`, one line.
+The installer needs the **intake token** (the hub's `BRIDGE_TOKEN`) in a file, e.g.
+`~/.bridge-token`. The hooks read it from that file at run time: the settings file holds only the
+file's path, never the token.
 
-## What gets added
+## Why command hooks, not HTTP hooks
 
-Eleven events each get one handler. Example, from `example-settings.json`
-(`SessionStart` shown; the others differ only in the event name, the timeout and, for
-`PreToolUse`, a `matcher`):
+Claude Code refuses `type: "http"` hooks whose host resolves to a private (LAN) address:
+`HTTP hook blocked: fawkes.8ty20.net resolves to 192.168.8.12 (private/link-local address).
+Loopback (127.0.0.1, ::1) is allowed for local dev.` (seen with Claude Code 2.1.348; not described
+in the public docs, and no setting to allow it was found). Command hooks are not subject to it.
+`install` replaces the `type: "http"` handlers older versions wrote, in place.
+
+## What gets installed
+
+`install` does two things:
+
+1. Copies `bridge_post.py` to `bridge/bridge_post.py` next to the settings file (only if it
+   differs). The hooks run **that copy**, so moving, deleting or switching this checkout does not
+   affect them. Re-run `install` after pulling a new version.
+2. Adds one handler to each of twelve events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`
+   (matcher `AskUserQuestion|ExitPlanMode`), `PermissionRequest`, `PostToolUse`,
+   `PostToolUseFailure`, `PermissionDenied`, `Notification`, `Stop`, `SubagentStart`,
+   `SubagentStop`, `SessionEnd`.
+
+Each handler is in **exec form** (`command` plus `args`, no shell, so nothing to quote). From
+`example-settings.json`:
 
 ```json
 {
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "AskUserQuestion|ExitPlanMode",
-        "hooks": [
-          {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer <token>",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": ["BRIDGE_LABEL"]
-          }
-        ]
-      }
-    ]
-  }
+  "type": "command",
+  "command": "/usr/bin/python3",
+  "args": [
+    "/home/joev/.claude/bridge/bridge_post.py",
+    "--host", "pyra",
+    "--url", "http://fawkes.8ty20.net:8700/hooks/claude",
+    "--token-file", "/home/joev/.bridge-token",
+    "--timeout", "2"
+  ],
+  "timeout": 5
 }
 ```
 
-Timeouts: 1 s for `PostToolUse`, `PostToolUseFailure`, `SubagentStart`, `SubagentStop`;
-2 s for `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`,
-`PermissionDenied`, `Notification`, `Stop`, `SessionEnd`. No `onFailure`, no `async`.
-The token is stored in clear text in that file (file mode is kept; a new file is 0600).
+**Which Python runs the hooks.** The installer picks the first one that runs and is 3.9+, most
+upgrade-proof first: on Windows the `py` launcher (`C:\Windows\py.exe -3`, whose path does not
+change when Python is upgraded); on Linux and macOS `/usr/bin/python3`; otherwise the Python running
+the installer. `--python PATH` overrides the choice.
 
-Merge rules: every other key and every hook that is not ours is kept, in order. "Ours" =
-`type: http`, URL path ending `/hooks/claude`, and an `X-Bridge-Host` header. Re-running
-`install` replaces ours in place (second run is byte-identical and writes nothing).
-Before any write the old file is copied to `settings.json.bridge-backup-YYYYMMDD-HHMMSS`
-next to it (newest 5 kept). A file that is not valid JSON is refused (exit 2), untouched.
-The file is rewritten with 2-space indentation, so a differently formatted file is
-reformatted on first install (the backup keeps the original).
+**What the script sends.** The hook's stdin JSON, unchanged, with `Authorization: Bearer <token>`,
+`X-Bridge-Host: <host>` and `X-Bridge-Label: $BRIDGE_LABEL` (empty when unset). It never prints
+anything and always exits 0, so it cannot block, change or add to what Claude Code does.
+
+**Timeouts.** The POST times out after 1 s for `PostToolUse`, `PostToolUseFailure`, `SubagentStart`,
+`SubagentStop`, and 2 s for the rest; each hook's own `timeout` is 3 s more, for Python to start.
+The hooks are **synchronous on purpose**: the hub applies events in the order they arrive, and
+`async: true` hooks run as independent background processes that could arrive out of order (a late
+`PostToolUse` after `Stop` would show a finished session as working again).
+
+**Failures** (hub down, wrong token, timeout) are appended to `bridge/post.log` next to the script:
+UTC time, event name, reason; never the token. The log is kept under 64 KB. `status` shows the last
+three lines.
+
+Merge rules: every other key and every hook that is not ours is kept, in order. "Ours" = a
+`type: command` handler that runs `bridge_post.py` with `--host`, or (from older versions) a
+`type: http` handler whose URL path ends `/hooks/claude` with an `X-Bridge-Host` header. Re-running
+`install` replaces ours in place (a second run is byte-identical and writes nothing). Before any
+write the old file is copied to `settings.json.bridge-backup-YYYYMMDD-HHMMSS` next to it (newest 5
+kept). A file that is not valid JSON is refused (exit 2), untouched. The file is rewritten with
+2-space indentation, so a differently formatted file is reformatted on first install (the backup
+keeps the original). `allowedHttpHookUrls` / `httpHookAllowedEnvVars` are never touched: they do
+not apply to command hooks.
 
 ## fyre (Windows, PowerShell)
 
@@ -72,7 +98,6 @@ ssh joev@fawkes.8ty20.net cat /home/joev/sites/bridge/token | Set-Content -NoNew
 .\install.ps1 status
 ```
 
-Changed: `C:\Users\joev.8TY20\.claude\settings.json` (added: the `hooks` entries above).
 If script execution is blocked: `powershell -ExecutionPolicy Bypass -File .\install.ps1 ...`.
 Or call Python directly: `py -3 bridge_hooks.py install ...`.
 Remove: `.\install.ps1 uninstall`.
@@ -85,21 +110,20 @@ Labelled sessions on fyre (sets `BRIDGE_LABEL`, tab title, cwd, then runs `claud
 ```
 
 Extra claude arguments are passed only through the explicit `-ClaudeArgs` parameter (a quoted,
-comma-separated string array); no `--` separator is used or needed. Not tested here: no PowerShell was available.
+comma-separated string array); no `--` separator is used or needed.
 
 ## pyra (Debian 13) and feng (macOS)
 
 Run on the machine itself, in the repo checkout (`hooks/`):
 
 ```sh
-printf '%s' '<TOKEN>' > ~/.bridge-token && chmod 600 ~/.bridge-token
+(umask 077; ssh fawkes.8ty20.net 'cat /home/joev/sites/bridge/token' > ~/.bridge-token)
 ./install.sh install --host pyra --url http://fawkes.8ty20.net:8700 --token-file ~/.bridge-token --dry-run
 ./install.sh install --host pyra --url http://fawkes.8ty20.net:8700 --token-file ~/.bridge-token
 ./install.sh status
 ```
 
-Use `--host feng` on feng. Changed: `~/.claude/settings.json` on that machine. Remove:
-`./install.sh uninstall`.
+Use `--host feng` on feng. Remove: `./install.sh uninstall`.
 
 Labelled sessions (tmux session `<project>/<role>`, `BRIDGE_LABEL` set, `claude` started):
 
@@ -117,80 +141,82 @@ the working directory name.
 
 ## Check and remove
 
-- `status` (any host): says whether the hooks are installed, host, URL, **last 4 characters
-  of the token only**, and does `GET <url>/healthz` with a 2 s timeout (reachable / unreachable).
-  `--url` overrides the URL to check.
+- `status` (any host) shows whether the hooks are installed, the host, URL and token file (or the
+  last 4 characters of an inline token), and the command the hooks run. Then it checks, in order:
+  - that the Python and the script copy exist (`PROBLEM: … run install again` if not);
+  - **end to end**: it runs the installed hook exactly as Claude Code does, with `--check`, which
+    sends a `BridgePing` event. `end-to-end: ok: hub accepted a test event (HTTP 200)` proves the
+    Python, the script, the token and the network all work. A ping updates the host's "last heard"
+    time on the page and creates no session. `HTTP 401` means the token does not match the hub's
+    `BRIDGE_TOKEN`; `HTTP 400` means the hub is older than `BridgePing`;
+  - `GET <url>/healthz` with a 2 s timeout (reachable / unreachable): tells a network problem from
+    a token problem;
+  - the last three lines of `bridge/post.log`, if any.
+  `--url` overrides the URL for the health check.
 - `uninstall` removes only our handlers and prunes groups, event arrays and the `hooks` object that
-  that removal emptied. It does not touch `allowedHttpHookUrls` / `httpHookAllowedEnvVars` entries.
-- `--dry-run` on install/uninstall prints a unified diff and writes nothing.
+  that removal emptied; then it deletes `bridge/bridge_post.py` and `bridge/post.log` (and the
+  folder, if nothing else is in it). The token file is left alone.
+- `--dry-run` on install/uninstall prints a unified diff (tokens masked) and writes nothing.
 - Exit codes: 0 ok, 1 usage error, 2 refused.
 
-## Cost when the collector is down
+The page on the hub also shows, per host, how long ago it was last heard from (any event or
+`BridgePing`), so a host whose hooks stopped working is visible there without running `status`.
 
-Documented: connection failure, non-2xx and timeout are non-blocking errors, so the action
-goes ahead ("On most events, when a hook fails or times out, Claude Code still carries out the
-action", https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails). Each hook
-therefore adds at most its `timeout`: 1 s or 2 s. A refused connection (host up, port closed)
-fails at once; a powered-off host that drops packets costs the full timeout per hook. Hooks for
-one event run in parallel with each other. Not measured against a live Claude Code session.
+## Cost
+
+Measured on fyre (Windows 11, Python 3.14 through `py -3`): about **160 ms per hook** with the hub
+up, almost all of it Python starting. With the hub unreachable a hook costs its POST timeout plus
+that (about 2.15 s for a 2 s timeout when packets are dropped; much less when the connection is
+refused). Failures are non-blocking: "Non-blocking error: your hook exits with any other code, or
+fails in some other way … The action proceeds" (https://code.claude.com/docs/en/hooks), and the
+script exits 0 anyway. Hooks for one event run in parallel with each other.
 
 ## Documentation answers (checked 2026-12-16)
 
-**(a) Does a running session pick up hook changes?** Yes, normally, without a restart.
-"Claude Code watches your settings files and reloads them when they change, so it applies most
-edits to the running session without a restart, including edits to `permissions`, `hooks`..."
-(https://code.claude.com/docs/en/settings#when-edits-take-effect). The hooks reference says the
-same ("normally picked up automatically by the file watcher"); it describes `/hooks` as a
-read-only browser, and the pages read do not mention a review step. Note the **label** is the
-`BRIDGE_LABEL` environment variable, which is read from the session's environment, so an already
-running session has no label until it is restarted through `bridge-session`.
-Source: https://code.claude.com/docs/en/hooks
-
-**(b) PreToolUse matcher for two tools:** `"matcher": "AskUserQuestion|ExitPlanMode"`. Plain
-names separated by `|` (or `,`, optional spaces) are an exact-string list, no regex needed; any
-other characters make it a regular expression.
-https://code.claude.com/docs/en/hooks (Matcher patterns), https://code.claude.com/docs/en/hooks-guide#filter-hooks-with-matchers
-
-**(c) PostToolUseFailure and PermissionDenied:** both accept `http` hooks (the docs list them
-among the events that support all five hook types) and both take a matcher on the tool name; we
-register them without a matcher. `PermissionRequest`, `Notification`, `SessionEnd`, `SubagentStart`,
-`SubagentStop`, `UserPromptSubmit`, `Stop`, `PreToolUse`, `PostToolUse` accept `http` too.
-**Exception: `SessionStart` supports only `command` and `mcp_tool` hooks, not `http`** (see Known limits). https://code.claude.com/docs/en/hooks#prompt-based-hooks
-
-**(d) `allowedHttpHookUrls`:** array of URL patterns with `*` as a wildcard, e.g.
-`["https://hooks.example.com/*", "http://localhost:*"]`; hostname matching is case-insensitive;
-arrays merge across settings files; unset means any URL is allowed. `httpHookAllowedEnvVars`
-limits which env vars may be interpolated into headers. The installer adds the exact hook URL
-(skipped if an existing pattern already matches) and `BRIDGE_LABEL`, only when those keys exist.
-https://code.claude.com/docs/en/settings-reference#allowedhttphookurls and
-https://code.claude.com/docs/en/hooks#limit-http-hooks
+- **Running sessions pick up hook changes** without a restart: "Claude Code watches your settings
+  files and reloads them when they change"
+  (https://code.claude.com/docs/en/settings#when-edits-take-effect). Seen on fyre: a running
+  session started reporting at its next event. The **label** (`BRIDGE_LABEL`) comes from the
+  session's environment, so a running session has no label until restarted through
+  `bridge-session`.
+- **Exec form:** with `args`, "`command` is resolved as an executable and spawned directly with
+  `args` as the argument vector, with no shell involved"; on Windows `command` must be a real
+  `.exe` (`py.exe` and `python.exe` are). https://code.claude.com/docs/en/hooks
+- **stdout:** on `UserPromptSubmit` and `SessionStart`, plain stdout is added to Claude's context;
+  the script prints nothing.
+- **SessionStart** supports `command` hooks (not `http`), so sessions now appear at launch.
+- **SessionEnd** hooks have a 1.5 s default budget, raised by a hook's own `timeout`.
+- **PreToolUse matcher** `AskUserQuestion|ExitPlanMode`: plain names separated by `|` are an
+  exact-string list.
+- **Environment:** a hook process inherits the session's environment (so `BRIDGE_LABEL` reaches
+  the script), unless `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips variables.
 
 ## Known limits
 
-- `SessionStart` is **not registered**: it supports only `command` and `mcp_tool` hooks
-  (https://code.claude.com/docs/en/hooks#prompt-based-hooks). Sessions therefore appear on the hub
-  at their first prompt or tool event, not at launch. `install` also removes any Bridge handler an
-  older version left under `SessionStart` (non-Bridge SessionStart hooks are untouched).
 - In Code Mode a `PreToolUse` hook that times out is refused
   (https://code.claude.com/docs/en/code-mode#tool-call-ran-after-a-hook-failed). This can only affect
-  `AskUserQuestion` / `ExitPlanMode` calls made from code while the collector host is powered off.
-- A running session picks up the hooks without a restart
-  (https://code.claude.com/docs/en/settings#when-edits-take-effect) but has no label until it is
-  started through `bridge-session`.
+  `AskUserQuestion` / `ExitPlanMode` calls made from code while fawkes is unreachable.
+- With `--token` instead of `--token-file`, the token is written into the settings file and is
+  visible in the process list while a hook runs. Use `--token-file`.
+- The interactive workspace-trust dialog holds back hooks until it is accepted (Claude Code
+  behaviour), so a session in an untrusted folder reports nothing until then.
 
 ## What this does NOT do
 
-- It never answers, approves or denies a permission prompt, and never blocks anything: every hook
-  returns nothing to Claude Code (the hub answers `200` with an empty body) and `onFailure` is never set.
-- It does not change project settings, `~/.claude.json`, managed settings or any other file.
+- It never answers, approves or denies a permission prompt, and never blocks anything: the script
+  prints nothing, always exits 0, and `onFailure` is never set.
+- It does not change project settings, `~/.claude.json`, managed settings, or any file other than
+  the settings file and its `bridge/` folder.
 - It does not label sessions by itself (use `bridge-session`) and does not start the hub.
-- It does not run any command on the machine: all hooks are HTTP POSTs of the hook input JSON.
-- The token is not encrypted at rest; keep the settings file private.
+- The token file is not encrypted; keep it private (the pyra/feng command creates it `0600`).
 
 ## Tests
 
 ```sh
 cd hooks
-python3 -m unittest discover -s tests -v      # installer, 38 tests
+python3 -m unittest discover -s tests -v      # installer and hook script, 53 tests
 bash tests/test_bridge_session.sh             # bridge-session against a real tmux + fake claude
 ```
+
+The hook-script tests run the generated handler the way Claude Code does (`command` + `args`, JSON
+on stdin) against a local fake hub.

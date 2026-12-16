@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { Session, ENDED_DROP_MS, EVENT_RETAIN_MS } from './state';
+import { Session, HostSeen, ENDED_DROP_MS, EVENT_RETAIN_MS } from './state';
 
 export const RAW_MAX = 16 * 1024;
 
@@ -15,6 +15,7 @@ export class Store {
   private db: DatabaseSync;
   private upsert;
   private insertEvent;
+  private upsertHost;
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -38,6 +39,9 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
       CREATE INDEX IF NOT EXISTS events_session ON events (session_id, ts);
+      CREATE TABLE IF NOT EXISTS hosts (
+        host TEXT PRIMARY KEY, last_seen TEXT NOT NULL, last_kind TEXT NOT NULL
+      );
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
@@ -49,6 +53,17 @@ export class Store {
     this.insertEvent = this.db.prepare(
       'INSERT INTO events (ts, session_id, host, event, raw) VALUES (?, ?, ?, ?, ?)',
     );
+    this.upsertHost = this.db.prepare(
+      'INSERT OR REPLACE INTO hosts (host, last_seen, last_kind) VALUES (?, ?, ?)',
+    );
+  }
+
+  loadHosts(): HostSeen[] {
+    return this.db.prepare('SELECT host, last_seen, last_kind FROM hosts').all() as unknown as HostSeen[];
+  }
+
+  saveHost(h: HostSeen): void {
+    this.upsertHost.run(h.host, h.last_seen, h.last_kind);
   }
 
   loadSessions(): Session[] {

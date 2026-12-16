@@ -1,20 +1,45 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -24,17 +49,20 @@
         "matcher": "AskUserQuestion|ExitPlanMode",
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -43,17 +71,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -62,17 +93,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 1,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "1"
+            ],
+            "timeout": 4
           }
         ]
       }
@@ -81,17 +115,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 1,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "1"
+            ],
+            "timeout": 4
           }
         ]
       }
@@ -100,17 +137,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -119,17 +159,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -138,17 +181,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -157,17 +203,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 1,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "1"
+            ],
+            "timeout": 4
           }
         ]
       }
@@ -176,17 +225,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 1,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "1"
+            ],
+            "timeout": 4
           }
         ]
       }
@@ -195,17 +247,20 @@
       {
         "hooks": [
           {
-            "type": "http",
-            "url": "http://fawkes.8ty20.net:8700/hooks/claude",
-            "timeout": 2,
-            "headers": {
-              "Authorization": "Bearer EXAMPLE-TOKEN",
-              "X-Bridge-Host": "pyra",
-              "X-Bridge-Label": "$BRIDGE_LABEL"
-            },
-            "allowedEnvVars": [
-              "BRIDGE_LABEL"
-            ]
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "/home/joev/.claude/bridge/bridge_post.py",
+              "--host",
+              "pyra",
+              "--url",
+              "http://fawkes.8ty20.net:8700/hooks/claude",
+              "--token-file",
+              "/home/joev/.bridge-token",
+              "--timeout",
+              "2"
+            ],
+            "timeout": 5
           }
         ]
       }

@@ -51,14 +51,28 @@ is private from the moment it is created:
 ./install.sh status
 ```
 
-- **File changed:** `~/.claude/settings.json` — eleven entries are added
-  under its `hooks` key. No other setting changes, but the whole file is
-  rewritten with 2-space indentation (the backup keeps the original), and if
-  `allowedHttpHookUrls` / `httpHookAllowedEnvVars` exist the hub URL and
-  `BRIDGE_LABEL` are added to them. The dry run prints the exact diff first.
+- **Files changed:**
+  - `~/.claude/settings.json`: twelve command-hook entries under its `hooks`
+    key. No other setting changes, but the whole file is rewritten with
+    2-space indentation (the backup keeps the original). The dry run prints
+    the exact diff first. The settings file holds only the token file's path,
+    never the token.
+  - `~/.claude/bridge/bridge_post.py`: a copy of the hook script. The hooks
+    run this copy with `/usr/bin/python3`, so moving this checkout or
+    upgrading a Homebrew Python does not break them. After pulling a new
+    version of this repo, run `install` again to refresh the copy.
 - **Backup:** `~/.claude/settings.json.bridge-backup-<date>-<time>`.
-- The last line of `status` should say `reachable (HTTP 200)`. If it says
-  `unreachable (...)`, see *If something is wrong* below.
+- `status` should show:
+  - `end-to-end: ok: hub accepted a test event (HTTP 200)`: it ran the
+    installed hook exactly as Claude Code does. This one line proves Python,
+    the script, the token and the network.
+  - `hub …/healthz: reachable (HTTP 200)`.
+  - No `PROBLEM:` lines and no `recent failures`. Otherwise see *If
+    something is wrong* below.
+
+Why command hooks: Claude Code refuses `http` hooks to LAN addresses such as
+fawkes (`HTTP hook blocked: … private/link-local address`). See
+`hooks/README.md`.
 
 ## 4. Install the session helper
 
@@ -82,9 +96,10 @@ This creates (or re-attaches to) a tmux session named `tintean/lead-dev`
 and starts `claude` in it with the label set. Project and role must be
 lower-case letters, digits and hyphens.
 
-Sessions already running pick the hooks up without a restart, but have no
-label until they are restarted through `bridge-session`; until then the page
-names them after their working folder.
+Sessions already running pick the hooks up without a restart and appear at
+their next prompt or tool call, but have no label until they are restarted
+through `bridge-session`; until then the page names them after their working
+folder. New sessions appear as soon as they start.
 
 ## 6. Check
 
@@ -102,11 +117,15 @@ amber card with a `tmux attach -t '<project>/<role>'` hint.
 | `bridge-session: command not found` | `~/.local/bin` is not on `PATH` (step 0); open a new shell after changing `~/.zprofile`. |
 | `install.sh: Python 3 not found on PATH` | Install Python 3.9+ (step 0). |
 | feng: `status` says `unreachable`, but `curl http://fawkes.8ty20.net:8700/healthz` works from another machine | macOS may be blocking LAN access for your terminal app. Allow it in System Settings → Privacy & Security → Local Network, then run `status` again. |
-| `status` says `reachable`, but no card ever appears | Most likely the token in `~/.bridge-token` does not match the hub's `BRIDGE_TOKEN` (`/healthz` does not check the token, so `status` cannot catch this). Repeat step 2, then step 3. |
+| `status`: `PROBLEM: Python not found` or `script not found` | `/usr/bin/python3` went away or `~/.claude/bridge/` was deleted. Run step 3 again. |
+| `status`: `end-to-end: failed: HTTP 401` | The token in `~/.bridge-token` does not match the hub's `BRIDGE_TOKEN`. Repeat step 2, then step 3. |
+| `status`: `end-to-end: failed: HTTP 400 (… hub older than this script?)` | The hub on fawkes predates `BridgePing`. Redeploy the `bridge` project in Arcane (see the end of `docs/RUNBOOK-fawkes.md`). Real events still get through. |
+| `status` shows `recent failures` | The hooks failed at those times (the reason is on each line). Fix that cause; old lines stay in `~/.claude/bridge/post.log` until it is cut down, so check the timestamps. |
+| The hub page shows this host as last heard long ago | No hook has reached the hub since then. Run `status`. |
 
 **Away from the LAN** (for example feng on another network): sessions keep
-working, but each hook can add up to its 1–2 s timeout while fawkes cannot
-be reached. See *Cost when the collector is down* in `hooks/README.md`.
+working, but each hook waits up to its 1–2 s timeout while fawkes cannot be
+reached. See *Cost* in `hooks/README.md`.
 
 ## Back out
 
@@ -114,5 +133,6 @@ be reached. See *Cost when the collector is down* in `hooks/README.md`.
 cd ~/src/bridge/hooks && ./install.sh uninstall
 ```
 
-This removes only the hooks. To remove everything, also delete
-`~/.bridge-token` and `~/.local/bin/bridge-session`.
+This removes the hooks and the script copy and log in `~/.claude/bridge/`.
+To remove everything, also delete `~/.bridge-token` and
+`~/.local/bin/bridge-session`.

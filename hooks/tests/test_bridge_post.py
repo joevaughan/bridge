@@ -1,0 +1,137 @@
+"""bridge_post.py, run the way Claude Code runs the installed hook: exec form, JSON on stdin."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import bridge_hooks as bh  # noqa: E402
+
+EVENT = {"session_id": "s-1", "cwd": "/tmp", "hook_event_name": "Stop", "last_assistant_message": "done ü"}
+
+
+class _Hub(BaseHTTPRequestHandler):
+    received = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).received.append((self.path, dict(self.headers), body))
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+class Post(unittest.TestCase):
+    def setUp(self):
+        _Hub.received = []
+        self.srv = HTTPServer(("127.0.0.1", 0), _Hub)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        self.url = "http://127.0.0.1:%d/hooks/claude" % self.srv.server_address[1]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def run_hook(self, handler, payload, label=None):
+        env = {k: v for k, v in os.environ.items() if k != bh.LABEL_VAR}
+        if label is not None:
+            env[bh.LABEL_VAR] = label
+        started = time.monotonic()
+        proc = subprocess.run([handler["command"]] + handler["args"], input=payload,
+                              capture_output=True, env=env, timeout=handler["timeout"])
+        return proc, time.monotonic() - started
+
+    def test_forwards_stdin_with_headers_and_prints_nothing(self):
+        payload = json.dumps(EVENT).encode("utf-8")
+        h, _ = self.installed(self.url)
+        proc, _ = self.run_hook(h, payload, label="bridge/dev")
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"", b""))
+        (path, headers, body), = _Hub.received
+        self.assertEqual(path, "/hooks/claude")
+        self.assertEqual(body, payload)
+        self.assertEqual(headers["Authorization"], "Bearer tok-ABCD1234")
+        self.assertEqual(headers["X-Bridge-Host"], "fyre")
+        self.assertEqual(headers["X-Bridge-Label"], "bridge/dev")
+        self.assertEqual(headers["Content-Type"], "application/json")
+
+    def test_token_file_and_no_label(self):
+        tf = self.dir / "tok"
+        tf.write_text("from-file-99\n", encoding="utf-8")
+        h = bh.build_handler(self.url, "pyra", None, 1, token_file=str(tf), poster=self.installed(self.url)[0]["args"][0])
+        proc, _ = self.run_hook(h, b"{}")
+        self.assertEqual((proc.returncode, proc.stdout), (0, b""))
+        (_, headers, _), = _Hub.received
+        self.assertEqual(headers["Authorization"], "Bearer from-file-99")
+        self.assertEqual(headers["X-Bridge-Label"], "")
+
+    def test_failures_are_silent_and_exit_0(self):
+        poster = str(self.installed(self.url)[0]["args"][0])  # a temp copy: its log stays out of the repo
+        cases = {
+            "hub down": bh.build_handler("http://127.0.0.1:1/hooks/claude", "fyre", "t-1234", 1, poster=poster),
+            "token file missing": bh.build_handler(self.url, "fyre", None, 1, token_file=str(self.dir / "nope"),
+                                                   poster=poster),
+        }
+        for name, h in cases.items():
+            proc, took = self.run_hook(h, b'{"x":1}')
+            self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"", b""), name)
+            self.assertLess(took, h["timeout"], name)
+        self.assertEqual(_Hub.received, [])
+
+    def installed(self, url, token="tok-ABCD1234"):
+        """A handler that runs a copy of bridge_post.py in a temp dir, as install does."""
+        copy = self.dir / "bridge" / "bridge_post.py"
+        copy.parent.mkdir(exist_ok=True)
+        copy.write_bytes(bh.POSTER_SRC.read_bytes())
+        return bh.build_handler(url, "fyre", token, 1, poster=str(copy)), copy.with_name("post.log")
+
+    def test_failures_are_logged_next_to_the_script_without_the_token(self):
+        h, log = self.installed("http://127.0.0.1:1/hooks/claude", token="tok-SECRET99")
+        proc, _ = self.run_hook(h, json.dumps({"hook_event_name": "Stop", "session_id": "x"}).encode())
+        self.assertEqual((proc.returncode, proc.stdout), (0, b""))
+        text = log.read_text(encoding="utf-8")
+        self.assertRegex(text, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ Stop \S")
+        self.assertNotIn("SECRET99", text)
+
+    def test_success_logs_nothing(self):
+        h, log = self.installed(self.url)
+        self.run_hook(h, b'{"hook_event_name":"Stop","session_id":"x"}')
+        self.assertFalse(log.exists())
+
+    def test_log_is_capped(self):
+        sys.path.insert(0, str(bh.POSTER_SRC.parent))
+        import bridge_post as bp
+        log = self.dir / "post.log"
+        log.write_bytes(b"x" * 100 + b"\n" + (b"y" * 99 + b"\n") * 1000)
+        bp.log_failure("Stop", "HTTP 500", str(log))
+        data = log.read_bytes()
+        self.assertLessEqual(len(data), bp.LOG_MAX // 2 + 200)
+        self.assertTrue(data.endswith(b"Stop HTTP 500\n"))
+        self.assertTrue(data.startswith(b"y"))  # cut on a line boundary
+
+    def test_check_mode_prints_and_sets_the_exit_code(self):
+        h, _ = self.installed(self.url)
+        proc = subprocess.run([h["command"]] + h["args"] + ["--check"], capture_output=True, text=True, timeout=10,
+                              stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("ok: hub accepted a test event (HTTP 200)", proc.stdout)
+        (_, _, body), = _Hub.received
+        self.assertEqual(json.loads(body), {"hook_event_name": "BridgePing"})
+        h, _ = self.installed("http://127.0.0.1:1/hooks/claude")
+        proc = subprocess.run([h["command"]] + h["args"] + ["--check"], capture_output=True, text=True, timeout=10,
+                              stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 1)
+        self.assertTrue(proc.stdout.startswith("failed: "))
+
+
+if __name__ == "__main__":
+    unittest.main()

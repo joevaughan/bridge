@@ -9,7 +9,7 @@ Phase 0 interface.
 | Part | Where it runs | What it does |
 | --- | --- | --- |
 | `hub/` | fawkes, one container, port 8700 | Receives hook events, tracks session state, serves the waiting page and an event stream |
-| `hooks/` | fyre, pyra, feng | Adds HTTP hooks to the user's Claude Code settings; `bridge-session` gives a session its `project/role` label |
+| `hooks/` | fyre, pyra, feng | Adds command hooks to the user's Claude Code settings that report to the hub; `bridge-session` gives a session its `project/role` label |
 | `shell/` | agent-shell on fyre | Notes and patch for the tray badge and notification; the same change is the `bridge-phase0` branch of `joevaughan/agent-core` |
 | `deploy/fawkes/bridge.yml` | `joevaughan/portainer-stacks` | Compose file for Arcane |
 
@@ -36,23 +36,26 @@ The intake token is generated on fawkes and kept in
   terminal or through Remote Control. Answering from the Bridge is Phase 2.
 - **A card lingers while an approved tool runs.** Claude Code fires no hook
   when a permission is granted, so the card clears when the tool completes.
-- **Sessions appear at their first prompt, not at launch.** `SessionStart`
-  cannot be an HTTP hook.
+- **Each hook costs about 160 ms** (measured on fyre), mostly Python
+  starting. The hooks are command hooks because Claude Code blocks HTTP hooks
+  to LAN addresses.
 - **If fawkes is powered off** each hook waits for its timeout (1 s on tool
   events, 2 s otherwise) and then carries on. `uninstall` removes the hooks.
 - **The page and read API are open on the LAN.** Set `BRIDGE_READ_TOKEN` on
   the hub to require a token. Authentik sign-in arrives in Phase 4.
 - **The intake token is stored in clear text** in each host's
-  `~/.claude/settings.json`.
+  `~/.bridge-token` (the settings file holds only its path).
 
 ## What has and has not been tested
 
-Tested in the build workspace: hub unit and integration tests (57), installer
-tests (38), `bridge-session` against a real tmux (19 checks), the agent-shell
+Tested in the build workspace: hub unit and integration tests (58), installer
+and hook-script tests (53), `bridge-session` against a real tmux (19 checks), the agent-shell
 bridge module (18 tests), the installer's generated hook config replayed
 against a running hub, the shell module following the running hub's event
 stream, and the page rendered at 1440 px and 400 px.
 
-Not tested, because the workspace cannot run them: a real Claude Code session
-firing the hooks; the Docker image build; the PowerShell wrappers; Electron's
-tray, overlay and notifications on Windows.
+Tested on fyre (2026-12-16): real Claude Code sessions firing the command
+hooks into the live hub, and `install.ps1` under PowerShell 7.
+
+Not tested: the Docker image build outside CI; the hooks on pyra and feng;
+Windows PowerShell 5.1; Electron's tray, overlay and notifications on Windows.
