@@ -113,3 +113,53 @@ test("install.sh: refuses an old Node, bad arguments, unknown systems", () => {
   assert.match(r.stderr, /unsupported system/);
   fs.rmSync(home, { recursive: true });
 });
+
+test("install.sh: refuses to install over a config the agent would reject, and writes nothing", () => {
+  for (const os of ["Linux", "Darwin"]) {
+    const { home, env } = fakeEnv(os);
+    const dir = path.join(home, ".config", "bridge-agent");
+    fs.mkdirSync(dir, { recursive: true });
+    // Indentation as non-breaking spaces (code point 160), spelled out so the source holds no invisible characters.
+    const nbsp = String.fromCharCode(160).repeat(2);
+    fs.writeFileSync(path.join(dir, "config.json"), `{\n${nbsp}"url": "wss://bridge.example",\n${nbsp}"host": "feng"\n}\n`);
+    const before = filesUnder(home).sort();
+    const r = run(["install"], env);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /PROBLEM config: config is not valid JSON .*non-breaking/);
+    assert.match(r.stderr, /nothing was installed/);
+    assert.deepEqual(filesUnder(home).sort(), before, "no unit or plist written");
+    const dry = run(["install", "--dry-run"], env);
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /would run: .* check-config/);
+  }
+});
+
+test("install.sh status (macOS): shows only the log of the current run, never failures from before the last start", () => {
+  const { home, bin, env } = fakeEnv("Darwin");
+  fs.writeFileSync(path.join(bin, "launchctl"), '#!/bin/sh\nprintf "x = {\\n\\tstate = running\\n\\tpid = 4242\\n\\tenvironment = {\\n\\t\\tNOISE => 1\\n\\t}\\n}\\n"\n', { mode: 0o755 });
+  const logDir = path.join(home, "Library", "Logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  const log = path.join(logDir, "bridge-agent.log");
+  const refused = Array.from({ length: 30 }, (_, i) => `2026-12-16T17:28:${String(i).padStart(2, "0")}Z bridge-agent: refusing to start: config is not valid JSON`);
+
+  // Never started: says so, shows only the last few lines.
+  fs.writeFileSync(log, refused.join("\n") + "\n");
+  let r = run(["status"], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /state = running/);
+  assert.doesNotMatch(r.stdout, /NOISE/);
+  assert.match(r.stdout, /has not started successfully/);
+  assert.equal((r.stdout.match(/refusing to start/g) ?? []).length, 5);
+
+  // Started since: the old refusals are gone from the output.
+  fs.appendFileSync(log, "2026-12-16T17:31:00Z bridge-agent: starting 0.1.0 for host feng\n2026-12-16T17:31:01Z bridge-agent: connected to hub as feng\n");
+  r = run(["status"], env);
+  assert.match(r.stdout, /since the agent last started/);
+  assert.match(r.stdout, /connected to hub as feng/);
+  assert.doesNotMatch(r.stdout, /refusing to start/);
+
+  // No log at all.
+  fs.rmSync(log);
+  r = run(["status"], env);
+  assert.match(r.stdout, /no log yet/);
+});

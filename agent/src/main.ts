@@ -9,6 +9,7 @@ import { AGENT_VERSION } from "./versions";
 
 const USAGE = `usage: bridge-agent run [--config <file>]
        bridge-agent doctor [--offline] [--config <file>]
+       bridge-agent check-config [--config <file>]
        bridge-agent version
 
 config: ${"~/.config/bridge-agent/config.json"} (or BRIDGE_AGENT_CONFIG)`;
@@ -36,6 +37,15 @@ async function main(): Promise<number> {
     case "version":
       process.stdout.write(`bridge-agent ${AGENT_VERSION}\n`);
       return 0;
+    case "check-config":
+      try {
+        const c = loadConfig(a.config);
+        process.stdout.write(`ok      config ${a.config} (host ${c.host}, ${c.url})\n`);
+        return 0;
+      } catch (e) {
+        process.stdout.write(`PROBLEM config: ${e instanceof ConfigError ? e.message : "cannot be read"}\n`);
+        return 1;
+      }
     case "doctor":
       return doctor({ configPath: a.config, offline: a.offline, tmux: defaultTmux });
     case "run": {

@@ -2,7 +2,7 @@
 # Install the Bridge host agent as a per-user service.
 #
 #   agent/install.sh install   [--dry-run]   write and start the service
-#   agent/install.sh status    [--dry-run]   service state and the last 20 log lines
+#   agent/install.sh status    [--dry-run]   service state and the log since it last started
 #   agent/install.sh uninstall [--dry-run]   stop and remove the service
 #
 # Linux: systemd user unit ~/.config/systemd/user/bridge-agent.service
@@ -206,6 +206,40 @@ mac_plist() {
 EOF
 }
 
+# Never start the service on a config the agent would refuse: it would only
+# fail in the background where nobody sees it.
+check_config() {
+  if [ "$DRY" = 1 ]; then
+    say "would run: $NODE_BIN $MAIN check-config"
+    return 0
+  fi
+  [ -f "$MAIN" ] || die "$MAIN is missing: run 'npm ci && npm run build' in $AGENT_DIR first"
+  "$NODE_BIN" "$MAIN" check-config || die "the config is not usable (see the PROBLEM line above); nothing was installed. Fix it, check with: $NODE_BIN $MAIN doctor"
+}
+
+# Read log lines on stdin; print only those of the service's current run (from
+# its last "starting" line, at most 20), so failures from before the last
+# restart cannot be taken for the present state. If the agent has not managed
+# to start at all, say so and show the last few lines.
+this_run() {
+  awk '
+    { line[NR] = $0 }
+    /bridge-agent: starting / { start = NR }
+    END {
+      if (NR == 0) { print "  (no log lines yet)"; exit }
+      if (!start) {
+        print "  the agent has not started successfully; its last lines:"
+        from = NR - 4
+      } else {
+        print "  since the agent last started:"
+        from = start
+        if (NR - from > 19) from = NR - 19
+      }
+      if (from < 1) from = 1
+      for (i = from; i <= NR; i++) print "  " line[i]
+    }'
+}
+
 linger_hint() {
   _user="${USER:-$(id -un)}"
   _linger=$(loginctl show-user "$_user" --property=Linger 2>/dev/null || true)
@@ -220,6 +254,7 @@ case "$OS" in
     case "$ACTION" in
       install)
         find_tools
+        check_config
         linux_unit | write_file "$UNIT_FILE"
         run systemctl --user daemon-reload
         run systemctl --user enable "$UNIT"
@@ -228,8 +263,13 @@ case "$OS" in
         say "check it with: $AGENT_DIR/install.sh status"
         ;;
       status)
-        run systemctl --user --no-pager status "$UNIT" || true
-        run journalctl --user -u "$UNIT" -n 20 --no-pager || true
+        # -n 0: systemctl would otherwise append its own tail of old log lines.
+        run systemctl --user --no-pager -n 0 status "$UNIT" || true
+        if [ "$DRY" = 1 ]; then
+          say "would run: journalctl --user -u $UNIT -n 20 --no-pager"
+        else
+          journalctl --user -u "$UNIT" -n 300 --no-pager -o cat 2>/dev/null | this_run || true
+        fi
         ;;
       uninstall)
         run systemctl --user disable --now "$UNIT" || true
@@ -244,6 +284,7 @@ case "$OS" in
     case "$ACTION" in
       install)
         find_tools
+        check_config
         if [ "$DRY" = 0 ]; then mkdir -p "$(dirname "$MAC_LOG")"; fi
         mac_plist | write_file "$PLIST"
         run launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
@@ -251,8 +292,17 @@ case "$OS" in
         say "check it with: $AGENT_DIR/install.sh status"
         ;;
       status)
-        run launchctl print "$DOMAIN/$LABEL" 2>/dev/null | sed -n '1,25p' || say "$LABEL is not loaded"
-        if [ "$DRY" = 1 ]; then say "would run: tail -n 20 $MAC_LOG"; elif [ -f "$MAC_LOG" ]; then tail -n 20 "$MAC_LOG"; else say "no log yet at $MAC_LOG"; fi
+        if [ "$DRY" = 1 ]; then
+          say "would run: launchctl print $DOMAIN/$LABEL"
+        elif _st=$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null); then
+          # launchctl prints pages; the few lines that say whether it is alive are enough.
+          say "$LABEL is loaded:"
+          printf '%s\n' "$_st" | grep -E '^[[:space:]]*(state|pid|runs|last exit code|program) =' | sed 's/^[[:space:]]*/  /' || true
+        else
+          say "$LABEL is not loaded"
+        fi
+        say "log ($MAC_LOG):"
+        if [ "$DRY" = 1 ]; then say "would run: tail -n 20 $MAC_LOG"; elif [ -f "$MAC_LOG" ]; then tail -n 300 "$MAC_LOG" | this_run; else say "  no log yet"; fi
         ;;
       uninstall)
         run launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true

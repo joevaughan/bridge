@@ -50,12 +50,20 @@ export function checkUrl(raw: unknown): string {
   throw new ConfigError("url must start with wss:// (or ws:// for localhost)");
 }
 
+/** Spaces that look like indentation but that JSON does not accept as whitespace. */
+const ODD_SPACES = /[\u00A0\u1680\u2000-\u200B\u202F\u205F\u3000\uFEFF]/;
+
 export function parseConfig(text: string): Config {
   let obj: unknown;
   try {
     obj = JSON.parse(text);
-  } catch {
-    throw new ConfigError("config is not valid JSON");
+  } catch (e) {
+    // The parser's message carries a position, never file content. The config holds no secrets.
+    const where = e instanceof Error ? e.message.replace(/\s+/g, " ").slice(0, 160) : "";
+    const odd = ODD_SPACES.test(text)
+      ? " The file contains non-breaking or other unusual spaces, which usually arrive with pasted indentation: write the config again on a single line."
+      : "";
+    throw new ConfigError(`config is not valid JSON${where ? ` (${where})` : ""}.${odd}`);
   }
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new ConfigError("config must be a JSON object");
   const o = obj as Record<string, unknown>;

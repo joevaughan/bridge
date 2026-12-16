@@ -56,7 +56,7 @@ is reachable and accepts the token.
 ```sh
 <repo>/agent/install.sh install --dry-run   # show what would be written
 <repo>/agent/install.sh install
-<repo>/agent/install.sh status              # state + last 20 log lines
+<repo>/agent/install.sh status              # state + the log since it last started
 <repo>/agent/install.sh uninstall
 ```
 

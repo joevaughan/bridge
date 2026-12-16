@@ -60,3 +60,17 @@ test("config: agent endpoint keeps a path prefix", () => {
   assert.equal(agentEndpoint("wss://h/base/"), "wss://h/base/agent");
   assert.equal(agentEndpoint("ws://127.0.0.1:9000"), "ws://127.0.0.1:9000/agent");
 });
+
+test("config: invalid JSON says where, and names pasted non-breaking spaces", () => {
+  const good = '{\n  "url": "wss://bridge.example",\n  "host": "feng"\n}';
+  assert.equal(parseConfig(good).host, "feng");
+  // The same text with its indentation turned into non-breaking spaces, as a paste can do.
+  // Code point 160 is spelled out so the source holds no invisible characters.
+  const pasted = good.replace(/\n {2}/g, "\n" + String.fromCharCode(160).repeat(2));
+  assert.throws(
+    () => parseConfig(pasted),
+    (e: Error) => /not valid JSON \(.*position 2.*\)/.test(e.message) && /non-breaking/.test(e.message) && /single line/.test(e.message),
+  );
+  // An ordinary syntax error gets the position but no talk of spaces.
+  assert.throws(() => parseConfig('{"url": }'), (e: Error) => /not valid JSON \(/.test(e.message) && !/non-breaking/.test(e.message));
+});
