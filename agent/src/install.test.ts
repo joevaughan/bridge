@@ -113,3 +113,21 @@ test("install.sh: refuses an old Node, bad arguments, unknown systems", () => {
   assert.match(r.stderr, /unsupported system/);
   fs.rmSync(home, { recursive: true });
 });
+
+test("install.sh: refuses to install over a config the agent would reject, and writes nothing", () => {
+  for (const os of ["Linux", "Darwin"]) {
+    const { home, env } = fakeEnv(os);
+    const dir = path.join(home, ".config", "bridge-agent");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "config.json"), '{\n  "url": "wss://bridge.example",\n  "host": "feng"\n}\n');
+    const before = filesUnder(home).sort();
+    const r = run(["install"], env);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /PROBLEM config: config is not valid JSON .*non-breaking/);
+    assert.match(r.stderr, /nothing was installed/);
+    assert.deepEqual(filesUnder(home).sort(), before, "no unit or plist written");
+    const dry = run(["install", "--dry-run"], env);
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /would run: .* check-config/);
+  }
+});

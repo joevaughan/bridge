@@ -206,6 +206,17 @@ mac_plist() {
 EOF
 }
 
+# Never start the service on a config the agent would refuse: it would only
+# fail in the background where nobody sees it.
+check_config() {
+  if [ "$DRY" = 1 ]; then
+    say "would run: $NODE_BIN $MAIN check-config"
+    return 0
+  fi
+  [ -f "$MAIN" ] || die "$MAIN is missing: run 'npm ci && npm run build' in $AGENT_DIR first"
+  "$NODE_BIN" "$MAIN" check-config || die "the config is not usable (see the PROBLEM line above); nothing was installed. Fix it, check with: $NODE_BIN $MAIN doctor"
+}
+
 linger_hint() {
   _user="${USER:-$(id -un)}"
   _linger=$(loginctl show-user "$_user" --property=Linger 2>/dev/null || true)
@@ -220,6 +231,7 @@ case "$OS" in
     case "$ACTION" in
       install)
         find_tools
+        check_config
         linux_unit | write_file "$UNIT_FILE"
         run systemctl --user daemon-reload
         run systemctl --user enable "$UNIT"
@@ -244,6 +256,7 @@ case "$OS" in
     case "$ACTION" in
       install)
         find_tools
+        check_config
         if [ "$DRY" = 0 ]; then mkdir -p "$(dirname "$MAC_LOG")"; fi
         mac_plist | write_file "$PLIST"
         run launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
@@ -251,7 +264,16 @@ case "$OS" in
         say "check it with: $AGENT_DIR/install.sh status"
         ;;
       status)
-        run launchctl print "$DOMAIN/$LABEL" 2>/dev/null | sed -n '1,25p' || say "$LABEL is not loaded"
+        if [ "$DRY" = 1 ]; then
+          say "would run: launchctl print $DOMAIN/$LABEL"
+        elif _st=$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null); then
+          # launchctl prints pages; the few lines that say whether it is alive are enough.
+          say "$LABEL is loaded:"
+          printf '%s\n' "$_st" | grep -E '^[[:space:]]*(state|pid|runs|last exit code|program) =' | sed 's/^[[:space:]]*/  /' || true
+        else
+          say "$LABEL is not loaded"
+        fi
+        say "last 20 log lines ($MAC_LOG):"
         if [ "$DRY" = 1 ]; then say "would run: tail -n 20 $MAC_LOG"; elif [ -f "$MAC_LOG" ]; then tail -n 20 "$MAC_LOG"; else say "no log yet at $MAC_LOG"; fi
         ;;
       uninstall)

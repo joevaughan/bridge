@@ -62,19 +62,13 @@ are on. The rest is pasted as it is.
 ```
 H=pyra
 mkdir -p ~/.config/bridge-agent
-(umask 077; cat > ~/.config/bridge-agent/config.json <<EOF
-{
-  "url": "wss://bridge.8ty20.net",
-  "host": "$H",
-  "token_file": "~/.bridge-token",
-  "allow": { "transcripts": true, "terminals": true, "keys": true }
-}
-EOF
-)
-grep '"host"' ~/.config/bridge-agent/config.json
+(umask 077; printf '{"url":"wss://bridge.8ty20.net","host":"%s","token_file":"~/.bridge-token","allow":{"transcripts":true,"terminals":true,"keys":true}}\n' "$H" > ~/.config/bridge-agent/config.json)
+node dist/main.js check-config
 ```
 
-The last command shows the line that was written: check it names this host.
+The config is written on one line on purpose: pasted indentation can arrive
+as non-breaking spaces, which look right and are not valid JSON (this
+happened on feng). The last command must print `ok config … (host <this host>, …)`.
 
 - **File:** `~/.config/bridge-agent/config.json` on that host.
 - `"host"` must be exactly the name the hooks on that host use.
