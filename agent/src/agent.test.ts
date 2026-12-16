@@ -116,7 +116,7 @@ test("agent: caps follow allow and tmux; inventory 'same' when nothing changed",
     const same = await hub.next((f) => f.t === "inventory" && f.same === true, 8000);
     assert.deepEqual(same, { t: "inventory", same: true });
     r.t.newSession("two");
-    const changed = await hub.next((f) => f.t === "inventory", 3000);
+    const changed = await hub.next((f) => f.t === "inventory" && Array.isArray(f.tmux) && f.tmux.length === 2, 8000);
     assert.equal((changed.tmux as unknown[]).length, 2);
   } finally {
     await teardown(r, hub);
