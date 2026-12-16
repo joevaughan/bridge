@@ -1,6 +1,13 @@
-# syntax=docker/dockerfile:1
 # Build context is hub/. The UI lives in hub/ui (its own npm package).
-FROM node:26-slim AS build
+#
+# No "# syntax=" line on purpose: it would make every build fetch the
+# Dockerfile frontend from Docker Hub, and nothing here needs it.
+#
+# The base image is a build argument so CI can take the same official Node
+# image from a mirror: Docker Hub refuses anonymous pulls from shared CI
+# addresses when it is busy (HTTP 429), which failed a publish on 2026-12-16.
+ARG NODE_IMAGE=node:26-slim
+FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json .npmrc ./
 RUN npm ci
@@ -13,7 +20,7 @@ RUN npm ci
 COPY ui/ ./
 RUN npm run build
 
-FROM node:26-slim
+FROM ${NODE_IMAGE}
 ENV NODE_ENV=production PORT=8700 DATA_DIR=/data
 WORKDIR /app
 # The hub's one runtime dependency (yaml). .npmrc carries engine-strict.
