@@ -382,6 +382,15 @@ def mask(token) -> str:
     return "****" + token[-4:]
 
 
+# A bearer token inside a JSON string, escapes included.
+_BEARER_IN_JSON = re.compile(r'(Bearer )((?:\\.|[^"\\\s])+)')
+
+
+def mask_bearers(text: str) -> str:
+    """Mask every bearer token in a dry-run diff, so the token is never printed."""
+    return _BEARER_IN_JSON.sub(lambda m: m.group(1) + mask(m.group(2)), text)
+
+
 # --------------------------------------------------------------------------- commands
 
 def _commit(path: Path, old_text, new_text: str, dry_run: bool, out) -> int:
@@ -393,7 +402,7 @@ def _commit(path: Path, old_text, new_text: str, dry_run: bool, out) -> int:
         diff = difflib.unified_diff(
             (old_text or "").splitlines(keepends=True), new_text.splitlines(keepends=True),
             fromfile=str(path) + (" (missing)" if old_text is None else ""), tofile=str(path) + " (after)")
-        text = "".join(diff)
+        text = mask_bearers("".join(diff))
         out.write(text if text else "(no textual change)\n")
         out.write("\nDry run: nothing was written.\n")
         return 1

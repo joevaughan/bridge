@@ -48,7 +48,7 @@ class Base(unittest.TestCase):
 
     def write(self, obj):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(dumps(obj), encoding="utf-8")
+        self.path.write_bytes(dumps(obj).encode("utf-8"))  # LF on every OS, like the installer
 
     def backups(self):
         return sorted(self.path.parent.glob("settings.json.bridge-backup-*"))
@@ -348,6 +348,23 @@ class Safety(Base):
         self.assertIn('-  "hooks"', out)
         self.assertEqual(self.path.read_bytes(), installed)
         self.assertEqual(len(self.backups()), n)
+
+    def test_dry_run_never_prints_the_token(self):
+        code, out = self.install("--dry-run")
+        self.assertNotIn("tok-ABCD1234", out)
+        self.assertIn('"Bearer ****1234"', out)
+        self.install()
+        code, out = run("uninstall", "--dry-run", "--settings", str(self.path))
+        self.assertNotIn("tok-ABCD1234", out)
+        self.assertIn('"Bearer ****1234"', out)
+        # reinstall with a new token: neither the old nor the new one is printed
+        code, out = self.install("--dry-run", token="new-WXYZ5678")
+        self.assertNotIn("tok-ABCD1234", out)
+        self.assertNotIn("new-WXYZ5678", out)
+        self.assertIn("****5678", out)
+
+    def test_mask_bearers_handles_json_escapes(self):
+        self.assertEqual(bh.mask_bearers(r'"Bearer ab\"cdefgh9"'), '"Bearer ****fgh9"')
 
     def test_no_temp_files_left(self):
         self.install()
