@@ -10,9 +10,12 @@ Every step says which system it happens on.
 ## Before you start (once)
 
 1. **Merged and deployed.** The `joevaughan/bridge` pull request for increment
-   1.3 is merged, and in Arcane (`https://arcane.8ty20.net`, environment
-   **fawkes**, project **bridge**) the container's "Up" time has restarted
-   since the merge. If it has not, redeploy the project.
+   1.3 is merged **and its image has finished building** (GitHub →
+   `joevaughan/bridge` → Actions → "hub image": the run for the merge is
+   green; it takes about two minutes). Only then, in Arcane
+   (`https://arcane.8ty20.net`, environment **fawkes**, project **bridge**):
+   pull the image and redeploy. Check the container's image was created after
+   the merge. A redeploy during those two minutes restarts the old version.
 2. **Sign-in is on.** A private window on
    `https://bridge.8ty20.net/api/sessions` shows `"error":"unauthorized"`.
    Terminals and transcripts do not exist on a hub without sign-in.
@@ -25,8 +28,7 @@ Every step says which system it happens on.
 
 ## Per host: pyra, fawkes (Linux) and feng (macOS)
 
-All of these are typed in a shell **on that host**. Replace `HOSTNAME` with
-`pyra`, `fawkes` or `feng`.
+All of these are typed in a shell **on that host**.
 
 ### 1. Get the code and build
 
@@ -54,18 +56,25 @@ and send me the output.
 
 ### 3. Write the config
 
+First line: set the name to `pyra`, `fawkes` or `feng`, whichever host you
+are on. The rest is pasted as it is.
+
 ```
+H=pyra
 mkdir -p ~/.config/bridge-agent
-(umask 077; cat > ~/.config/bridge-agent/config.json <<'EOF'
+(umask 077; cat > ~/.config/bridge-agent/config.json <<EOF
 {
   "url": "wss://bridge.8ty20.net",
-  "host": "HOSTNAME",
+  "host": "$H",
   "token_file": "~/.bridge-token",
   "allow": { "transcripts": true, "terminals": true, "keys": true }
 }
 EOF
 )
+grep '"host"' ~/.config/bridge-agent/config.json
 ```
+
+The last command shows the line that was written: check it names this host.
 
 - **File:** `~/.config/bridge-agent/config.json` on that host.
 - `"host"` must be exactly the name the hooks on that host use.
@@ -81,7 +90,8 @@ reachable through `wss://bridge.8ty20.net` and accepts this host's token.
 
 | If it says | Then |
 | --- | --- |
-| `hub …: token refused (HTTP 401)` or `(HTTP 403)` | The token in `~/.bridge-token` is not this host's entry in `BRIDGE_HOST_TOKENS`, or `"host"` in the config is not this host's name. |
+| `hub …: token refused (HTTP 401)` | The hub is still the version before 1.3 (see "Before you start", step 1), or the token in `~/.bridge-token` is not in `BRIDGE_HOST_TOKENS`. |
+| `hub …: token refused (HTTP 403)` | `"host"` in the config is not this host's name (the `ok config …` line shows what it is), or the token belongs to another host. |
 | `hub …: HTTP 400 on upgrade`, `HTTP 404 on upgrade` or another HTTP number | The proxy is not passing WebSockets (step 3 of "Before you start"), or the hub container is older than 1.3. |
 | `hub …:` followed by a connection error or a time-out | DNS or network from this host to `bridge.8ty20.net`. On **feng**, see the note below. |
 
