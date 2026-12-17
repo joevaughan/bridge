@@ -4,8 +4,13 @@
 Stdlib only; Python 3.9+; Linux, macOS and Windows.
 
     bridge_hooks.py install --host NAME --url URL (--token T | --token-file P) [--settings P] [--dry-run]
-    bridge_hooks.py uninstall [--settings P] [--dry-run]
-    bridge_hooks.py status [--settings P] [--url URL]
+                            [--decisions on|off] [--session-rules on|off] [--decide-url URL]
+                            [--decide-timeout SECONDS] [--config P]
+    bridge_hooks.py uninstall [--settings P] [--config P] [--dry-run]
+    bridge_hooks.py status [--settings P] [--config P] [--url URL]
+
+Decisions (docs/PHASE2.md 3.1): the decide hook, bridge_decide.py, is registered on
+PermissionRequest only while ~/.config/bridge/hooks.json says "decisions": true.
 
 Exit codes: 0 ok, 1 usage error, 2 refused (e.g. settings file is not valid JSON).
 """
@@ -38,6 +43,11 @@ POSTER_SRC = Path(__file__).resolve().with_name(POSTER_NAME)
 BRIDGE_DIR = "bridge"
 LOG_NAME = "post.log"
 PY_CHECK = "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"
+DECIDER_NAME = "bridge_decide.py"
+DECIDER_SRC = Path(__file__).resolve().with_name(DECIDER_NAME)
+DECIDE_LOG_NAME = "decide.log"
+DECIDE_EVENT = "PermissionRequest"
+DECIDE_MATCHER = ""
 # Seconds added to the POST timeout for the hook's own timeout: Python startup.
 STARTUP_HEADROOM = 3
 
@@ -392,7 +402,7 @@ def apply_uninstall(data: dict):
         event_removed = 0
         for group in list(groups):
             handlers = group.get("hooks", [])
-            kept = [h for h in handlers if not is_ours(h)]
+            kept = [h for h in handlers if not (is_ours(h) or is_decide(h))]
             if len(kept) != len(handlers):
                 event_removed += len(handlers) - len(kept)
                 group["hooks"] = kept
@@ -420,6 +430,193 @@ def find_ours(data: dict):
                     if is_ours(h):
                         yield event, h
 
+
+# --------------------------------------------------------------------------- decide hook (2.1)
+
+def _load_decider():
+    """bridge_decide.py from this checkout: its config rules are the installer's rules."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bridge_decide", str(DECIDER_SRC))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def default_config_path() -> Path:
+    return Path.home() / ".config" / "bridge" / "hooks.json"
+
+
+def resolve_config_path(arg):
+    return Path(os.path.expanduser(arg)) if arg else default_config_path()
+
+
+def _decide_index(handler: dict):
+    args = handler.get("args")
+    if isinstance(args, list):
+        for i, a in enumerate(args[:3]):
+            if isinstance(a, str) and re.split(r"[\\/]", a)[-1] == DECIDER_NAME:
+                return i
+    return None
+
+
+def is_decide(handler) -> bool:
+    """The decide hook: a command handler running bridge_decide.py with --host."""
+    if not isinstance(handler, dict) or handler.get("type") != "command":
+        return False
+    return _decide_index(handler) is not None and _arg(handler, "--host") is not None
+
+
+def find_decide(data: dict):
+    """Yield (event, group, handler) for every decide hook."""
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                for h in group["hooks"]:
+                    if is_decide(h):
+                        yield event, group, h
+
+
+def build_decide_handler(host: str, token, timeout: int, config: Path, token_file=None, python=None,
+                         decider=None) -> dict:
+    exe, prefix = python or (sys.executable, [])
+    args = list(prefix) + [str(decider or DECIDER_SRC), "--host", host]
+    args += ["--token-file", token_file] if token_file else ["--token", token]
+    args += ["--config", str(config)]
+    return {"type": "command", "command": exe, "args": args, "timeout": timeout}
+
+
+def apply_decide(data: dict, handler) -> int:
+    """Put `handler` (or nothing, when None) as the only decide hook, on PermissionRequest.
+
+    Replaced in place when one exists, so a second install is byte-identical.
+    Returns the number of decide handlers removed (not counting one replaced)."""
+    _check_shapes(data)
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        if handler is None:
+            return 0
+        hooks = data["hooks"] = {}
+    placed, removed = False, 0
+    for event in list(hooks.keys()):
+        groups = hooks[event]
+        touched = False
+        for group in list(groups):
+            handlers = group.get("hooks", [])
+            kept = []
+            for h in handlers:
+                if not is_decide(h):
+                    kept.append(h)
+                elif handler is not None and event == DECIDE_EVENT and not placed:
+                    kept.append(handler)
+                    placed = True
+                    if len(handlers) == 1 and group.get("matcher") != DECIDE_MATCHER:
+                        items = [(k, v) for k, v in group.items() if k != "matcher"]
+                        group.clear()
+                        group["matcher"] = DECIDE_MATCHER
+                        group.update(items)
+                else:
+                    removed += 1
+            if kept != handlers:
+                touched = True
+                group["hooks"] = kept
+                if not kept:
+                    groups.remove(group)
+        if touched and not groups:
+            del hooks[event]
+    if handler is not None and not placed:
+        hooks.setdefault(DECIDE_EVENT, []).append({"matcher": DECIDE_MATCHER, "hooks": [handler]})
+    if not hooks and handler is None and removed:
+        del data["hooks"]
+    return removed
+
+
+def read_decide_config(path: Path, decider):
+    """(cfg or None, text or None, problem or None). A missing file is (None, None, None)."""
+    if not path.exists():
+        return None, None, None
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, None, "cannot read %s: %s" % (path, exc)
+    try:
+        return decider.parse_config(raw), raw.decode("utf-8", "replace"), None
+    except Exception as exc:  # noqa: BLE001
+        return None, raw.decode("utf-8", "replace"), "%s is invalid (%s), so decisions are off" % (path, exc)
+
+
+def dump_decide_config(cfg: dict) -> str:
+    out = {"decisions": cfg["decisions"], "session_rules": cfg["session_rules"]}
+    if cfg.get("decide_url"):
+        out["decide_url"] = cfg["decide_url"]
+    out["decide_timeout_s"] = cfg["decide_timeout_s"]
+    return json.dumps(out, indent=2) + "\n"
+
+
+def write_private(path: Path, text: str) -> Path:
+    """Atomic write with mode 600, in a directory created 700 (POSIX)."""
+    real = Path(os.path.realpath(str(path)))
+    if not real.parent.exists():
+        real.parent.parent.mkdir(parents=True, exist_ok=True)
+        real.parent.mkdir(mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=real.name + ".", suffix=".tmp", dir=str(real.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, str(real))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return real
+
+
+def plan_decide_config(args, decider):
+    """Work out the decide config this install leaves behind.
+
+    Returns (path, effective cfg or None, old_text, new_text or None, warning or None).
+    new_text is None when the file is not to be written."""
+    path = resolve_config_path(getattr(args, "config", None))
+    given = any(getattr(args, k, None) is not None for k in ("decisions", "session_rules", "decide_url", "decide_timeout"))
+    cfg, old_text, problem = read_decide_config(path, decider)
+    if problem and given:
+        raise Refused(problem + ". Nothing was changed; fix or remove that file first.")
+    if problem:
+        return path, None, old_text, None, problem
+    if args.decide_url is not None:
+        try:
+            url = decider.validate_decide_url(args.decide_url)
+        except ValueError as exc:
+            raise UsageError("--decide-url: %s, got %r" % (exc, args.decide_url))
+    if args.decide_timeout is not None and not decider.TIMEOUT_MIN <= args.decide_timeout <= decider.TIMEOUT_MAX:
+        raise UsageError("--decide-timeout must be %d..%d seconds" % (decider.TIMEOUT_MIN, decider.TIMEOUT_MAX))
+    if cfg is None and not given:
+        return path, None, None, None, None  # first install, nothing asked: off, and no file
+    new = dict(cfg or {"decisions": False, "session_rules": False, "decide_url": None,
+                       "decide_timeout_s": decider.TIMEOUT_DEFAULT})
+    if args.decisions is not None:
+        new["decisions"] = args.decisions == "on"
+    if args.session_rules is not None:
+        new["session_rules"] = args.session_rules == "on"
+    if args.decide_url is not None:
+        new["decide_url"] = url
+    if args.decide_timeout is not None:
+        new["decide_timeout_s"] = args.decide_timeout
+    if new["decisions"] and not new.get("decide_url"):
+        raise UsageError("--decisions on needs a decide URL: pass --decide-url https://... "
+                         "(http:// only for localhost or 127.0.0.1)")
+    text = dump_decide_config(new)
+    return path, new, old_text, text, None
 
 # --------------------------------------------------------------------------- validation
 
@@ -483,7 +680,9 @@ def _commit(path: Path, old_text, new_text: str, dry_run: bool, out, secrets=())
 
 
 def _old_tokens(data: dict):
-    return {handler_token(h) for _, h in find_ours(data)} - {None}
+    tokens = {handler_token(h) for _, h in find_ours(data)}
+    tokens |= {_arg(h, "--token") for _, _, h in find_decide(data)}
+    return tokens - {None}
 
 
 def bridge_dir(settings_path: Path) -> Path:
@@ -533,12 +732,12 @@ def choose_python(explicit=None):
     raise UsageError("no working Python 3.9+ found to run the hooks; pass --python")
 
 
-def _install_poster(dest: Path, dry_run: bool, out) -> None:
-    src = POSTER_SRC.read_bytes()
+def _install_poster(dest: Path, dry_run: bool, out, src_path: Path = POSTER_SRC) -> None:
+    src = src_path.read_bytes()
     if dest.is_file() and dest.read_bytes() == src:
         return
     if dry_run:
-        out.write("Would copy %s to %s\n" % (POSTER_NAME, dest))
+        out.write("Would copy %s to %s\n" % (src_path.name, dest))
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".tmp")
@@ -557,17 +756,43 @@ def cmd_install(args, out) -> int:
         except OSError as exc:
             raise UsageError("cannot read --token-file: %s" % exc)
     validate_token(token)
+    decider = _load_decider()
+    cfg_path, cfg, cfg_old, cfg_new, cfg_warning = plan_decide_config(args, decider)
     python = choose_python(args.python)
     path = resolve_settings_path(args.settings)
     poster = bridge_dir(path) / POSTER_NAME
+    decide_script = bridge_dir(path) / DECIDER_NAME
     data, old_text = read_settings(path)
     secrets = _old_tokens(data) | {token}
     apply_install(data, args.host, args.url, None if token_file else token, token_file=token_file,
                   python=python, poster=poster)
+    decisions_on = bool(cfg and cfg["decisions"])
+    decide_handler = None
+    if decisions_on:
+        decide_handler = build_decide_handler(args.host, None if token_file else token, cfg["decide_timeout_s"],
+                                              Path(os.path.abspath(str(cfg_path))), token_file=token_file,
+                                              python=python, decider=decide_script)
+    apply_decide(data, decide_handler)
     new_text = dump(data)
-    # The script goes in place before the settings that point at it.
+    if cfg_warning:
+        out.write("WARNING: %s. The decide hook is not registered.\n" % cfg_warning)
+    # The scripts and the config go in place before the settings that point at them.
     _install_poster(poster, args.dry_run, out)
+    if decisions_on:
+        _install_poster(decide_script, args.dry_run, out, DECIDER_SRC)
+    cfg_changed = cfg_new is not None and cfg_new != cfg_old
+    if cfg_changed:
+        if args.dry_run:
+            diff = difflib.unified_diff((cfg_old or "").splitlines(keepends=True), cfg_new.splitlines(keepends=True),
+                                        fromfile=str(cfg_path) + (" (missing)" if cfg_old is None else ""),
+                                        tofile=str(cfg_path) + " (after)")
+            out.write("".join(diff))
+        else:
+            write_private(cfg_path, cfg_new)
     if _commit(path, old_text, new_text, args.dry_run, out, secrets):
+        if cfg_changed and not args.dry_run:
+            out.write("Decisions config written: %s\n" % cfg_path)
+            _describe_decisions(cfg, cfg_path, out)
         return EXIT_OK
     real, backup = atomic_write(path, new_text)
     out.write("Bridge hooks installed for host '%s'.\n" % args.host)
@@ -578,14 +803,26 @@ def cmd_install(args, out) -> int:
     out.write("  token:   %s\n" % ("file " + token_file if token_file else mask(token)))
     if backup:
         out.write("  backup:  %s\n" % backup)
+    if cfg is not None or cfg_warning:
+        _describe_decisions(cfg, cfg_path, out)
     out.write("Running sessions pick the hooks up without a restart (they appear at their next event). Labels (%s) are\n"
               "read when a session starts: start labelled sessions with bridge-session.\n"
               "Failures are logged to %s; check with: status\n" % (LABEL_VAR, poster.with_name(LOG_NAME)))
     return EXIT_OK
 
 
+def _describe_decisions(cfg, cfg_path: Path, out) -> None:
+    if not cfg:
+        out.write("  decisions: off (%s)\n" % cfg_path)
+        return
+    out.write("  decisions: %s (%s)\n" % ("on" if cfg["decisions"] else "off", cfg_path))
+    if cfg["decisions"]:
+        out.write("  session rules: %s\n" % ("on" if cfg["session_rules"] else "off"))
+        out.write("  decide url: %s (hook time-out %d s)\n" % (cfg["decide_url"], cfg["decide_timeout_s"]))
+
+
 def _remove_bridge_dir(d: Path, dry_run: bool, out) -> None:
-    files = [d / POSTER_NAME, d / LOG_NAME]
+    files = [d / POSTER_NAME, d / LOG_NAME, d / DECIDER_NAME, d / DECIDE_LOG_NAME]
     present = [f for f in files if f.is_file()]
     if not present:
         return
@@ -608,9 +845,11 @@ def cmd_uninstall(args, out) -> int:
     data, old_text = read_settings(path)
     secrets = _old_tokens(data)
     removed = apply_uninstall(data)
+    cfg_path = resolve_config_path(getattr(args, "config", None))
     if not removed:
         _remove_bridge_dir(bridge_dir(path), args.dry_run, out)
         out.write("Nothing to do: no Bridge hooks found in %s.\n" % path)
+        _say_config_kept(cfg_path, out)
         return EXIT_OK
     new_text = dump(data)
     if _commit(path, old_text, new_text, args.dry_run, out, secrets):
@@ -621,7 +860,13 @@ def cmd_uninstall(args, out) -> int:
     out.write("Removed %d Bridge hook handler(s) from %s.\n" % (removed, real))
     if backup:
         out.write("  backup: %s\n" % backup)
+    _say_config_kept(cfg_path, out)
     return EXIT_OK
+
+
+def _say_config_kept(cfg_path: Path, out) -> None:
+    if cfg_path.exists():
+        out.write("Left %s in place (the decisions settings); delete it yourself if you no longer want it.\n" % cfg_path)
 
 
 def check_health(base: str, timeout: float = 2.0):
@@ -722,11 +967,43 @@ def cmd_status(args, out) -> int:
         out.write("hub %s: %s (%s)\n" % (base.rstrip("/") + "/healthz", "reachable" if ok else "unreachable", why))
     else:
         out.write("hub: not checked (no --url and nothing installed)\n")
+    _status_decisions(args, data, out)
     if ours and verdict is True:
         out.write("RESULT: OK. This host's events reach the hub.\n")
     elif ours and verdict is False:
         out.write("RESULT: PROBLEM. See the end-to-end and PROBLEM lines above.\n")
     return EXIT_OK
+
+
+def _status_decisions(args, data: dict, out) -> None:
+    """Lines about the decide hook. They never change the RESULT verdict."""
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    registered = [(e, g, h) for e, g, h in find_decide(data)]
+    cfg, _, problem = read_decide_config(cfg_path, _load_decider())
+    if problem:
+        out.write("decisions: off (%s)\n" % problem)
+    elif cfg is None:
+        out.write("decisions: off (no %s)\n" % cfg_path)
+    else:
+        out.write("decisions: %s (%s)\n" % ("on" if cfg["decisions"] else "off", cfg_path))
+        out.write("session rules: %s\n" % ("on" if cfg["session_rules"] else "off"))
+        out.write("decide url: %s\n" % (cfg["decide_url"] or "(none)"))
+    on = bool(cfg and cfg["decisions"])
+    if registered:
+        e, _, h = registered[0]
+        script = h["args"][_decide_index(h)]
+        out.write("decide hook: registered on %s (time-out %s s), runs %s\n" % (e, h.get("timeout"), script))
+        if not os.path.isfile(script):
+            out.write("  PROBLEM: script not found: %s; run install again.\n" % script)
+        if not on:
+            out.write("  NOTE: the decide hook is registered but decisions are off, so it does nothing; "
+                      "run install again to remove it.\n")
+    elif on:
+        out.write("decide hook: NOT registered although decisions are on; run install again.\n")
+    if on:
+        ok, why = check_health(cfg["decide_url"])
+        out.write("decide hub %s: %s (%s); the token is exercised on the first real request\n"
+                  % (cfg["decide_url"] + "/healthz", "reachable" if ok else "unreachable", why))
 
 
 def build_parser():
@@ -735,6 +1012,7 @@ def build_parser():
     sub.required = True
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--settings", help="settings file (default: ~/.claude/settings.json)")
+    common.add_argument("--config", help="decisions config (default: ~/.config/bridge/hooks.json)")
     i = sub.add_parser("install", parents=[common], help="add or update the Bridge hooks")
     i.add_argument("--host", required=True, help="host name, [a-z0-9-]{1,32}, e.g. pyra")
     i.add_argument("--url", required=True, help="hub base URL, e.g. http://fawkes.8ty20.net:8700")
@@ -742,6 +1020,13 @@ def build_parser():
     g.add_argument("--token", help="intake bearer token")
     g.add_argument("--token-file", help="file holding the token")
     i.add_argument("--python", help="Python 3 executable the hooks run (default: py -3 on Windows, /usr/bin/python3 elsewhere, else the one running this installer)")
+    i.add_argument("--decisions", choices=("on", "off"),
+                   help="let a person decide permission requests on the Bridge (default: keep what is configured; off on a first install)")
+    i.add_argument("--session-rules", choices=("on", "off"),
+                   help="allow 'always for this session' from the Bridge (default: keep; off on a first install)")
+    i.add_argument("--decide-url", help="hub URL for decisions: https://..., or http:// for localhost/127.0.0.1 only")
+    i.add_argument("--decide-timeout", type=int, metavar="SECONDS",
+                   help="how long the decide hook may wait, 60..86400 (default: keep; 43200 on a first install)")
     i.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")
     u = sub.add_parser("uninstall", parents=[common], help="remove the Bridge hooks")
     u.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")

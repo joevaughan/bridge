@@ -40,6 +40,10 @@ class Base(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
         self.path = self.dir / ".claude" / "settings.json"
+        # Never read or write this machine's real ~/.config/bridge/hooks.json.
+        orig = bh.default_config_path
+        bh.default_config_path = lambda: self.dir / ".config" / "bridge" / "hooks.json"
+        self.addCleanup(setattr, bh, "default_config_path", orig)
 
     def install(self, *extra, host="pyra", url=URL, token="tok-ABCD1234"):
         if "--python" not in extra:  # deterministic: never depends on which launchers this machine has

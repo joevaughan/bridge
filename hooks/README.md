@@ -12,7 +12,8 @@ hook's input JSON to the collector.
 | feng | macOS | `~/.claude/settings.json` | `~/.claude/bridge/` |
 
 What is in this directory: `bridge_hooks.py` (installer, Python 3.9+, stdlib only),
-`bridge_post.py` (the hook script the installer copies into place), `install.sh` / `install.ps1`
+`bridge_post.py` (the hook script the installer copies into place), `bridge_decide.py` (the decide
+hook, only used on a host that opted in to decisions; see *Decisions* below), `install.sh` / `install.ps1`
 (wrappers), `bridge-session` / `bridge-session.ps1` (label helpers), `example-settings.json`
 (generated output), `tests/`.
 
@@ -201,10 +202,106 @@ script exits 0 anyway. Hooks for one event run in parallel with each other.
 - The interactive workspace-trust dialog holds back hooks until it is accepted (Claude Code
   behaviour), so a session in an untrusted folder reports nothing until then.
 
+## Decisions: approve, deny and answer from the Bridge (Phase 2.1)
+
+With decisions on, a permission request or an agent's question raised on this host also appears
+as a card on the Bridge, and a signed-in person can answer it there with a click. Contract:
+`docs/PHASE2.md`, increment 2.1, sections 3.1 to 3.3.
+
+**How it works.** A second hook, `bridge_decide.py`, is registered on `PermissionRequest` (matcher
+`""`). Claude Code shows its own dialog in the terminal as usual; the hook runs beside it, sends the
+request to `<decide_url>/hooks/decide` with this host's token and waits (long polls of up to 50 s).
+When a person decides on the card, the hook checks the decision and prints the answer, and the
+terminal dialog closes by itself. When the request is answered at the terminal first, the hub sees
+the session move on and tells the hook, which exits.
+
+**Safety, in plain words.**
+
+- **The terminal always works.** If anything goes wrong (hub down, slow, refusing, an answer that
+  does not make sense, the request already answered, a time-out, a signal), the hook prints nothing
+  and exits 0, and the terminal dialog stays in charge. It never prints anything but one complete
+  answer, never a traceback, and always exits 0.
+- **What you approve is what runs.** The hook takes only three things from the hub: allow or deny
+  (with an optional reason), which of the "always" rules it offered was clicked (an index), and the
+  answers to a question. The command or file edit itself always comes from this host's own copy of
+  the request; the hub cannot change it. A decision carrying anything else that could change what
+  runs (`updatedInput`, `updatedPermissions`, `interrupt`) is thrown away whole.
+- **"Always for this session" is narrow.** Only with `--session-rules on`. Only a rule Claude Code
+  itself proposed for that request, and only an `allow` rule (`Bash(curl -s …)`, a whole tool such
+  as `Bash`) or an extra working folder. It is applied with destination `session`: it lives in that
+  session's memory, dies with it, and is never written to a settings file. A permission-mode change
+  (`setMode`, e.g. accept all edits) is never offered and never applied.
+- **Answers are checked.** One answer per question, keyed by the exact question text; an option's
+  label, several labels joined with `, ` for a multi-select question, or the person's own text (at
+  most 2000 characters, control characters removed).
+- **Encrypted only.** The decide URL must be `https://` (certificates are verified; `http://` only
+  for `localhost` / `127.0.0.1`). Redirects are never followed. Proxy variables are ignored, as for
+  the reporting hook.
+- **This host has the last word.** The setting lives in `~/.config/bridge/hooks.json` on this host
+  (`%USERPROFILE%\.config\bridge\hooks.json` on Windows), mode 600. The hub cannot turn it on.
+  The hook reads the file on every request, so `"decisions": false` takes effect at once. A file
+  with an unknown key or a wrong type counts as off.
+
+**Turn it on** (on the host itself, in the repo checkout's `hooks/` directory; same arguments as
+your normal install plus the new flags):
+
+```sh
+./install.sh install --host pyra --url http://fawkes.8ty20.net:8700 --token-file ~/.bridge-token \
+    --decisions on --decide-url https://bridge.8ty20.net --dry-run
+./install.sh install --host pyra --url http://fawkes.8ty20.net:8700 --token-file ~/.bridge-token \
+    --decisions on --decide-url https://bridge.8ty20.net
+./install.sh install ... --session-rules on        # also allow "always for this session"
+./install.sh status
+```
+
+On Windows (fyre), in PowerShell in `hooks\`:
+
+```powershell
+.\install.ps1 install --host fyre --url http://fawkes.8ty20.net:8700 --token-file $HOME\.bridge-token -Decisions on -DecideUrl https://bridge.8ty20.net
+```
+
+(`-Decisions`, `-SessionRules`, `-DecideUrl`, `-DecideTimeout` are the same as `--decisions`,
+`--session-rules`, `--decide-url`, `--decide-timeout`.) `--decide-timeout SECONDS` (60 to 86400,
+default 43200 = 12 hours) is how long Claude Code lets the hook wait; the dialog stays usable after
+it. Flags that are not given keep what `hooks.json` already says, so re-running `install` without
+them changes nothing. The first install with decisions writes `hooks.json` and copies
+`bridge_decide.py` next to `bridge_post.py`.
+
+**Turn it off:** `./install.sh install ... --decisions off` (removes the decide hook; the reporting
+hooks stay exactly as they were), or, for an immediate switch with no install, set
+`"decisions": false` in `~/.config/bridge/hooks.json`. `uninstall` removes every Bridge hook
+including the decide hook, and leaves `hooks.json` in place (it says so).
+
+**`status`** adds: `decisions: on|off`, `session rules: on|off`, `decide url: …`, whether the
+decide hook is registered, and `GET <decide url>/healthz` (reachable or not). It does not send a
+test request, because that would put a card on the screen; the token is exercised by the first
+real request (a wrong token shows in `decide.log` as `HTTP 401`). The `RESULT:` line is about the
+reporting hooks only.
+
+**The log**, `bridge/decide.log` next to the script, has one line per request: UTC time, tool name,
+outcome. It never contains the tool's input, answers, messages or the token. Kept under 64 KB.
+
+```
+2026-12-17T06:09:54Z Bash bridge-allowed
+2026-12-17T06:09:56Z Bash bridge-allowed-always
+2026-12-17T06:09:58Z Bash bridge-denied
+2026-12-17T06:10:00Z AskUserQuestion bridge-answered
+2026-12-17T06:10:02Z Bash gone: answered_elsewhere
+2026-12-17T06:10:03Z Bash no-decision: hub refused or unreachable (URLError)
+2026-12-17T06:11:40Z Bash no-decision: invalid decision (always is not an index this hook offered)
+2026-12-17T06:12:15Z Bash gone: SIGTERM
+2026-12-17T06:13:01Z Bash refused: decisions off
+```
+
+`gone: SIGTERM` is what a denial at the terminal or the hook's time-out looks like (the hook tells
+the hub, so the card clears). `refused: …` means the hook did not ask the hub at all (decisions off,
+`hooks.json` missing or invalid, request over 256 KB).
+
 ## What this does NOT do
 
-- It never answers, approves or denies a permission prompt, and never blocks anything: the script
-  prints nothing, always exits 0, and `onFailure` is never set.
+- The reporting hook never answers, approves or denies a permission prompt, and never blocks
+  anything: it prints nothing, always exits 0, and `onFailure` is never set. Only the decide hook
+  (below) can answer a prompt, and only on a host that opted in.
 - It does not change project settings, `~/.claude.json`, managed settings, or any file other than
   the settings file and its `bridge/` folder.
 - It does not label sessions by itself (use `bridge-session`) and does not start the hub.
@@ -214,9 +311,12 @@ script exits 0 anyway. Hooks for one event run in parallel with each other.
 
 ```sh
 cd hooks
-python3 -m unittest discover -s tests -v      # installer and hook script, 53 tests
+python3 -m unittest discover -s tests -v      # installer, reporting hook and decide hook, 126 tests
 bash tests/test_bridge_session.sh             # bridge-session against a real tmux + fake claude
 ```
 
 The hook-script tests run the generated handler the way Claude Code does (`command` + `args`, JSON
-on stdin) against a local fake hub.
+on stdin) against a local fake hub. The decide hook's tests (`test_bridge_decide.py`) use
+`tests/fake_hub.py`, which answers with any scripted sequence and records what it received; they
+include a hostile hub (altered input, extra permissions, bad indexes, redirects, malformed answers)
+and real processes signalled while they wait.
