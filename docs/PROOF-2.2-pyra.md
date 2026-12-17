@@ -75,7 +75,7 @@ For each: what you did, what happened, and the matching lines of
 
 If a check cannot be run as written, say why and what you did instead.
 
-## Results
+## Writing up
 
 Append a `## Results` section to this file with: versions, the six checks,
 anything surprising, and your opinion on whether the wording of the tool
@@ -198,3 +198,17 @@ Yes, on this evidence.
   moments; that needs a longer, real task and was out of scope.
 - One small thing: in check 1 Claude invented sensible but bland titles ("Test
   report: ..."); fine.
+
+### After the proof (17 December 2026)
+
+- **Check 5's log gap is fixed.** The server now treats SIGTERM, SIGHUP and SIGINT
+  like the end of its input: it tells the hub each waiting question is gone
+  (`ask gone: signal` in `mcp.log`) and exits. Tested for SIGTERM and SIGHUP.
+  Which signal Claude Code sends on "Exit and stop tasks" was not measured; if
+  it is one that cannot be caught, nothing changes, and the card still clears
+  as it did in the proof: the hub ends a question on the session's
+  `SessionEnd`, and failing that after 90 s without a poll. Windows cannot
+  catch a terminate, so fyre relies on those two.
+- Not proven, and accepted: "Move to background and exit" with a question
+  waiting; Claude reporting unprompted at sensible moments on a real task
+  (that will show in daily use, and the wording can be tuned then).
