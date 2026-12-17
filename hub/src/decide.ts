@@ -477,9 +477,14 @@ export class Decisions {
         if (sameAgent || sessionWide) this.drop(r);
         continue;
       }
+      // A new prompt does NOT end a pending request: Claude Code lets a message be typed and
+      // queued while its dialog is still open, and submits it then (seen on pyra, 17 Dec 2026:
+      // the card vanished nine seconds before the dialog was answered). Every way a request
+      // really ends at the terminal is covered without it: an approval or an answer by the
+      // tool's PostToolUse, a denial or Esc by the hook's own "gone", anything else by the
+      // 20 s without a poll.
       let reason: GoneReason | null = null;
       if (event === 'SessionEnd') reason = 'session_ended';
-      else if (event === 'UserPromptSubmit') reason = 'answered_elsewhere';
       else if (sameAgent) {
         if ((event === 'PostToolUse' || event === 'PostToolUseFailure') && toolName === r.r.tool_name) reason = 'answered_elsewhere';
         else if (event === 'PermissionDenied' || event === 'Stop' || event === 'SubagentStop') reason = 'answered_elsewhere';

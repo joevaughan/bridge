@@ -361,13 +361,26 @@ export function Decide({ req, host, gone }: { req: DecisionRequest; host: string
               {req.suggestions.map((g) => (
                 <button key={g.index} type="button" class="dz-btn always" data-decide="always" data-index={g.index} onClick={() => send(alwaysBody(req, g.index))}>
                   <InfIcon />
-                  <span class="dz-alwaystext">
-                    Always allow{' '}
-                    <code>
-                      <Exact text={g.text} />
-                    </code>{' '}
-                    {g.kind === 'directory' ? '(this folder) ' : ''}for this session
-                  </span>
+                  {/* A folder is not a blanket grant: Claude Code adds it as a working folder, which
+                      stops prompts for its file tools there but, as measured on pyra, not for shell
+                      redirects into it. So the button says what it does, not "always allow". */}
+                  {g.kind === 'directory' ? (
+                    <span class="dz-alwaystext">
+                      Allow, and add{' '}
+                      <code>
+                        <Exact text={g.text} />
+                      </code>{' '}
+                      as a working folder for this session
+                    </span>
+                  ) : (
+                    <span class="dz-alwaystext">
+                      Always allow{' '}
+                      <code>
+                        <Exact text={g.text} />
+                      </code>{' '}
+                      for this session
+                    </span>
+                  )}
                 </button>
               ))}
             </div>

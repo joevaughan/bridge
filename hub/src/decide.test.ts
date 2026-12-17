@@ -559,7 +559,9 @@ test('ending: events of the same agent context end the request; other agent cont
       { name: 'Stop from the main agent, request from a subagent', agent: 'sub-1', ev: ['Stop', {}], ends: false },
       { name: 'PermissionRequest event (the reporting hook, same request)', agent: null, ev: ['PermissionRequest', { tool_name: 'Bash' }], ends: false },
       { name: 'Notification', agent: null, ev: ['Notification', { notification_type: 'permission_prompt', message: 'x' }], ends: false },
-      { name: 'UserPromptSubmit (session-wide)', agent: 'sub-1', ev: ['UserPromptSubmit', { prompt: 'x' }], ends: true, reason: 'answered_elsewhere' },
+      // A message typed while the dialog is open is queued and submitted: the request is still waiting.
+      { name: 'UserPromptSubmit while the dialog is open (main agent)', agent: null, ev: ['UserPromptSubmit', { prompt: 'x' }], ends: false },
+      { name: 'UserPromptSubmit while a subagent waits', agent: 'sub-1', ev: ['UserPromptSubmit', { prompt: 'x' }], ends: false },
       { name: 'SessionEnd', agent: 'sub-1', ev: ['SessionEnd', {}], ends: true, reason: 'session_ended' },
       { name: 'same event for another session', agent: null, ev: ['__other', {}], ends: false },
     ];
