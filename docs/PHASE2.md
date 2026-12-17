@@ -230,10 +230,13 @@ All of this exists only in sign-in mode. Otherwise `/hooks/decide` answers
 - **A pending request ends as `gone`** when: the reporting hook delivers a
   later event for that session and agent that shows it is over
   (`PostToolUse` or `PostToolUseFailure` for the same tool,
-  `PermissionDenied`, `Stop`, `SubagentStop` for that agent,
-  `UserPromptSubmit`, `SessionEnd`), reason `answered_elsewhere` or
-  `session_ended`; the hook says so (`…/gone`), reason `answered_elsewhere`;
-  no poll arrives for 20 s, reason `hook_gone`; or the hub shuts down.
+  `PermissionDenied`, `Stop`, `SubagentStop` for that agent, `SessionEnd`),
+  reason `answered_elsewhere` or `session_ended`; the hook says so
+  (`…/gone`), reason `answered_elsewhere`; no poll arrives for 20 s, reason
+  `hook_gone`; or the hub shuts down.
+  **A new prompt (`UserPromptSubmit`) does not end it:** Claude Code lets a
+  message be typed and queued while a dialog is open, and the proof on pyra
+  showed a card vanishing nine seconds before its dialog was answered.
 - **A decision** is stored on the request and handed to the next poll (or
   the one being held). Once handed over the request is `delivered` and is
   dropped when the session's next event arrives, or after 30 s.
