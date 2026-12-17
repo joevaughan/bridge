@@ -1,0 +1,7 @@
+{
+  "state": "idle",
+  "mode": "default",
+  "inputEmpty": false,
+  "inputText": "first line\nsecond line",
+  "_source": "RECONSTRUCTED from the lines quoted in docs/SPIKE-2.3.md (B2); not a real capture"
+}

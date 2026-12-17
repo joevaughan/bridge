@@ -86,6 +86,47 @@ attached by its id; tmux is always spawned with an argv array, never a shell.
   asked for while in keys mode. Input is sent with `send-keys -H`, at most
   4096 bytes per frame. Releasing the keys restores both flags.
 
+## Starting and steering sessions (2.3)
+
+Off unless the host's config sets `allow.launch` / `allow.steer` (see
+`docs/RUNBOOK-agent.md`). The operations are `req` frames on the agent
+socket: `session.launch`, `launch.trust`, `fs.dirs`, `session.prompt`,
+`session.interrupt`, `session.end`, `session.mode` (`docs/PHASE2.md`
+section 14). The rules this code holds:
+
+- **It reads before every key.** `src/tmux/classify.ts` classifies the pane
+  from `capture-pane -p -e` (anchored on the bottom of the screen; strict;
+  `unknown` refuses). Text is sent as a bracketed paste from a uniquely named
+  buffer loaded on stdin, never as raw keys; Enter is its own call after a
+  re-read.
+- **Exact tmux targets only** (`%N`, `$N`, `=name`): every tmux call goes
+  through `runTmux`, which refuses anything else (tmux matches bare names
+  by prefix). No shell anywhere; `new-session` execs `claude` directly, and
+  the folder given to `-c` has `#` doubled (tmux expands formats there).
+- **It kills only its own sessions**: those with the session option
+  `@bridge-launch`.
+
+**Pane fixtures.** `src/tmux/fixtures/<name>.txt` is a `capture-pane -p -e`
+dump; `<name>.json` says what it must classify as (`state`, and any of
+`mode`, `inputEmpty`, `inputText`, `pointer`, `stops`, `queued`). The
+existing ones are reconstructed from `docs/SPIKE-2.3.md`. To add a real one:
+
+```sh
+tmux capture-pane -p -e -t %N > src/tmux/fixtures/real-idle-pyra.txt
+echo '{"state":"idle","mode":"default","inputEmpty":true}' > src/tmux/fixtures/real-idle-pyra.json
+npm test
+```
+
+**The proof tool.** `scripts/steer-proof.mjs` (after `npm ci && npm run build`)
+runs these operations directly against the default tmux server, with no hub
+or daemon, and saves real captures as `real-<name>` fixtures (`"verified":
+false` until someone checks them and sets it to true). Usage is in its header.
+It needs `--i-am-testing`, because it sends keys to real sessions.
+
+**Providers.** `TerminalProvider.sessions` (a `SessionOps`) is optional; a
+provider without it never gets the `launch`/`steer` caps and those ops answer
+`not_allowed`. `TmuxProvider` has it.
+
 ## The library (for embedders such as agent-shell)
 
 The same package is also a library: `require("bridge-agent")` gives
@@ -238,6 +279,9 @@ repository's tests.
 `npm test` builds and runs unit tests plus integration tests against real
 tmux, each on a private server (`tmux -L <unique> -f /dev/null`) that is
 killed afterwards. They are skipped with a message when tmux is missing.
+The 2.3 tests drive a stand-in for Claude Code (`src/testkit-standin.ts`)
+that draws each pane state, enables bracketed paste and records every byte
+it receives; refusals are checked to have sent it zero bytes.
 
 Files named `*.lib.test.ts` are the **library subset**: no tmux, no POSIX
 tools, safe on Windows and on Node 22/24. After a build with Node 26, run

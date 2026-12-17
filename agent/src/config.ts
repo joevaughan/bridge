@@ -6,6 +6,28 @@ export interface Allow {
   transcripts: boolean;
   terminals: boolean;
   keys: boolean;
+  /** 2.3: start sessions from the Bridge. Default false. */
+  launch?: boolean;
+  /** 2.3: prompt, interrupt, end, change mode. Default false. */
+  steer?: boolean;
+}
+
+/** The modes the Bridge may ever start or set (section 13.1). */
+export const STEERABLE_MODES = ["default", "acceptEdits", "plan", "auto"] as const;
+export type SteerMode = (typeof STEERABLE_MODES)[number];
+
+export interface LaunchConfig {
+  /** Absolute, ~ expanded. A launch folder's real path must be one of these or inside one. */
+  roots: string[];
+  modes: SteerMode[];
+  /** Sessions started by the Bridge and still alive. */
+  max: number;
+  /** The Claude Code binary: a name looked up on PATH, or an absolute path. */
+  claude: string;
+}
+
+export interface SteerConfig {
+  modes: SteerMode[];
 }
 
 export interface Config {
@@ -13,6 +35,13 @@ export interface Config {
   host: string;
   tokenFile: string; // absolute, ~ expanded
   allow: Allow;
+  /** Absent means the defaults (config objects built in code, e.g. by 1.x tests). */
+  launch?: LaunchConfig;
+  steer?: SteerConfig;
+}
+
+export function defaultLaunchConfig(): LaunchConfig {
+  return { roots: ["/"], modes: [...STEERABLE_MODES], max: 8, claude: "claude" };
 }
 
 export class ConfigError extends Error {}
@@ -27,8 +56,66 @@ export function expandHome(p: string, platform: string = process.platform): stri
   return p;
 }
 
-const TOP_KEYS = new Set(["url", "host", "token_file", "allow"]);
-const ALLOW_KEYS = new Set(["transcripts", "terminals", "keys"]);
+const TOP_KEYS = new Set(["url", "host", "token_file", "allow", "launch", "steer"]);
+const ALLOW_KEYS = new Set(["transcripts", "terminals", "keys", "launch", "steer"]);
+const LAUNCH_KEYS = new Set(["roots", "modes", "max", "claude"]);
+const STEER_KEYS = new Set(["modes"]);
+
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** `launch.modes` / `steer.modes`: a non-empty list of the four steerable modes. */
+export function parseModes(v: unknown, where: string): SteerMode[] {
+  if (!Array.isArray(v) || v.length === 0) throw new ConfigError(`${where} must be a non-empty list of modes`);
+  const out: SteerMode[] = [];
+  for (const m of v) {
+    if (m === "bypassPermissions" || m === "dontAsk")
+      throw new ConfigError(
+        `${where}: "${m}" is never allowed from the Bridge: it lets Claude Code act without asking anyone, so it can only be chosen by hand at the terminal. Allowed: ${STEERABLE_MODES.join(", ")}`,
+      );
+    if (typeof m !== "string" || !(STEERABLE_MODES as readonly string[]).includes(m))
+      throw new ConfigError(`${where}: ${JSON.stringify(m)} is not a mode the Bridge can use (allowed: ${STEERABLE_MODES.join(", ")})`);
+    if (!out.includes(m as SteerMode)) out.push(m as SteerMode);
+  }
+  return out;
+}
+
+function parseLaunch(v: unknown): LaunchConfig {
+  const c = defaultLaunchConfig();
+  if (v === undefined) return c;
+  if (!isObj(v)) throw new ConfigError("launch must be an object");
+  for (const k of Object.keys(v)) if (!LAUNCH_KEYS.has(k)) throw new ConfigError(`unknown launch key "${k}"`);
+  if (v.roots !== undefined) {
+    if (!Array.isArray(v.roots) || v.roots.length === 0) throw new ConfigError("launch.roots must be a non-empty list of absolute folders");
+    c.roots = v.roots.map((r, i) => {
+      if (typeof r !== "string" || r === "" || r.includes("\0")) throw new ConfigError(`launch.roots[${i}] must be a folder path`);
+      const p = expandHome(r);
+      if (!path.isAbsolute(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) is not absolute; write it starting with / (or ~/)`);
+      return path.resolve(p);
+    });
+  }
+  if (v.modes !== undefined) c.modes = parseModes(v.modes, "launch.modes");
+  if (v.max !== undefined) {
+    if (typeof v.max !== "number" || !Number.isInteger(v.max) || v.max < 1 || v.max > 64) throw new ConfigError("launch.max must be a whole number from 1 to 64");
+    c.max = v.max;
+  }
+  if (v.claude !== undefined) {
+    const b = v.claude;
+    if (typeof b !== "string" || b === "" || /[\x00-\x1f;]/.test(b)) throw new ConfigError("launch.claude must be a command name or an absolute path (no control characters or ;)");
+    const p = b.includes("/") ? expandHome(b) : b;
+    if (p.includes("/") && !path.isAbsolute(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or an absolute path");
+    c.claude = p;
+  }
+  return c;
+}
+
+function parseSteer(v: unknown): SteerConfig {
+  const c: SteerConfig = { modes: [...STEERABLE_MODES] };
+  if (v === undefined) return c;
+  if (!isObj(v)) throw new ConfigError("steer must be an object");
+  for (const k of Object.keys(v)) if (!STEER_KEYS.has(k)) throw new ConfigError(`unknown steer key "${k}"`);
+  if (v.modes !== undefined) c.modes = parseModes(v.modes, "steer.modes");
+  return c;
+}
 export const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 /** Section 11.1: wss://, or ws:// to localhost / 127.0.0.1 only. */
@@ -77,6 +164,7 @@ export function parseConfig(text: string): Config {
   }
   tokenFile = expandHome(tokenFile);
   if (!path.isAbsolute(tokenFile)) throw new ConfigError("token_file must be an absolute path or start with ~/");
+  // launch and steer appear only when written; absent means false wherever they are used.
   const allow: Allow = { transcripts: true, terminals: true, keys: true };
   if (o.allow !== undefined) {
     if (!o.allow || typeof o.allow !== "object" || Array.isArray(o.allow)) throw new ConfigError("allow must be an object");
@@ -88,7 +176,9 @@ export function parseConfig(text: string): Config {
       allow[k as keyof Allow] = a[k] as boolean;
     }
   }
-  return { url, host: o.host, tokenFile, allow };
+  const launch = parseLaunch(o.launch);
+  const steer = parseSteer(o.steer);
+  return { url, host: o.host, tokenFile, allow, launch, steer };
 }
 
 export function loadConfig(file: string): Config {

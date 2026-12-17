@@ -1,0 +1,40 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;174m╭───────────────────────────────────────────────────╮[39m
+[38;5;174m│[39m [1m✻ Welcome to Claude Code![22m                          [38;5;174m│[39m
+[38;5;174m│[39m   cwd: /home/joe/src/bridge                        [38;5;174m│[39m
+[38;5;174m╰───────────────────────────────────────────────────╯[39m
+
+[38;5;246m> [39mReply with the single word READY
+
+⏺ READY
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+ Bash command
+
+   date > /tmp/bridge-spike23/b9.txt
+   Write the date to a file
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for date commands in /tmp/bridge-spike23
+   3. Yes, and switch to auto mode
+   4. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

@@ -7,6 +7,7 @@ import type { RawProc } from "./inventory";
 import { log } from "./log";
 import { TmuxProvider } from "./tmux/provider";
 import { tmuxSupported, type Tmux } from "./tmux/runner";
+import type { Timing } from "./tmux/sessions";
 import { hostVersions, type HostVersions } from "./versions";
 
 export { BACKOFF_S, MAX_FRAME, MAX_TERMINALS, SUBPROTOCOL, validTermId } from "./core";
@@ -23,6 +24,8 @@ export interface AgentOptions {
   pingMs?: number;
   /** extra ws client options (tests: e.g. a CA) */
   wsOptions?: WebSocket.ClientOptions;
+  /** 2.3 waits (tests shorten them). */
+  timing?: Partial<Timing>;
 }
 
 export class Agent {
@@ -30,7 +33,11 @@ export class Agent {
   readonly provider: TmuxProvider;
 
   constructor(opt: AgentOptions) {
-    this.provider = new TmuxProvider({ bin: opt.tmux.bin, args: opt.tmux.args });
+    this.provider = new TmuxProvider({
+      bin: opt.tmux.bin,
+      args: opt.tmux.args,
+      sessions: { launch: opt.config.launch, steer: opt.config.steer, procs: opt.procs, timing: opt.timing },
+    });
     const tmux = this.provider.tmux;
     this.core = new AgentCore({
       // Read at every connection attempt, as in 1.3.

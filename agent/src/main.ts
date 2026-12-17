@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Agent } from "./agent";
 import { ConfigError, defaultConfigPath, loadConfig, looseMode } from "./config";
-import { doctor } from "./doctor";
+import { configSummary, doctor } from "./doctor";
 import { log } from "./log";
 import { defaultTmux } from "./tmux/runner";
 import { defaultProjectsRoot } from "./transcript";
@@ -40,7 +40,7 @@ async function main(): Promise<number> {
     case "check-config":
       try {
         const c = loadConfig(a.config);
-        process.stdout.write(`ok      config ${a.config} (host ${c.host}, ${c.url})\n`);
+        process.stdout.write(`ok      config ${a.config} (${configSummary(c)})\n`);
         return 0;
       } catch (e) {
         process.stdout.write(`PROBLEM config: ${e instanceof ConfigError ? e.message : "cannot be read"}\n`);

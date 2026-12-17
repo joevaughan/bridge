@@ -42,8 +42,10 @@ class Post(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
 
-    def run_hook(self, handler, payload, label=None):
-        env = {k: v for k, v in os.environ.items() if k != bh.LABEL_VAR}
+    def run_hook(self, handler, payload, label=None, tmux=None):
+        # Never the runner's own tmux: an event must be byte-for-byte what the test sent unless asked.
+        env = {k: v for k, v in os.environ.items() if k not in (bh.LABEL_VAR, "TMUX", "TMUX_PANE")}
+        env.update(tmux or {})
         if label is not None:
             env[bh.LABEL_VAR] = label
         started = time.monotonic()
@@ -131,6 +133,48 @@ class Post(unittest.TestCase):
                               stdin=subprocess.DEVNULL)
         self.assertEqual(proc.returncode, 1)
         self.assertTrue(proc.stdout.startswith("failed: "))
+
+
+    def test_tmux_pane_and_socket_are_added_when_both_are_valid(self):
+        payload = json.dumps(EVENT, indent=1).encode("utf-8")
+        h, _ = self.installed(self.url)
+        proc, _ = self.run_hook(h, payload, tmux={"TMUX_PANE": "%12", "TMUX": "/tmp/tmux-1000/default,4242,0"})
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"", b""))
+        (_, _, body), = _Hub.received
+        self.assertEqual(json.loads(body), dict(EVENT, tmux_pane="%12", tmux_socket="/tmp/tmux-1000/default"))
+        self.assertTrue(body.startswith(payload.rstrip()[:-1]))  # what Claude Code sent is untouched
+
+    def test_no_valid_pair_sends_the_event_unchanged(self):
+        payload = json.dumps(EVENT).encode("utf-8") + b"\n"
+        h, _ = self.installed(self.url)
+        good_sock = "/tmp/tmux-1000/default,4242,0"
+        cases = [{}, {"TMUX_PANE": "%3"}, {"TMUX": good_sock},
+                 {"TMUX_PANE": "%", "TMUX": good_sock}, {"TMUX_PANE": "%12; rm", "TMUX": good_sock},
+                 {"TMUX_PANE": "12", "TMUX": good_sock}, {"TMUX_PANE": "%1234567", "TMUX": good_sock},
+                 {"TMUX_PANE": "%3", "TMUX": "tmux-1000/default,1,0"},          # relative
+                 {"TMUX_PANE": "%3", "TMUX": "/tmp/a\nb,1,0"},                   # newline
+                 {"TMUX_PANE": "%3", "TMUX": "/" + "s" * 255 + ",1,0"},          # 256 characters
+                 {"TMUX_PANE": "%3", "TMUX": "/tmp/tmux-1000/default"},          # no comma
+                 {"TMUX_PANE": "%3", "TMUX": ",1,0"}]
+        for env in cases:
+            _Hub.received = []
+            self.run_hook(h, payload, tmux=env)
+            (_, _, body), = _Hub.received
+            self.assertEqual(body, payload, env)
+
+    def test_splice_edge_cases(self):
+        sys.path.insert(0, str(bh.POSTER_SRC.parent))
+        import bridge_post as bp
+        env = {"TMUX_PANE": "%0", "TMUX": "/" + "s" * 254 + ",1,0"}
+        self.assertEqual(json.loads(bp.with_tmux(b"{}", env)), {"tmux_pane": "%0", "tmux_socket": "/" + "s" * 254})
+        self.assertEqual(json.loads(bp.with_tmux(b'{ "a" : [1] }\r\n', env))["a"], [1])
+        for body in (b"[1]", b"not json", b'{"tmux_pane":"%9"}', b"", b"\xff"):
+            self.assertEqual(bp.with_tmux(body, env), body)
+        windows = {"USERPROFILE": "C:\\Users\\joev.8TY20", "COMSPEC": "C:\\Windows\\system32\\cmd.exe"}
+        self.assertIsNone(bp.tmux_pair(windows))
+        self.assertEqual(bp.with_tmux(b'{"a":1}', windows), b'{"a":1}')
+        self.assertEqual(bp.tmux_pair({"TMUX_PANE": "%7", "TMUX": "/private/tmp/tmux-501/default,99,2"}),
+                         ("%7", "/private/tmp/tmux-501/default"))
 
 
 if __name__ == "__main__":

@@ -69,6 +69,13 @@ the installer. `--python PATH` overrides the choice.
 `X-Bridge-Host: <host>` and `X-Bridge-Label: $BRIDGE_LABEL` (empty when unset). It never prints
 anything and always exits 0, so it cannot block, change or add to what Claude Code does.
 
+**tmux pane (Phase 2.3).** When the session runs inside tmux, the script adds two fields to the
+event: `"tmux_pane"` (`TMUX_PANE`, e.g. `"%12"`) and `"tmux_socket"` (the tmux server's socket path,
+the part of `TMUX` before the first comma, e.g. `"/tmp/tmux-1000/default"`). That is all: the pane id
+and the socket path, so the Bridge can find the pane and steer the session in it. Both are sent or
+neither (a missing or malformed value sends neither), and outside tmux (and on Windows) the event is
+sent exactly as before.
+
 **Timeouts.** The POST times out after 1 s for `PostToolUse`, `PostToolUseFailure`, `SubagentStart`,
 `SubagentStop`, and 2 s for the rest; each hook's own `timeout` is 3 s more, for Python to start.
 The hooks are **synchronous on purpose**: the hub applies events in the order they arrive, and

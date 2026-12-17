@@ -1,4 +1,4 @@
-# Runbook: the host agent (Phase 1.3)
+# Runbook: the host agent (Phase 1.3, with 2.3 start and steer)
 
 The agent is a small background program on **pyra**, **feng** and **fawkes**.
 It dials out to the hub; nothing listens on the host. It gives the Bridge:
@@ -128,6 +128,76 @@ to try this on a Mac.
 A session that was **not** started inside tmux gets **Transcript** only:
 there is no terminal for the agent to attach to. Start sessions with
 `bridge-session` (see the host runbooks) to get both.
+
+## Starting and steering sessions (2.3, agent 0.3.0)
+
+Off until you turn it on, per host and per power. With both off the agent
+behaves exactly as before.
+
+### 1. Update the agent
+
+**On that host** (pyra, feng, fawkes), in a shell:
+
+```
+cd ~/src/bridge && git pull && cd agent && npm ci && npm run build
+```
+
+### 2. Turn the powers on
+
+- **Where:** `~/.config/bridge-agent/config.json` on that host.
+- **What:** in the `"allow"` object add `"launch":true` and/or `"steer":true`.
+  Optionally add, at the top level, `"launch":{…}` and `"steer":{…}`:
+
+```
+"launch": { "roots": ["/home/joe/src"], "modes": ["default","acceptEdits","plan","auto"], "max": 8, "claude": "claude" },
+"steer":  { "modes": ["default","acceptEdits","plan","auto"] }
+```
+
+  - `launch.roots`: the Bridge may start a session only in one of these
+    folders or below (default `["/"]`, any folder). Absolute paths, or `~/…`.
+  - `launch.modes` / `steer.modes`: the modes the Bridge may start or set.
+    `bypassPermissions` and `dontAsk` are refused: the config is rejected
+    with a message saying why.
+  - `launch.max`: how many Bridge-started sessions may be alive at once (1 to 64).
+  - `launch.claude`: the Claude Code command, a name looked up on `PATH` or
+    an absolute path.
+  - Write the file on one line, as in step 3 of the per-host part above.
+- **Check:** `node dist/main.js check-config` prints
+  `ok config … (host <host>, …; launch on, steer on)`.
+
+### 3. Self-test
+
+```
+node dist/main.js doctor --offline
+```
+
+With launch or steer on, doctor adds `launch/steer: tmux … has new-session -e`,
+`launch: claude binary …`, `launch: roots …` and `steer: modes …` lines.
+It never starts a Claude Code session.
+
+### 4. Restart the agent
+
+```
+./install.sh install
+```
+
+`https://bridge.8ty20.net/api/hosts` (signed in) then shows that host with
+`"can":{"launch":true,"steer":true}`.
+
+### Good to know (2.3)
+
+- **Steering needs the reporting hook** that sends the session's tmux pane
+  (section 15 of `docs/PHASE2.md`); a session started outside tmux cannot be
+  steered.
+- **The agent refuses rather than guesses.** It reads the session's screen
+  before every key. If a dialog is open, or the screen is not one it
+  recognises, it does nothing and the screen says why.
+- **It never kills a session you started by hand**, even with "force". A
+  session it started itself is marked in tmux (option `@bridge-launch`).
+- **A new folder asks "trust this folder?"** on the screen before anything
+  runs. Unanswered for 10 minutes, the session is closed.
+- To turn the powers off: set them to `false` (or remove them) in the same
+  file and run `./install.sh install`.
 
 ## What gets recorded
 

@@ -1,0 +1,40 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;174m╭───────────────────────────────────────────────────╮[39m
+[38;5;174m│[39m [1m✻ Welcome to Claude Code![22m                          [38;5;174m│[39m
+[38;5;174m│[39m   cwd: /home/joe/src/bridge                        [38;5;174m│[39m
+[38;5;174m╰───────────────────────────────────────────────────╯[39m
+
+[38;5;246m> [39mReply with the single word READY
+
+⏺ READY
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+ Background work is running
+
+ The following will stop when you exit:
+   shell · sleep 60
+
+ ❯ 1. Exit and stop tasks
+   2. Move to background and exit
+   3. Stay
+
+ enter to confirm · esc to cancel

@@ -1,0 +1,40 @@
+
+
+
+
+
+
+
+
+⏺ Here is docs/SPIKE-2.3.md:
+
+  #### Telling the states apart (B13)
+
+  - Permission dialog: Do you want to proceed? (or Do you want to create <file>?) with ❯ 1. Yes / 4. No,
+    and the footer tab to amend · ctrl+x r to report unwanted prompt · esc to cancel.
+  - Question dialog: ↑/↓ to navigate · enter to select · esc to cancel and a numbered list ending 3. Type something else.
+  - Trust dialog: Quick safety check: Is this a project you created or one you trust? and enter to confirm · esc to cancel.
+  - Bypass dialog: WARNING: Claude Code running in Bypass Permissions mode.
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   4. No
+ enter to confirm · esc to cancel
+ Background work is running
+ ←/→ to switch · esc to close
+ Restore the code and/or conversation to the point before…
+
+  ### Housekeeping
+
+  - All inner tmux sessions and processes were killed at the end: tmux ls reports no server and
+    no inner claude or sleep processes remain.
+  - Trust entry Claude Code added to ~/.claude.json: /tmp/bridge-spike23/trusted.
+  - Not tested: entering bypassPermissions, a foreground subagent, and the "Move to background and
+    exit" choice.
+
+[38;5;246m✻ Cogitated for 41s · done 14:02[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+❯ 
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+  ⏸ manual mode on · ? for shortcuts

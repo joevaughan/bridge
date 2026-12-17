@@ -1,13 +1,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import WebSocket from "ws";
-import { agentEndpoint, loadConfig, looseMode, readToken, type Config } from "./config";
+import { agentEndpoint, defaultLaunchConfig, loadConfig, looseMode, readToken, STEERABLE_MODES, type Config } from "./config";
+import { findExecutable } from "./tmux/sessions";
 import { takeInventory } from "./inventory";
-import { MIN_TMUX, runTmux, tmuxSupported, tmuxVersion, type Tmux } from "./tmux/runner";
+import { MIN_TMUX, runTmux, runTmuxSync, tmuxSupported, tmuxVersion, type Tmux } from "./tmux/runner";
 import { Terminal } from "./tmux/terminal";
 import { claudeVersion } from "./versions";
 import { AGENT_VERSION } from "./versions";
 import { SUBPROTOCOL } from "./agent";
+
+/** "host pyra, wss://…; launch off, steer off" */
+export function configSummary(c: Config): string {
+  return `host ${c.host}, ${c.url}; launch ${c.allow.launch ? "on" : "off"}, steer ${c.allow.steer ? "on" : "off"}`;
+}
 
 export const MIN_NODE = [26, 15, 0];
 
@@ -68,11 +74,7 @@ export async function terminalRoundTrip(tmux: Tmux): Promise<{ ok: boolean; deta
   const cleanup = () => {
     term?.close();
     // Synchronous best effort for signals; the awaited kill below is the normal path.
-    try {
-      require("node:child_process").execFileSync(tmux.bin, [...tmux.args, "kill-session", "-t", exact], { stdio: "ignore", timeout: 5000 });
-    } catch {
-      /* already gone */
-    }
+    runTmuxSync(tmux, ["kill-session", "-t", exact]);
   };
   const onSig = () => {
     cleanup();
@@ -197,7 +199,7 @@ export async function doctor(o: DoctorOptions): Promise<number> {
   let cfg: Config | null = null;
   try {
     cfg = loadConfig(o.configPath);
-    line(true, `config ${o.configPath} (host ${cfg.host}, ${cfg.url})`);
+    line(true, `config ${o.configPath} (${configSummary(cfg)})`);
   } catch (e) {
     line(false, `config: ${(e as Error).message}`);
   }
@@ -214,6 +216,26 @@ export async function doctor(o: DoctorOptions): Promise<number> {
       line(false, (e as Error).message);
     }
   } else line(false, "token file: not checked (no valid config)");
+
+  // 2.3: only when launch or steer is on. Nothing here starts a Claude Code session.
+  if (cfg && (cfg.allow.launch || cfg.allow.steer)) {
+    const eOk = tv !== null && tmuxSupported(tv);
+    line(eOk, eOk ? `launch/steer: tmux ${tv} has new-session -e and exact targets` : `launch/steer: need tmux >= 3.2 (new-session -e); found ${tv ?? "none"}`);
+    if (cfg.allow.launch) {
+      const lc = cfg.launch ?? defaultLaunchConfig();
+      const bin = findExecutable(lc.claude);
+      line(bin !== null, bin ? `launch: claude binary ${bin}` : `launch: claude binary "${lc.claude}" not found (launch.claude in the config, or PATH)`);
+      const missing = lc.roots.filter((r) => {
+        try {
+          return !fs.statSync(r).isDirectory();
+        } catch {
+          return true;
+        }
+      });
+      line(missing.length === 0, missing.length ? `launch: roots that are not folders: ${missing.join(", ")}` : `launch: roots ${lc.roots.join(", ")}; modes ${lc.modes.join(", ")}; at most ${lc.max} sessions`);
+    }
+    if (cfg.allow.steer) line(true, `steer: modes ${(cfg.steer?.modes ?? STEERABLE_MODES).join(", ")}`);
+  }
 
   if (!o.offline) {
     if (cfg && token) {

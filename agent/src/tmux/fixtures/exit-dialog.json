@@ -1,0 +1,9 @@
+{
+  "state": "exit_dialog",
+  "mode": null,
+  "stops": [
+    "shell · sleep 60"
+  ],
+  "pointer": "yes",
+  "_source": "RECONSTRUCTED from the lines quoted in docs/SPIKE-2.3.md (D2 (footer reconstructed)); not a real capture"
+}

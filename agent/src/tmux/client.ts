@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { ControlParser, type ControlEvent, type Reply } from "./control";
-import { tmuxEnv, type Tmux } from "./runner";
+import { checkCommandTargets, checkTargets, EXACT_TARGET, tmuxEnv, type Tmux } from "./runner";
 
 /**
  * One tmux control-mode client: `tmux -C attach-session -t <target>` over
@@ -32,7 +32,9 @@ export class ControlClient {
   onClose: (reason: string) => void = () => {};
 
   constructor(tmux: Tmux, target: string) {
-    // target is one argv element; no shell is involved.
+    // target is one argv element; no shell is involved. Exact targets only.
+    if (!EXACT_TARGET.test(target)) throw new Error("tmux target is not exact");
+    checkTargets(["-C", "attach-session", "-t", target]);
     this.proc = spawn(tmux.bin, [...tmux.args, "-C", "attach-session", "-t", target], {
       env: tmuxEnv(),
       stdio: ["pipe", "pipe", "pipe"],
@@ -77,6 +79,7 @@ export class ControlClient {
   /** Send one command (no newlines). Resolves with its reply block. */
   command(cmd: string): Promise<Reply> {
     if (cmd.includes("\n") || cmd.includes("\r") || cmd === "") throw new Error("bad control command");
+    checkCommandTargets(cmd);
     if (this.closed) return Promise.resolve({ ok: false, lines: [Buffer.from("client closed")], flags: 1 });
     return new Promise((resolve) => {
       this.pending.push({ resolve });
@@ -91,7 +94,10 @@ export class ControlClient {
    * line is handled (used to gate output around a snapshot).
    */
   commands(cmds: string[], onDone?: (replies: Reply[]) => void): Promise<Reply[]> {
-    for (const c of cmds) if (c.includes("\n") || c.includes("\r") || c === "") throw new Error("bad control command");
+    for (const c of cmds) {
+      if (c.includes("\n") || c.includes("\r") || c === "") throw new Error("bad control command");
+      checkCommandTargets(c);
+    }
     if (this.closed) {
       const r = cmds.map(() => ({ ok: false, lines: [Buffer.from("client closed")], flags: 1 }));
       onDone?.(r);
