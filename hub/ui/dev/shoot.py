@@ -37,6 +37,7 @@ OUT_13 = Path(os.environ.get('SHOTS_13', '/tmp/bridge-ui-shots-13'))
 OUT_14 = Path(os.environ.get('SHOTS_14', '/tmp/bridge-ui-shots-14'))
 OUT_21 = Path(os.environ.get('SHOTS_21', '/tmp/bridge-ui-shots-21'))
 OUT_22 = Path(os.environ.get('SHOTS_22', '/tmp/bridge-ui-shots-22'))
+OUT_23 = Path(os.environ.get('SHOTS_23', '/tmp/bridge-ui-shots-23'))
 SCENARIOS = ['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror']
 SIZES = [(1600, 1000), (1280, 800), (400, 900)]
 
@@ -941,11 +942,12 @@ def ask_checks(browser):
     # 5. A failure keeps the typed text and restores the form, with no retry. Then 410.
     post('/__dev/asks?answer=500')
     n0 = len(answers())
-    page.locator('#s-ask-quills textarea').fill('Staging only for now; preview after I read it.')
+    page.locator('#s-ask-quills [data-ask-unfold]').click()  # folded beside its permission request
+    page.locator('#s-ask-quills .ask textarea').fill('Staging only for now; preview after I read it.')
     page.locator('#s-ask-quills [data-ask-send]').click()
     one_answer(n0)
     page.wait_for_selector('#s-ask-quills .ask .dz-error', timeout=3000)
-    assert page.input_value('#s-ask-quills textarea') == 'Staging only for now; preview after I read it.', 'typed text lost after a failure'
+    assert page.input_value('#s-ask-quills .ask textarea') == 'Staging only for now; preview after I read it.', 'typed text lost after a failure'
     assert 'Your answer is still here' in page.inner_text('#s-ask-quills .ask .dz-error')
     time.sleep(1)
     assert len(answers()) == n0 + 1, 'a failed answer was retried'
@@ -1071,10 +1073,336 @@ def ask_checks(browser):
     assert n == 50, f'first page has {n} rows'
     page.locator('.rp-older button').click()
     def older():
-        assert rows(page) == 56, f'{rows(page)} rows after Load older'
+        assert rows(page) == 57, f'{rows(page)} rows after Load older'
     eventually(older, 5000)
     check_csp(page, 'older')
     ctx.close()
+    post('/__dev/asks?reset=1')
+
+
+# ---- increment 2.3: start and steer sessions ---------------------------------------------
+
+def steer_log():
+    return get_json('/__dev/steers')
+
+
+def steer_page(browser, tag, w=1600, h=1000, allow=()):
+    ctx = browser.new_context(viewport={'width': w, 'height': h}, device_scale_factor=1)
+    page = ctx.new_page()
+    watch(page, tag, allow=allow)
+    page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=signedin')
+    settle(page)
+    page.wait_for_selector('[data-new-session]', timeout=8000)
+    page.wait_for_timeout(400)
+    return ctx, page
+
+
+def shot23(page, name, sel=None):
+    page.wait_for_timeout(300)
+    if sel:
+        el = page.locator(sel).first
+        el.scroll_into_view_if_needed()
+        page.wait_for_timeout(150)
+        el.screenshot(path=str(OUT_23 / name))
+    else:
+        page.screenshot(path=str(OUT_23 / name))
+
+
+def one_steer(n0, op, timeout=5000):
+    def got():
+        assert len(steer_log()['steers']) >= n0 + 1, f'no {op} POST'
+    eventually(got, timeout)
+    time.sleep(0.6)
+    st = steer_log()['steers']
+    assert len(st) == n0 + 1, f'{len(st) - n0} steer POSTs, expected one: {st[n0:]}'
+    assert st[-1]['op'] == op and st[-1]['action'] == 'steer', st[-1]
+    return st[-1]
+
+
+def open_row_steer(page, sid):
+    page.locator(f'#s-{sid} [data-steer-toggle]').click()
+    page.wait_for_selector(f'#s-{sid} .row-steer', timeout=3000)
+
+
+def new_form(page):
+    page.click('[data-new-session]')
+    page.wait_for_selector('.drawer-launch', timeout=5000)
+    if page.locator('.drawer-launch .ns-progress').count():
+        page.locator('.drawer-launch .ns-actions .linkish').click()
+    page.wait_for_selector('.drawer-launch .ns-form', timeout=3000)
+
+
+def launch_checks(browser):
+    post('/__dev/steer?reset=1')
+    post('/__dev/asks?reset=1')
+    # Sign-in off: nothing of 2.3.
+    ctx = browser.new_context(viewport={'width': 1600, 'height': 1000})
+    page = ctx.new_page()
+    watch(page, 'steer-off')
+    page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=off')
+    settle(page)
+    page.wait_for_timeout(400)
+    assert page.locator('[data-new-session], .st-prompt, .mode-chip, [data-steer-toggle]').count() == 0, '2.3 controls without sign-in'
+    check_csp(page, 'steer-off')
+    ctx.close()
+
+    # No host can launch: the button explains how to turn it on.
+    post('/__dev/steer?nolaunch=1')
+    ctx, page = steer_page(browser, 'launch-none')
+    page.click('[data-new-session]')
+    page.wait_for_selector('.ns-none', timeout=3000)
+    assert 'allow.launch' in page.inner_text('.ns-none')
+    shot23(page, 'launch-none.png')
+    ctx.close()
+    post('/__dev/steer?nolaunch=0')
+
+    ctx, page = steer_page(browser, 'launch', allow=('status of 400',))
+    new_form(page)
+    hosts = page.eval_on_selector_all('.ns-host', 'els => els.map(e => e.dataset.host)')
+    assert hosts == ['pyra'], f'hosts offered: {hosts}'
+    assert page.get_attribute('.ns-mode[data-mode="acceptEdits"]', 'aria-checked') == 'true', 'mode not preset to the host default'
+    assert page.locator('.ns-mode').count() == 4
+    shot23(page, 'form-empty.png')
+    page.click('.ns-project[data-project="songs"]')
+    assert page.input_value('#ns-cwd') == '/home/joe/src/songs'
+    page.fill('#ns-role', 'mixer')
+    assert 'songs/mixer' in page.inner_text('.ns-labelprev')
+    shot23(page, 'form-project.png')
+    # Folder completion, one level at a time, by keyboard; typing never waits.
+    page.fill('#ns-cwd', '')
+    page.click('#ns-cwd')
+    page.keyboard.type('/home/joe/src/')
+    page.wait_for_selector('.ff-item:has-text("new-game-jam/")', timeout=4000)
+    shot23(page, 'form-dirs.png')
+    page.keyboard.type('ta')
+    page.wait_for_selector('.ff-item:has-text("taisce/")', timeout=3000)
+    assert page.locator('.ff-item').count() == 1
+    page.keyboard.press('Enter')
+    assert page.input_value('#ns-cwd') == '/home/joe/src/taisce/', page.input_value('#ns-cwd')
+    page.wait_for_selector('.ff-item:has-text("strategies/")', timeout=4000)
+    page.keyboard.press('Escape')
+    assert page.locator('.drawer-launch').count() == 1, 'Esc in the folder list closed the drawer'
+    assert page.locator('.ns-project.on').count() == 0, 'project kept for another folder'
+    # What the hub would refuse is said before sending.
+    l0 = len(steer_log()['launches'])
+    page.fill('#ns-prompt', '/init')
+    page.click('[data-start]')
+    page.wait_for_selector('.ns-err', timeout=2000)
+    assert '! or /' in page.inner_text('.ns-form')
+    time.sleep(0.4)
+    assert len(steer_log()['launches']) == l0, 'a refused form was sent'
+    shot23(page, 'form-invalid.png')
+    # A launch that just runs: one POST under a double click, the body of section 16.
+    page.click('.ns-project[data-project="songs"]')
+    page.fill('#ns-role', 'mixer')
+    page.click('.ns-mode[data-mode="plan"]')
+    page.fill('#ns-prompt', 'Check the mix levels against v2')
+    page.locator('[data-start]').dblclick()
+    def launched():
+        assert len(steer_log()['launches']) >= l0 + 1
+    eventually(launched)
+    time.sleep(0.6)
+    L = steer_log()['launches']
+    assert len(L) == l0 + 1, f'{len(L) - l0} launch POSTs'
+    assert L[-1]['body'] == {'host': 'pyra', 'cwd': '/home/joe/src/songs', 'mode': 'plan', 'project': 'songs', 'role': 'mixer', 'prompt': 'Check the mix levels against v2'}, L[-1]
+    page.wait_for_selector('.ns-progress', timeout=3000)
+    shot23(page, 'launch-starting.png')
+    page.wait_for_selector('.ns-step.s-done:has-text("Running")', timeout=6000)
+    page.wait_for_selector('[data-open-terminal]', timeout=4000)
+    shot23(page, 'launch-running.png')
+    # Needs trust: the question in the drawer, then as a card in Needs you; survives a reload.
+    page.locator('.ns-actions .linkish').click()
+    page.fill('#ns-cwd', '/home/joe/src/new-game-jam')
+    page.fill('#ns-prompt', '')
+    page.click('[data-start]')
+    page.wait_for_selector('.drawer-launch [data-trust="yes"]', timeout=6000)
+    assert 'trust /home/joe/src/new-game-jam' in page.inner_text('.drawer-launch .trust')
+    shot23(page, 'launch-trust.png')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    page.wait_for_selector('#needs .trust-card', timeout=3000)
+    page.reload()
+    settle(page)
+    page.wait_for_selector('#needs .trust-card', timeout=6000)
+    shot23(page, 'trust-card.png', '#needs .trust-card')
+    page.locator('#needs .trust-card [data-trust="yes"]').dblclick()
+    def trusted():
+        t = [x for x in steer_log()['launches'] if 'trust' in x]
+        assert t and t[-1]['body'] == {'trust': True}, t
+    eventually(trusted)
+    assert len([x for x in steer_log()['launches'] if 'trust' in x]) == 1, 'trust sent twice'
+    page.wait_for_selector('#needs .trust-card', state='detached', timeout=6000)
+    # Declined and failed, in words.
+    new_form(page)
+    page.fill('#ns-cwd', '/home/joe/src/new-game-jam')
+    page.click('[data-start]')
+    page.wait_for_selector('.drawer-launch [data-trust="no"]', timeout=6000)
+    page.click('.drawer-launch [data-trust="no"]')
+    page.wait_for_selector('.ns-fail', timeout=4000)
+    assert 'not trusted' in page.inner_text('.ns-fail')
+    shot23(page, 'launch-declined.png')
+    page.locator('.ns-actions .linkish').click()
+    page.fill('#ns-cwd', '/home/joe/src/broken-proj')
+    page.click('[data-start]')
+    page.wait_for_selector('.ns-fail', timeout=6000)
+    assert 'Claude Code was not found' in page.inner_text('.ns-fail')
+    shot23(page, 'launch-failed.png')
+    # Refused by the hub: words, the form kept.
+    post('/__dev/steer?launch_refuse=too_many')
+    page.locator('.ns-actions .linkish').click()
+    page.click('[data-start]')
+    page.wait_for_selector('.ns-actions .dz-error', timeout=4000)
+    assert 'launch.max' in page.inner_text('.ns-actions .dz-error')
+    assert page.input_value('#ns-cwd') == '/home/joe/src/broken-proj'
+    post('/__dev/steer?launch_refuse=')
+    check_csp(page, 'launch')
+    ctx.close()
+
+
+def steer_checks(browser):
+    OUT_23.mkdir(parents=True, exist_ok=True)
+    launch_checks(browser)
+    post('/__dev/steer?reset=1')
+    post('/__dev/asks?reset=1')
+    ctx, page = steer_page(browser, 'steer', allow=('status of 409', 'status of 504', 'status of 403'))
+
+    # No prompt box on a card with a request, a question or a terminal dialog; Interrupt only while working.
+    for sid in ['ask-quills', 'ask-songs', 'qs-editor', 'tintean-lead']:
+        assert page.locator(f'#s-{sid} .st-prompt').count() == 0, f'prompt box on {sid}'
+    assert page.locator('#s-ask-quills .mode-chip').count() == 1, 'mode chip missing on a steerable card'
+    assert page.locator('#s-qs-author').inner_text().find('Interrupted from the Bridge') >= 0, 'interrupted look missing'
+    assert page.locator('[data-interrupt]').count() == 0, 'Interrupt shown on a card that is not working'
+    shot23(page, 'densest-1600.png', '#s-ask-quills')
+
+    # The prompt box on a finished card: one quiet line, open on focus, Ctrl+Enter sends once.
+    sid = 'sparks-producer'
+    box = page.locator(f'#s-{sid} .st-text')
+    shot23(page, 'card-prompt-closed.png', f'#s-{sid}')
+    box.click()
+    page.keyboard.type('Write the sprint 15 plan')
+    page.keyboard.press('Enter')
+    page.keyboard.type('using the carry-over stories first.')
+    shot23(page, 'card-prompt-focused.png', f'#s-{sid}')
+    n0 = len(steer_log()['steers'])
+    time.sleep(0.3)
+    assert len(steer_log()['steers']) == n0, 'Enter sent the prompt'
+    page.keyboard.press('Control+Enter')
+    page.keyboard.press('Control+Enter')
+    s = one_steer(n0, 'prompt')
+    assert s['body'] == {'text': 'Write the sprint 15 plan\nusing the carry-over stories first.', 'clear': False}, s
+    # Sent: the session starts working, so its card moves to the Working lane.
+    page.wait_for_selector(f'.lane-working #s-{sid}', timeout=4000)
+
+    # Queue on a working row (the steer toggle opens its panel).
+    sid = 'songs-arranger'
+    open_row_steer(page, sid)
+    assert page.inner_text(f'#s-{sid} [data-send]') == 'Queue prompt'
+    page.locator(f'#s-{sid} .st-text').fill('Then try the fiddle an octave down.')
+    shot23(page, 'row-queue.png', f'#s-{sid}')
+    n0 = len(steer_log()['steers'])
+    page.locator(f'#s-{sid} [data-send]').dblclick()
+    one_steer(n0, 'prompt')
+    page.wait_for_selector(f'#s-{sid} .st-done:has-text("Queued")', timeout=3000)
+    shot23(page, 'row-queued.png', f'#s-{sid}')
+    # The mode menu.
+    page.locator(f'#s-{sid} [data-mode-chip]').click()
+    page.wait_for_selector(f'#s-{sid} .mode-menu', timeout=2000)
+    shot23(page, 'mode-menu.png', f'#s-{sid}')
+    n0 = len(steer_log()['steers'])
+    page.locator(f'#s-{sid} .mode-item[data-mode="plan"]').click()
+    s = one_steer(n0, 'mode')
+    assert s['body'] == {'mode': 'plan'}, s
+    until(page, f'document.querySelector("#s-{sid} [data-mode-chip]").textContent.startsWith("plan")', 4000)
+    # Interrupt: one click, cooled down, in words.
+    n0 = len(steer_log()['steers'])
+    page.locator(f'#s-{sid} [data-interrupt]').dblclick()
+    s = one_steer(n0, 'interrupt')
+    assert s['body'] == {}, s
+    page.wait_for_selector(f'#s-{sid}.interrupted', timeout=4000)
+    shot23(page, 'card-interrupted.png', f'#s-{sid}')
+
+    # Every refusal beside the prompt, the typed text kept.
+    sid = 'aether-tester'
+    open_row_steer(page, sid)
+    text = 'Run the visual suite again with the new baseline'
+    codes = ['dialog_open', 'unknown_state', 'input_not_empty', 'refused_prefix', 'bad_text', 'state_changed', 'busy', 'not_claude', 'not_steerable', 'host_offline', 'not_allowed']
+    for code in codes:
+        post(f'/__dev/steer?refuse={code}&op=prompt')
+        page.locator(f'#s-{sid} .st-text').fill(text)
+        n0 = len(steer_log()['steers'])
+        page.locator(f'#s-{sid} [data-send]').click()
+        one_steer(n0, 'prompt')
+        page.wait_for_selector(f'#s-{sid} .st-refusal', timeout=3000)
+        words = page.inner_text(f'#s-{sid} .st-refusal')
+        assert 'could not do that' not in words, f'{code}: generic words'
+        assert page.input_value(f'#s-{sid} .st-text') == text, f'{code}: typed text lost'
+        if code == 'input_not_empty':
+            shot23(page, 'refusal-input-not-empty.png', f'#s-{sid}')
+            n0 = len(steer_log()['steers'])
+            page.locator(f'#s-{sid} [data-send-anyway]').click()
+            s = one_steer(n0, 'prompt')
+            assert s['body'] == {'text': text, 'clear': True}, s
+            page.wait_for_selector(f'#s-{sid} .st-done', timeout=3000)
+            page.wait_for_selector(f'#s-{sid} .st-text', timeout=5000)
+        if code == 'dialog_open':
+            shot23(page, 'refusal-dialog-open.png', f'#s-{sid}')
+    post('/__dev/steer?refuse=&answer=504&op=prompt')
+    page.locator(f'#s-{sid} .st-text').fill(text)
+    n0 = len(steer_log()['steers'])
+    page.locator(f'#s-{sid} [data-send]').click()
+    one_steer(n0, 'prompt')
+    page.wait_for_selector(f'#s-{sid} .st-refusal', timeout=3000)
+    assert 'may or may not' in page.inner_text(f'#s-{sid} .st-refusal')
+    assert page.input_value(f'#s-{sid} .st-text') == text, '504: typed text lost'
+    shot23(page, 'refusal-504.png', f'#s-{sid}')
+    post('/__dev/steer?answer=&op=')
+
+    # End: a confirmation, then a second one naming the running work.
+    post('/__dev/steer?refuse=work_running&op=end')
+    page.locator(f'#s-{sid} [data-card-menu]').click()
+    page.locator(f'#s-{sid} [data-end]').click()
+    assert 'aetherui' in page.inner_text(f'#s-{sid} .st-confirm').lower() or 'AetherUI' in page.inner_text(f'#s-{sid} .st-confirm')
+    n0 = len(steer_log()['steers'])
+    page.locator(f'#s-{sid} [data-end-confirm]').click()
+    s = one_steer(n0, 'end')
+    assert s['body'] == {'force': False}, s
+    page.wait_for_selector(f'#s-{sid} [data-end-force]', timeout=3000)
+    assert 'npm run dev' in page.inner_text(f'#s-{sid} .st-confirm')
+    shot23(page, 'end-work-running.png', f'#s-{sid}')
+    n0 = len(steer_log()['steers'])
+    page.locator(f'#s-{sid} [data-end-force]').click()
+    s = one_steer(n0, 'end')
+    assert s['body'] == {'force': True}, s
+    page.wait_for_selector(f'#s-{sid}', state='detached', timeout=5000)
+    post('/__dev/steer?refuse=still_running&op=end')
+    sid = 'loose-scratch'
+    open_row_steer(page, sid)
+    page.locator(f'#s-{sid} [data-card-menu]').click()
+    page.locator(f'#s-{sid} [data-end]').click()
+    page.locator(f'#s-{sid} [data-end-confirm]').click()
+    page.wait_for_selector(f'#s-{sid} .st-refusal', timeout=3000)
+    assert 'close it at its terminal' in page.inner_text(f'#s-{sid} .st-refusal')
+    post('/__dev/steer?refuse=&op=')
+    check_csp(page, 'steer')
+    ctx.close()
+
+    # The densest card at 1280, and the screen and the form at 400.
+    post('/__dev/asks?reset=1')
+    ctx, page = steer_page(browser, 'steer-1280', 1280, 800)
+    shot23(page, 'densest-1280.png', '#s-ask-quills')
+    page.locator('#s-ask-quills [data-ask-unfold]').click()
+    shot23(page, 'densest-1280-unfolded.png', '#s-ask-quills')
+    shot23(page, 'screen-1280.png')
+    ctx.close()
+    ctx, page = steer_page(browser, 'steer-400', 400, 900)
+    over = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    assert over <= 0, f'horizontal overflow {over}px at 400'
+    page.screenshot(path=str(OUT_23 / 'screen-400.png'), full_page=True)
+    new_form(page)
+    shot23(page, 'form-400.png')
+    check_csp(page, 'steer-400')
+    ctx.close()
+    post('/__dev/steer?reset=1')
     post('/__dev/asks?reset=1')
 
 
@@ -1083,6 +1411,10 @@ def main():
     post('/__dev/offline?on=0')
     with sync_playwright() as p:
         browser = p.chromium.launch()
+        if os.environ.get('ONLY') == '23':  # just the 2.3 start and steer checks
+            steer_checks(browser)
+            browser.close()
+            return finish()
         if os.environ.get('ONLY') == '22':  # just the 2.2 ask and report checks
             ask_checks(browser)
             browser.close()
@@ -1186,6 +1518,7 @@ def main():
         host_checks_14(browser)
         decide_checks(browser)
         ask_checks(browser)
+        steer_checks(browser)
         browser.close()
     finish()
 
@@ -1195,7 +1528,7 @@ def finish():
     # 503 on /api/events while offline is expected to log a console error in Chromium.
     real = [x for x in problems if not ('[offline]' in x and ('503' in x or 'EventSource' in x or 'event-stream' in x or 'ERR_INCOMPLETE_CHUNKED_ENCODING' in x))]
     print(json.dumps({'shots': sorted(f.name for f in OUT.glob('*.png')), 'auth_shots': sorted(f.name for f in OUT_AUTH.glob('*.png')),
-                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'shots_14': sorted(f.name for f in OUT_14.glob('*.png')), 'shots_21': sorted(f.name for f in OUT_21.glob('*.png')), 'shots_22': sorted(f.name for f in OUT_22.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
+                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'shots_14': sorted(f.name for f in OUT_14.glob('*.png')), 'shots_21': sorted(f.name for f in OUT_21.glob('*.png')), 'shots_22': sorted(f.name for f in OUT_22.glob('*.png')), 'shots_23': sorted(f.name for f in OUT_23.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
     if real:
         sys.exit(1)
 

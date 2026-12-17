@@ -47,6 +47,8 @@ export function statusVisual(s: Pick<Session, 'status' | 'stale'> & Partial<Pick
       return { shape: 'filled', fill: 'amber', motion: 'ping', tether: 'bright', opacity: 1, word: 'blocking: needs permission' };
     case 'needs_input':
       return { shape: 'filled', fill: 'amber', motion: 'ping', tether: 'bright', opacity: 1, word: 'blocking: needs input' };
+    case 'interrupted':
+      return { shape: 'ring', fill: 'project', motion: 'none', tether: 'none', opacity: 1, word: 'interrupted from the Bridge' };
     case 'ready':
     default:
       return { shape: 'ring', fill: 'project', motion: 'none', tether: 'none', opacity: 1, word: 'ready' };

@@ -2,7 +2,8 @@
 // stream at /api/events (state, timeline, registry). Reconnects by itself and
 // reports a visible disconnected state, as the Phase 0 page does.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { HostAgent, HostSeen, Registry, Session, StateEvent, TimelineItem } from './types';
+import type { HostAgent, HostCaps, HostSeen, Registry, Session, StateEvent, TimelineItem } from './types';
+import { parseLaunch, type Launch } from './steer';
 import { mergeTimeline } from './model';
 import { fetchMe, unauthorized } from './auth';
 import { parseRequest } from './decide';
@@ -29,6 +30,11 @@ export interface HubState {
   hostAgents: Record<string, HostAgent> | null;
   /** The hub's own counts from the last state event (2.2: they include questions and blocked reports). */
   counts: { blocking: number; yourTurn: number; working: number } | null;
+  /** 2.3: what each host lets the Bridge do; null when no host reports `can` (an older hub). */
+  hostCaps: Record<string, HostCaps> | null;
+  /** 2.3: the latest `launch` event and a counter that changes with each one. */
+  liveLaunch: Launch | null;
+  launchSeq: number;
   /** The latest `report` event (2.2) and a counter that changes with each one. */
   liveReport: Report | null;
   liveSeq: number;
@@ -48,6 +54,9 @@ const INITIAL: HubState = {
   hostTokens: {},
   hostAgents: null,
   counts: null,
+  hostCaps: null,
+  liveLaunch: null,
+  launchSeq: 0,
   liveReport: null,
   liveSeq: 0,
   authNeeded: false,
@@ -90,6 +99,7 @@ function normalise(s: Session): Session {
     ask: parseAsk(s.ask),
     report: parseSessionReport(s.report),
     needs_you: typeof s.needs_you === 'boolean' ? s.needs_you : undefined,
+    steer: s.steer === true,
     transcript: s.transcript === true,
   };
 }
@@ -98,6 +108,30 @@ function asTerminal(v: unknown): Session['terminal'] {
   if (!v || typeof v !== 'object') return null;
   const o = v as Record<string, unknown>;
   return typeof o.host === 'string' && o.host && typeof o.tmux === 'string' && o.tmux ? { host: o.host, tmux: o.tmux } : null;
+}
+
+const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+/** 2.3: a host's `can` / `launch` / `steer`, or null when it says nothing about them. */
+export function asCaps(h: HostSeen): HostCaps | null {
+  if (!h || typeof h.can !== 'object' || h.can === null) return null;
+  const c = h.can as Record<string, unknown>;
+  const l = h.launch && typeof h.launch === 'object' ? (h.launch as Record<string, unknown>) : null;
+  const st = h.steer && typeof h.steer === 'object' ? (h.steer as Record<string, unknown>) : null;
+  return {
+    can: { launch: c.launch === true, steer: c.steer === true },
+    launch: l ? { modes: strs(l.modes), default_mode: typeof l.default_mode === 'string' ? l.default_mode : 'default', roots: strs(l.roots) } : null,
+    steer: st ? { modes: strs(st.modes) } : null,
+  };
+}
+
+function capsOf(hosts: HostSeen[], old: Record<string, HostCaps> | null): Record<string, HostCaps> | null {
+  let out: Record<string, HostCaps> | null = null;
+  for (const h of hosts) {
+    const c = asCaps(h);
+    if (c) (out ??= { ...(old ?? {}) })[h.host] = c;
+  }
+  return out ?? old;
 }
 
 function countsOf(d: StateEvent): HubState['counts'] {
@@ -198,7 +232,7 @@ export function useHub(): HubState {
               anyAgent = true;
             }
           }
-          patch({ hostTokens: tokens, hostAgents: anyAgent ? agents : null });
+          patch((s) => ({ hostTokens: tokens, hostAgents: anyAgent ? agents : null, hostCaps: capsOf(j.hosts as HostSeen[], s.hostCaps) }));
         })
         .catch(() => {});
 
@@ -239,6 +273,7 @@ export function useHub(): HubState {
         patch((s) => ({
           sessions: data.sessions.filter((x) => x && typeof x.id === 'string').map(normalise),
           hosts: isArr<HostSeen>(data.hosts) ? data.hosts : s.hosts,
+          hostCaps: isArr<HostSeen>(data.hosts) ? capsOf(data.hosts, s.hostCaps) : s.hostCaps,
           counts: countsOf(data),
           got: true,
           connected: true,
@@ -255,6 +290,16 @@ export function useHub(): HubState {
         }
       });
       es.addEventListener('registry', () => void loadRegistry());
+      // 2.3: a launch moves on (persons only).
+      es.addEventListener('launch', (ev) => {
+        let l: Launch | null = null;
+        try {
+          l = parseLaunch(JSON.parse((ev as MessageEvent<string>).data));
+        } catch {
+          l = null;
+        }
+        if (l) patch((s) => ({ liveLaunch: l, launchSeq: s.launchSeq + 1 }));
+      });
       // 2.2: a report arrives (persons only). Title only; the panel fetches the full text.
       es.addEventListener('report', (ev) => {
         let r: Report | null = null;

@@ -4,7 +4,7 @@
 import type { DecisionRequest } from './decide';
 import type { Ask, SessionReport } from './reports';
 
-export type Status = 'ready' | 'working' | 'needs_permission' | 'needs_input' | 'done' | 'ended';
+export type Status = 'ready' | 'working' | 'needs_permission' | 'needs_input' | 'done' | 'ended' | 'interrupted';
 
 export interface Session {
   id: string;
@@ -51,6 +51,16 @@ export interface Session {
   report?: SessionReport | null;
   /** 2.2: the hub says this session waits on you (pending question or unread blocked report). */
   needs_you?: boolean;
+  /** 2.3: the host can steer it and the hub holds its pane. */
+  steer?: boolean;
+}
+
+/** 2.3: what a host lets the Bridge do (PHASE2.md 16). */
+export interface HostCaps {
+  can: { launch: boolean; steer: boolean };
+  launch: { modes: string[]; default_mode: string; roots: string[] } | null;
+  /** Not in the contract: a hub may add the agent's steer.modes; else the launch modes are used. */
+  steer: { modes: string[] } | null;
 }
 
 export interface TerminalRef {
@@ -86,6 +96,9 @@ export interface HostSeen {
   token?: 'own' | 'shared' | 'none';
   /** The host agent, from /api/hosts (1.3); absent on older hubs and for hosts never seen by an agent. */
   agent?: HostAgent;
+  can?: unknown;
+  launch?: unknown;
+  steer?: unknown;
 }
 
 export interface StateEvent {

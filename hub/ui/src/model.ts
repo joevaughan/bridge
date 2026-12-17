@@ -54,7 +54,7 @@ export function shq(str: string): string {
 
 /** The copyable attach hint (Phase 0 rule: a label exists and the host is not fyre). */
 export function attachCommand(s: Pick<Session, 'label' | 'host'>): string {
-  return s.label && s.host !== 'fyre' ? 'tmux attach -t ' + shq(s.label) : '';
+  return s.label && s.host !== 'fyre' ? 'tmux attach -t ' + shq('=' + s.label) : '';
 }
 
 /** Card headline, worded as the Phase 0 page. */
@@ -94,7 +94,8 @@ export function lanes(sessions: Session[]): Lanes {
   const open = sessions.filter((s) => s.status !== 'ended');
   const byAsc = (k: 'status_since' | 'started_at') => (a: Session, b: Session) => t(a[k]) - t(b[k]) || a.id.localeCompare(b.id);
   const needs = open.filter(isBlocking).sort(byAsc('status_since'));
-  const turn = open.filter((s) => !s.stale && !waitsOnYou(s) && s.status === 'done').sort(byAsc('status_since'));
+  // 2.3: interrupted from the Bridge counts as your turn, as the hub counts it.
+  const turn = open.filter((s) => !s.stale && !waitsOnYou(s) && (s.status === 'done' || s.status === 'interrupted')).sort(byAsc('status_since'));
   const live = open.filter((s) => !s.stale && !waitsOnYou(s) && (s.status === 'working' || s.status === 'ready')).sort(byAsc('started_at'));
   const stale = open.filter((s) => s.stale).sort((a, b) => t(b.last_event_at) - t(a.last_event_at));
   return {
@@ -115,6 +116,7 @@ export function waitingLine(blocking: number, yourTurn: number): string {
 /** Row text for the Working lane. */
 export function rowWhat(s: Session): string {
   if (s.stale) return 'stale · no events for 12 h+';
+  if (s.status === 'interrupted') return 'Interrupted from the Bridge';
   return s.last_prompt || s.title || (s.status === 'ready' ? 'started, no prompt yet' : '');
 }
 

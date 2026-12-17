@@ -12,6 +12,8 @@ import { TranscriptDrawer } from './TranscriptDrawer';
 import { enrichReport, KindIcon, ReportDrawer, ReportsPanel } from './Reports';
 import { useReports } from './useReports';
 import { useAsks } from './useAsks';
+import { useLaunches } from './useLaunches';
+import { NewSession, TrustAsk } from './NewSession';
 import { AskPanel, UndeliveredLine } from './Ask';
 import { folderName, orphanAsks } from './reports';
 import { KIND_LABEL, type Report } from './reports';
@@ -65,7 +67,28 @@ export function App() {
   );
   // The hub's counts when it sends them (2.2: they include every pending question and unread
   // blocked report); else our own, plus the questions without a session.
-  const counts = hub.counts ?? { ...L.counts, blocking: L.counts.blocking + orphans.length };
+  // 2.3: launches waiting for "trust this folder?" wait on you too (the hub's counts do not hold them).
+  const launches = useLaunches(!!acct.name, hub.launchSeq, hub.liveLaunch, hub.connected);
+  const trusts = launches.list.filter((x) => x.state === 'needs_trust');
+  // The launch the form is following; kept for the tab, so a reload mid-launch finds it again.
+  const [activeLaunch, setActiveLaunchState] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem('bridge.launch.active');
+    } catch {
+      return null;
+    }
+  });
+  const setActiveLaunch = (id: string | null) => {
+    setActiveLaunchState(id);
+    try {
+      if (id) sessionStorage.setItem('bridge.launch.active', id);
+      else sessionStorage.removeItem('bridge.launch.active');
+    } catch {
+      /* private mode: memory only */
+    }
+  };
+  const base = hub.counts ?? { ...L.counts, blocking: L.counts.blocking + orphans.length };
+  const counts = { ...base, blocking: base.blocking + trusts.length };
   const projects = hub.registry?.projects ?? [];
   const offline = hub.got && !hub.connected;
 
@@ -155,7 +178,14 @@ export function App() {
   const anyOpen = hub.sessions.some((x) => x.terminal || x.transcript);
   const drawerSession = drawer ? (hub.sessions.find((x) => x.id === drawer.sid) ?? drawer.last) : null;
 
-  const common = { now, hoverId, onHover: setHoverId, onOpen: openDrawer, onReport: openReportById, undelivered: undeliveredBySession, onDismissUndelivered: dismissUndelivered };
+  const common = { now, hoverId, onHover: setHoverId, onOpen: openDrawer, onReport: openReportById, undelivered: undeliveredBySession, onDismissUndelivered: dismissUndelivered, caps: hub.hostCaps };
+  /** 2.3: light a session's card and node up for a few seconds (a launch has just started it). */
+  const showCard = (sid: string) => {
+    pick(sid);
+    setHoverId(sid);
+    setTimeout(() => setHoverId((h) => (h === sid ? null : h)), 5000);
+  };
+  const openLaunch = (from: HTMLElement | null) => setDrawer({ kind: 'launch', sid: '', last: null, from });
   const projectsForReports = hub.registry?.projects ?? [];
   const reportItems = useMemo(
     () => reports.list.map((r) => enrichReport(r, hub.sessions, projectsForReports)),
@@ -247,6 +277,14 @@ export function App() {
           <i class="led" aria-hidden="true" />
           <span>{!hub.got && !hub.connected ? 'connecting' : hub.connected ? 'live' : 'disconnected · data ' + fmtElapsed(now - hub.lastAt) + ' old'}</span>
         </div>
+        {acct.name && hub.hostCaps && (
+          <button type="button" class="newsession" data-new-session="" onClick={(e) => openLaunch(e.currentTarget as HTMLElement)}>
+            <svg class="ic" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+              <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            New session
+          </button>
+        )}
         {acct.name && <UserChip name={acct.name} username={acct.username} />}
         <a class="listlink" href="/list/">
           Plain list
@@ -315,6 +353,26 @@ export function App() {
                 J K move · C copy{anyOpen ? ' · T terminal · R transcript' : ''}
               </span>
             </div>
+            {trusts.length > 0 && (
+              <div class="trusts">
+                {trusts.map((l) => (
+                  <article key={l.id} id={'launch-' + l.id.replace(/[^A-Za-z0-9_-]/g, '_')} class="card blocking trust-card" tabIndex={0} data-nav="" aria-label={`Trust this folder? A session starting on ${l.host}`}>
+                    <div class="meta">
+                      <i class="pdot" aria-hidden="true" />
+                      <span class="who">
+                        {l.label || 'new session'} · {l.host}
+                      </span>
+                      <span class="pill amber">starting</span>
+                    </div>
+                    <h3 class="headline">Trust this folder?</h3>
+                    <p class="sub orphan-cwd">
+                      <Exact text={l.cwd} />
+                    </p>
+                    <TrustAsk launch={l} launches={launches} />
+                  </article>
+                ))}
+              </div>
+            )}
             {(orphans.length > 0 || loneUndelivered.length > 0) && (
               <div class="orphans">
                 <h3 class="orphans-head">Questions without a session</h3>
@@ -349,7 +407,7 @@ export function App() {
             )}
             {!hub.got ? (
               <p class="connecting">Waiting for the first update…</p>
-            ) : L.needs.length === 0 && orphans.length === 0 && loneUndelivered.length === 0 ? (
+            ) : L.needs.length === 0 && orphans.length === 0 && loneUndelivered.length === 0 && trusts.length === 0 ? (
               <p class={'quietnote' + (allClear ? ' clear' : '')}>
                 {allClear ? 'All clear. Nothing is waiting on you.' : 'Nothing is blocked on you.'}
               </p>
@@ -397,6 +455,19 @@ export function App() {
       </div>
       {drawer && drawerSession && drawer.kind === 'terminal' && <TerminalDrawer key={'t:' + drawer.sid} s={drawerSession} terminalKind={hub.hostAgents?.[drawerSession.terminal?.host || drawerSession.host]?.terminal_kind} onClose={closeDrawer} />}
       {drawer && drawerSession && drawer.kind === 'transcript' && <TranscriptDrawer key={'r:' + drawer.sid} s={drawerSession} onClose={closeDrawer} />}
+      {drawer && drawer.kind === 'launch' && (
+        <NewSession
+          caps={hub.hostCaps ?? {}}
+          projects={hub.registry?.projects ?? []}
+          launches={launches}
+          active={activeLaunch}
+          setActive={setActiveLaunch}
+          sessions={hub.sessions}
+          onOpenTerminal={(s) => setDrawer({ kind: 'terminal', sid: s.id, last: s, from: drawer.from })}
+          onShowCard={showCard}
+          onClose={closeDrawer}
+        />
+      )}
       {drawer && drawer.kind === 'report' && drawer.report && (
         <ReportDrawer
           key={'p:' + drawer.report.id}

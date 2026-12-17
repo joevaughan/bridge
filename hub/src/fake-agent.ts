@@ -5,7 +5,23 @@
 // No tmux, no files: nothing here touches the machine it runs on.
 import { WebSocket } from 'ws';
 import type { RawData } from 'ws';
+import * as crypto from 'node:crypto';
 import { AGENT_PROTOCOL } from './wire';
+import { checkText } from './steer';
+
+/** 2.3 (14.1): what a pane shows, as the fake agent pretends to read it. */
+export interface FakePane {
+  state: 'idle' | 'working' | 'permission' | 'question' | 'trust' | 'bypass' | 'exit_dialog' | 'overlay' | 'unknown';
+  /** The mode the last line names, or null when a dialog covers it. */
+  mode: string | null;
+  /** What sits in the input box ('' = empty). */
+  input: string;
+  /** Started by this agent (`@bridge-launch`): `end` with force may kill it. */
+  ours?: boolean;
+}
+
+export const FAKE_SOCKET = '/tmp/tmux-1000/default';
+const RING = ['default', 'acceptEdits', 'plan', 'auto'];
 
 export interface FakeTmux {
   name: string;
@@ -58,6 +74,28 @@ export interface FakeAgentOptions {
   /** Do not send hello (to test the hub's hello time-out). */
   noHello?: boolean;
   log?: (line: string) => void;
+  // ---- 2.3 (PHASE2.md sections 13.1 and 14) ----
+  /** hello `launch` (13.1); default with the launch cap: the ring, `default`, `["/"]`. */
+  launch?: { modes: string[]; default_mode: string; roots: string[] };
+  /** hello `steer` (not in 13.1; sent only when given). */
+  steer?: { modes: string[] };
+  /** `os.platform` in hello. */
+  platform?: string;
+  /** What a launch does after its reply: run, ask for trust, fail, or say nothing more. */
+  launchBehavior?: 'run' | 'trust' | 'fail' | 'silent';
+  launchFailCode?: string;
+  /** Wait this long before the first launch frame. */
+  launchDelayMs?: number;
+  /** `launch.max` (13.1). */
+  launchMax?: number;
+  /** Steering ops answer after this long (to exercise `busy`). */
+  opDelayMs?: number;
+  /** Ops never answered (to exercise the hub's time-out). */
+  silentOps?: string[];
+  /** A mode change does not take (`mode_not_set`). */
+  modeSticks?: boolean;
+  /** Post the reporting hook's events for launched sessions (SessionStart with the pane; SessionEnd on end). Needs `url`. */
+  hookEvents?: boolean;
 }
 
 interface FakeTerm {
@@ -168,15 +206,214 @@ export class FakeAgent {
       host: this.opts.helloHost ?? this.opts.host,
       agent_version: '0.0.0-fake',
       node: this.opts.node ?? process.version,
-      os: { platform: process.platform, release: 'fake' },
+      os: { platform: this.opts.platform ?? process.platform, release: 'fake' },
       tmux: '3.4',
       claude: '2.0.0 (fake)',
       caps: this.opts.caps ?? ['inventory', 'transcripts', 'terminals', 'keys'],
       ...(this.opts.runtime !== undefined ? { runtime: this.opts.runtime } : {}),
       ...(this.opts.systemNode !== undefined ? { system_node: this.opts.systemNode } : {}),
       ...(this.opts.terminalKind !== undefined ? { terminal_kind: this.opts.terminalKind } : {}),
+      ...(this.has('launch') ? { launch: this.opts.launch ?? { modes: [...RING], default_mode: 'default', roots: ['/'] } } : {}),
+      ...(this.opts.steer ? { steer: this.opts.steer } : {}),
       ...(this.opts.helloExtra ?? {}),
     });
+  }
+
+  private has(cap: string): boolean {
+    return (this.opts.caps ?? []).includes(cap);
+  }
+
+  // ---- 2.3: panes and launches ----
+
+  /** Pane state by pane id; tests and the script set it. */
+  readonly panes = new Map<string, FakePane>();
+  /** Launches: id -> what the agent knows. */
+  readonly launches = new Map<string, { session_id: string; tmux: string; pane: string; label: string; cwd: string; prompt: string | null; waitingTrust: boolean; alive: boolean }>();
+  /** Every op request received (the prompt text included, so tests can check what was relayed). */
+  readonly ops: any[] = [];
+  private paneSeq = 100;
+  private readonly busyPanes = new Set<string>();
+
+  setPane(pane: string, p: Partial<FakePane>): void {
+    const cur = this.panes.get(pane) ?? { state: 'idle', mode: 'default', input: '' };
+    this.panes.set(pane, { ...cur, ...p });
+  }
+
+  /** Sends a `launch` frame (as the agent's pane watch would). */
+  launchFrame(launch: string, state: string, code?: string): void {
+    this.send({ t: 'launch', launch, state, ...(code ? { code } : {}) });
+  }
+
+  private async hook(name: string, sessionId: string, label: string, cwd: string, pane: string | null): Promise<void> {
+    if (!this.opts.hookEvents) return;
+    const base = this.opts.url.replace(/^ws/, 'http').replace(/\/+$/, '');
+    try {
+      await fetch(base + '/hooks/claude', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.opts.token}`, 'X-Bridge-Host': this.opts.host, ...(label ? { 'X-Bridge-Label': label } : {}), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, hook_event_name: name, cwd, ...(pane ? { tmux_pane: pane, tmux_socket: FAKE_SOCKET } : {}) }),
+      });
+    } catch {
+      /* the hub is gone */
+    }
+  }
+
+  private reply(f: any, body: Record<string, unknown>): void {
+    const send = () => this.send({ t: 'res', id: f.id, ok: true, ...body });
+    if (this.opts.opDelayMs && f.op !== 'session.launch' && f.op !== 'fs.dirs') setTimeout(send, this.opts.opDelayMs);
+    else send();
+  }
+
+  private refuse(f: any, code: string, extra: Record<string, unknown> = {}): void {
+    const send = () => this.send({ t: 'res', id: f.id, ok: false, error: { code, message: code, ...extra } });
+    if (this.opts.opDelayMs && f.op !== 'session.launch' && f.op !== 'fs.dirs') setTimeout(send, this.opts.opDelayMs);
+    else send();
+  }
+
+  private inRoots(p: string): boolean {
+    const roots = this.opts.launch?.roots ?? ['/'];
+    return roots.some((r) => r === '/' || p === r || p.startsWith(r.endsWith('/') ? r : r + '/'));
+  }
+
+  /** 14.2 to 14.7, refusing as the real agent does. */
+  private onOp(f: any): void {
+    this.ops.push(f);
+    if ((this.opts.silentOps ?? []).includes(f.op)) return;
+    switch (f.op) {
+      case 'session.launch':
+        return this.opLaunch(f);
+      case 'launch.trust': {
+        const l = this.launches.get(f.launch);
+        if (!l || !l.waitingTrust) return this.refuse(f, 'not_found');
+        l.waitingTrust = false;
+        this.reply(f, {});
+        setTimeout(() => {
+          if (f.trust === true) this.started(f.launch);
+          else {
+            l.alive = false;
+            this.panes.delete(l.pane);
+            this.launchFrame(f.launch, 'declined');
+          }
+        }, 20);
+        return;
+      }
+      case 'fs.dirs':
+        if (!this.has('launch')) return this.refuse(f, 'not_allowed');
+        if (typeof f.path !== 'string' || !f.path.startsWith('/')) return this.refuse(f, 'bad_request');
+        if (!this.inRoots(f.path)) return this.refuse(f, 'outside_roots');
+        return this.reply(f, { path: f.path, dirs: ['docs', 'src', 'tests'], truncated: false });
+      case 'session.prompt':
+      case 'session.interrupt':
+      case 'session.end':
+      case 'session.mode':
+        return this.opSteer(f);
+      default:
+        return this.refuse(f, 'bad_request');
+    }
+  }
+
+  private opLaunch(f: any): void {
+    if (!this.has('launch')) return this.refuse(f, 'not_allowed');
+    const alive = [...this.launches.values()].filter((l) => l.alive).length;
+    if (alive >= (this.opts.launchMax ?? 8)) return this.refuse(f, 'too_many');
+    if (typeof f.cwd !== 'string' || !f.cwd.startsWith('/')) return this.refuse(f, 'bad_cwd');
+    if (!this.inRoots(f.cwd)) return this.refuse(f, 'outside_roots');
+    const modes = (this.opts.launch?.modes ?? RING).filter((m) => m !== 'bypassPermissions' && m !== 'dontAsk');
+    if (!modes.includes(f.mode)) return this.refuse(f, 'bad_mode');
+    if (typeof f.label !== 'string' || (f.label !== '' && !/^[a-z0-9][a-z0-9-]{0,39}(\/[a-z0-9][a-z0-9-]{0,39})?$/.test(f.label))) return this.refuse(f, 'bad_label');
+    if (f.prompt !== null) {
+      const c = checkText(f.prompt);
+      if (!c.ok) return this.refuse(f, c.code);
+    }
+    const session_id = crypto.randomUUID();
+    const tmux = `bridge-${String(f.launch).slice(0, 8)}`;
+    const pane = `%${++this.paneSeq}`;
+    this.launches.set(f.launch, { session_id, tmux, pane, label: f.label, cwd: f.cwd, prompt: f.prompt, waitingTrust: false, alive: true });
+    this.reply(f, { session_id, tmux, pane });
+    const go = () => {
+      const b = this.opts.launchBehavior ?? 'run';
+      if (b === 'silent') return;
+      if (b === 'fail') {
+        this.launches.get(f.launch)!.alive = false;
+        return this.launchFrame(f.launch, 'failed', this.opts.launchFailCode ?? 'exited');
+      }
+      if (b === 'trust') {
+        this.launches.get(f.launch)!.waitingTrust = true;
+        this.setPane(pane, { state: 'trust', mode: null, input: '', ours: true });
+        return this.launchFrame(f.launch, 'needs_trust');
+      }
+      this.started(f.launch);
+    };
+    setTimeout(go, this.opts.launchDelayMs ?? 20);
+  }
+
+  private started(launch: string): void {
+    const l = this.launches.get(launch)!;
+    this.setPane(l.pane, { state: l.prompt ? 'working' : 'idle', mode: 'default', input: '', ours: true });
+    this.launchFrame(launch, 'running');
+    void this.hook('SessionStart', l.session_id, l.label, l.cwd, l.pane);
+  }
+
+  private opSteer(f: any): void {
+    // Check 1 of 14.3.
+    if (!this.has('steer')) return this.refuse(f, 'not_allowed');
+    if (f.socket !== FAKE_SOCKET) return this.refuse(f, 'not_claude');
+    const p = this.panes.get(f.pane);
+    if (!p) return this.refuse(f, 'not_claude');
+    const dialog = () => (p.state === 'unknown' ? this.refuse(f, 'unknown_state') : this.refuse(f, 'dialog_open', { state: p.state }));
+    switch (f.op) {
+      case 'session.prompt': {
+        const c = checkText(f.text);
+        if (!c.ok) return this.refuse(f, c.code);
+        if (p.state !== 'idle' && p.state !== 'working') return dialog();
+        if (p.input !== '') {
+          if (f.clear !== true) return this.refuse(f, 'input_not_empty');
+          p.input = '';
+        }
+        if (this.busyPanes.has(f.pane)) return this.refuse(f, 'busy');
+        this.busyPanes.add(f.pane);
+        const outcome = p.state === 'idle' ? 'sent' : 'queued';
+        p.state = 'working';
+        // Busy only while this prompt is being sent (until its answer goes out).
+        if (this.opts.opDelayMs) setTimeout(() => this.busyPanes.delete(f.pane), this.opts.opDelayMs);
+        else queueMicrotask(() => this.busyPanes.delete(f.pane));
+        return this.reply(f, { outcome });
+      }
+      case 'session.interrupt':
+        if (p.state === 'idle') return this.refuse(f, 'not_working');
+        if (p.state !== 'working') return dialog();
+        p.state = 'idle';
+        return this.reply(f, { outcome: 'interrupted' });
+      case 'session.end': {
+        const kill = () => {
+          this.panes.delete(f.pane);
+          for (const l of this.launches.values()) {
+            if (l.pane === f.pane) {
+              l.alive = false;
+              void this.hook('SessionEnd', l.session_id, l.label, l.cwd, null);
+            }
+          }
+          this.reply(f, { outcome: 'ended' });
+        };
+        if (p.state === 'idle') return p.input === '' ? kill() : this.refuse(f, 'input_not_empty');
+        if (p.state === 'working') return f.force === true ? kill() : this.refuse(f, 'work_running', { stops: ['1 shell: npm test'] });
+        if (f.force === true && p.ours) return kill();
+        return dialog();
+      }
+      case 'session.mode': {
+        const allowed = this.opts.steer?.modes ?? RING;
+        if (!RING.includes(f.mode) || !allowed.includes(f.mode)) return this.refuse(f, 'bad_mode');
+        if (p.state !== 'idle' && p.state !== 'working') return dialog();
+        if (!p.mode || !RING.includes(p.mode)) return this.refuse(f, 'mode_fixed');
+        if (this.opts.modeSticks === false) {
+          const i = RING.indexOf(p.mode);
+          p.mode = RING[(i + 1) % RING.length];
+          return this.refuse(f, 'mode_not_set', { mode: p.mode });
+        }
+        p.mode = f.mode;
+        return this.reply(f, { mode: f.mode });
+      }
+    }
   }
 
   inventoryFrame(): unknown {
@@ -311,6 +548,7 @@ export class FakeAgent {
   }
 
   private onReq(f: any): void {
+    if (f.op !== 'transcript.read') return this.onOp(f);
     if (this.opts.silentTranscripts) return;
     if (f.op !== 'transcript.read') {
       this.send({ t: 'res', id: f.id, ok: false, error: { code: 'bad_request', message: 'unknown op' } });

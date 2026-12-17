@@ -89,6 +89,39 @@ export interface AskRow {
   delivered_at: string | null;
 }
 
+/** 2.3: a session started from the Bridge. Never the prompt's text: its length only. */
+export interface LaunchRow {
+  id: string;
+  created_at: string;
+  updated_at: string;
+  username: string;
+  host: string;
+  cwd: string;
+  mode: string;
+  label: string;
+  project: string | null;
+  prompt_length: number;
+  session_id: string | null;
+  tmux: string | null;
+  pane: string | null;
+  state: string;
+  code: string | null;
+  trust_by: string | null;
+  linked_at: string | null;
+}
+
+/** 2.3: one row per steering request. Never the prompt's text. */
+export interface SteerLogRow {
+  ts: string;
+  username: string;
+  host: string;
+  session_id: string;
+  action: 'prompt' | 'interrupt' | 'end' | 'mode';
+  outcome: string;
+  detail: string;
+  prompt_length: number | null;
+}
+
 /** Reports and questions are kept 30 days (PHASE2.md 2.2 decisions). */
 export const ASK_REPORT_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -202,6 +235,25 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS asks_state ON asks (state);
       CREATE INDEX IF NOT EXISTS asks_created ON asks (created_at);
+      CREATE TABLE IF NOT EXISTS session_panes (
+        session_id TEXT PRIMARY KEY, host TEXT NOT NULL, pane TEXT NOT NULL, socket TEXT, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS host_folders (
+        host TEXT NOT NULL, cwd TEXT NOT NULL, last_seen TEXT NOT NULL, PRIMARY KEY (host, cwd)
+      );
+      CREATE TABLE IF NOT EXISTS launches (
+        id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, username TEXT NOT NULL,
+        host TEXT NOT NULL, cwd TEXT NOT NULL, mode TEXT NOT NULL, label TEXT NOT NULL, project TEXT,
+        prompt_length INTEGER NOT NULL, session_id TEXT, tmux TEXT, pane TEXT,
+        state TEXT NOT NULL, code TEXT, trust_by TEXT, linked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS launches_created ON launches (created_at);
+      CREATE TABLE IF NOT EXISTS steer_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL, username TEXT NOT NULL, host TEXT NOT NULL, session_id TEXT NOT NULL,
+        action TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, prompt_length INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS steer_log_ts ON steer_log (ts);
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
@@ -445,6 +497,83 @@ export class Store {
 
   setAskAgent(id: string, agentId: string, agentType: string | null): void {
     this.db.prepare('UPDATE asks SET agent_id = ?, agent_type = ? WHERE id = ?').run(agentId, agentType, id);
+  }
+
+  // ---- 2.3: panes, folders, launches, steering ----
+
+  setPane(sessionId: string, host: string, pane: string, socket: string | null, at: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO session_panes (session_id, host, pane, socket, updated_at) VALUES (?, ?, ?, ?, ?)').run(sessionId, host, pane, socket, at);
+  }
+
+  clearPane(sessionId: string): void {
+    this.db.prepare('DELETE FROM session_panes WHERE session_id = ?').run(sessionId);
+  }
+
+  loadPanes(): Array<{ session_id: string; host: string; pane: string; socket: string | null }> {
+    return this.db.prepare('SELECT session_id, host, pane, socket FROM session_panes').all() as unknown as Array<{ session_id: string; host: string; pane: string; socket: string | null }>;
+  }
+
+  seenFolder(host: string, cwd: string, at: string): void {
+    this.db.prepare('INSERT INTO host_folders (host, cwd, last_seen) VALUES (?, ?, ?) ON CONFLICT (host, cwd) DO UPDATE SET last_seen = excluded.last_seen').run(host, cwd, at);
+  }
+
+  recentFolders(host: string, sinceIso: string, limit: number): Array<{ cwd: string; last_seen: string }> {
+    return this.db
+      .prepare('SELECT cwd, last_seen FROM host_folders WHERE host = ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?')
+      .all(host, sinceIso, limit) as unknown as Array<{ cwd: string; last_seen: string }>;
+  }
+
+  addLaunch(r: LaunchRow): void {
+    this.db
+      .prepare(
+        'INSERT INTO launches (id, created_at, updated_at, username, host, cwd, mode, label, project, prompt_length, session_id, tmux, pane, state, code, trust_by, linked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(r.id, r.created_at, r.updated_at, r.username, r.host, r.cwd, r.mode, r.label, r.project, r.prompt_length, r.session_id, r.tmux, r.pane, r.state, r.code, r.trust_by, r.linked_at);
+  }
+
+  getLaunch(id: string): LaunchRow | null {
+    return (this.db.prepare('SELECT * FROM launches WHERE id = ?').get(id) as unknown as LaunchRow | undefined) ?? null;
+  }
+
+  launchBySession(sessionId: string): LaunchRow | null {
+    return (this.db.prepare('SELECT * FROM launches WHERE session_id = ?').get(sessionId) as unknown as LaunchRow | undefined) ?? null;
+  }
+
+  updateLaunch(id: string, f: Partial<Pick<LaunchRow, 'session_id' | 'tmux' | 'pane' | 'state' | 'code' | 'trust_by' | 'linked_at'>>, at: string): void {
+    const keys = Object.keys(f) as Array<keyof typeof f>;
+    if (keys.length === 0) return;
+    this.db
+      .prepare(`UPDATE launches SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+      .run(...keys.map((k) => (f[k] ?? null) as string | null), at, id);
+  }
+
+  listLaunches(limit: number): LaunchRow[] {
+    return this.db.prepare('SELECT * FROM launches ORDER BY created_at DESC, rowid DESC LIMIT ?').all(limit) as unknown as LaunchRow[];
+  }
+
+  /** Launches still on their way (for the hub's start: their host must come back). */
+  openLaunches(): LaunchRow[] {
+    return this.db.prepare("SELECT * FROM launches WHERE state IN ('starting', 'needs_trust')").all() as unknown as LaunchRow[];
+  }
+
+  addSteerLog(r: SteerLogRow): void {
+    this.db
+      .prepare('INSERT INTO steer_log (ts, username, host, session_id, action, outcome, detail, prompt_length) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.ts, r.username, r.host, r.session_id, r.action, r.outcome, r.detail, r.prompt_length);
+  }
+
+  listSteerLog(limit: number): SteerLogRow[] {
+    return this.db
+      .prepare('SELECT ts, username, host, session_id, action, outcome, detail, prompt_length FROM steer_log ORDER BY id DESC LIMIT ?')
+      .all(limit) as unknown as SteerLogRow[];
+  }
+
+  /** 30 days, like reports and questions. */
+  pruneLaunchesSteering(nowMs: number): void {
+    const cutoff = new Date(nowMs - ASK_REPORT_RETAIN_MS).toISOString();
+    this.db.prepare('DELETE FROM launches WHERE created_at < ?').run(cutoff);
+    this.db.prepare('DELETE FROM steer_log WHERE ts < ?').run(cutoff);
+    this.db.prepare('DELETE FROM host_folders WHERE last_seen < ?').run(cutoff);
   }
 
   /** 30 days (ASK_REPORT_RETAIN_MS). */

@@ -20,6 +20,8 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
   const [open, setOpen] = useState(false);
+  // Beside a permission request (which comes first) the question folds to its text until asked for.
+  const [unfolded, setUnfolded] = useState(!withRequest);
   const box = useRef<HTMLTextAreaElement>(null);
   const long = contextLong(ask.context);
 
@@ -77,7 +79,12 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
       <p class="ask-q">
         <Exact text={ask.question} />
       </p>
-      {ask.context && (
+      {!unfolded && !status && (
+        <button type="button" class="dbtn ask-unfold" data-ask-unfold="" onClick={() => setUnfolded(true)}>
+          Answer this question{ask.options.length ? ` (${ask.options.length} options)` : ''}…
+        </button>
+      )}
+      {unfolded && ask.context && (
         <div class="ask-ctxwrap">
           <p class={'ask-ctx' + (long && !open ? ' clamped' : '')}>
             <Exact text={ask.context} />
@@ -94,7 +101,7 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
           {(phase === 'sent' || phase === 'sending') && !gone && <i class="dz-pulse calm" aria-hidden="true" />}
           {status}
         </p>
-      ) : (
+      ) : !unfolded ? null : (
         <div class="ask-form">
           {ask.options.length > 0 && (
             <div class="ask-opts" role="group" aria-label="Options">

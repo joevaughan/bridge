@@ -49,6 +49,17 @@
 //   POST /__dev/report?sid=<id>&kind=<k>&title=<t>   push a report live (SSE `report`)
 //   POST /__dev/prompt?sid=<id>               a new prompt: clears needs_you for a blocked report
 //   GET  /__dev/answers, GET /__dev/reads     what the browser sent
+//
+// Phase 2.3 (signed in): hosts carry `can` / `launch` (pyra launches and steers, feng steers,
+// fyre neither); sessions on pyra and feng carry `steer`. Launches: a folder under
+// /home/joe/src/new-* asks for trust, one with "broken" in it fails, others run.
+//   POST /__dev/steer?refuse=<code>[&op=prompt|interrupt|end|mode][&once=1]   refuse with a code
+//   POST /__dev/steer?answer=504[&op=…]       the host does not answer
+//   POST /__dev/steer?delay=<ms>              hold each steer answer
+//   POST /__dev/steer?launch_refuse=<code>    POST /api/launches refuses
+//   POST /__dev/steer?nolaunch=1              no host can launch
+//   POST /__dev/steer?reset=1                 all of it back, logs and launches cleared
+//   GET  /__dev/steers                        {steers:[…], launches:[…]}: what the browser sent
 //   GET /api/asks also lists two questions that belong to no session the hub knows.
 //   HUB_LIKE=1 (environment): transcripts answer only found/items/next and ignore `before`,
 //   as the 1.3 hub does today (the agent itself sends more/first and honours before).
@@ -59,6 +70,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
 import { decideScenario } from './decide-fixtures.mjs';
+import { capsFor, dirs, folders, launch, launches, launchLog, publicLaunch, resetSteer, STEER_HOSTS, steerDev, steerLog, steerOp, trust } from './steer-mock.mjs';
 import { askSessions, asksFor, liveReport, orphanAsksFor, reportsFor, requestsFor, undeliveredFor } from './ask-fixtures.mjs';
 import { agentFor, nextItem, page, snapshotFor, termFields, tickLine, transcriptFor } from './term-fixtures.mjs';
 
@@ -95,6 +107,14 @@ function world(name) {
     const asks = rich ? asksFor(now) : new Map();
     const reports = rich ? reportsFor(now) : [];
     const orphans = rich ? orphanAsksFor(now) : [];
+    // 2.3: sessions on hosts that steer carry a pane the hub knows.
+    if (rich) {
+      for (const s of sessions) if (STEER_HOSTS.has(s.host) && s.status !== 'ended' && !s.stale) s.steerable = true;
+      const iv = sessions.find((x) => x.id === 'qs-author');
+      if (iv) Object.assign(iv, { status: 'interrupted', permission_mode: 'plan' });
+      const sa = sessions.find((x) => x.id === 'songs-arranger');
+      if (sa) sa.permission_mode = 'acceptEdits';
+    }
     const undelivered = rich ? undeliveredFor(now) : [];
     worlds.set(name, { name, registry, sessions, requests, asks, reports, orphans, undelivered, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
   }
@@ -107,13 +127,18 @@ const withTokens = (hosts, mode) => (mode === 'off' ? hosts : hosts.map((h) => (
 // 1.3 fields exist only in sign-in mode for a signed-in person (as on the real hub).
 const withAgents = (hosts, mode) => (mode !== 'signedin' ? hosts : hosts.map((h) => {
   const agent = agentFor(h.host, dev.agentUp, agentSince);
-  return agent ? { ...h, agent } : h;
+  return withCaps(agent ? { ...h, agent } : h, mode);
 }));
+// 2.3: what each host lets the Bridge do (signed in only).
+function withCaps(h, mode) {
+  const c = mode === 'signedin' ? capsFor(h.host) : null;
+  return c ? { ...h, ...c } : h;
+}
 // 2.1: `request` only for a signed-in person, never for a host token or with sign-in off.
 const sessionsOut = (w, mode) =>
   mode !== 'signedin'
     ? w.sessions
-    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s) }));
+    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
 /** The hub's text-free flag: a pending question, or an unread blocked report no new prompt has cleared. */
 function needsYou(w, s) {
   const r = latestReport(w, s.id);
@@ -154,10 +179,10 @@ function stateJson(w, mode = 'off') {
   const orphans = mode === 'signedin' ? w.orphans.filter((a) => !a.answered).length : 0;
   return JSON.stringify({
     blocking: open.filter((s) => blockingOf(s) || waits(s)).length + orphans,
-    yourTurn: open.filter((s) => !s.stale && !waits(s) && s.status === 'done').length,
+    yourTurn: open.filter((s) => !s.stale && !waits(s) && (s.status === 'done' || s.status === 'interrupted')).length,
     working: open.filter((s) => !s.stale && !waits(s) && s.status === 'working').length,
     sessions: sessionsOut(w, mode),
-    hosts: withTokens(w.hosts, mode),
+    hosts: withTokens(w.hosts, mode).map((h) => withCaps(h, mode)),
   });
 }
 
@@ -350,6 +375,25 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { ...decideDev });
   }
   if (p === '/__dev/decisions' && req.method === 'GET') return json(res, 200, { decisions: decisionLog });
+  if (p === '/__dev/steer' && req.method === 'POST') {
+    const q = url.searchParams;
+    if (q.get('reset') === '1') {
+      resetSteer();
+      launches.length = 0;
+    }
+    if (q.has('refuse')) steerDev.refuse = q.get('refuse');
+    if (q.has('op')) steerDev.op = q.get('op');
+    if (q.has('once')) steerDev.once = q.get('once') === '1';
+    if (q.has('answer')) steerDev.answer = q.get('answer');
+    if (q.has('delay')) steerDev.delayMs = Number(q.get('delay')) || 0;
+    if (q.has('launch_refuse')) steerDev.launchRefuse = q.get('launch_refuse');
+    if (q.has('nolaunch')) {
+      steerDev.noLaunch = q.get('nolaunch') === '1';
+      for (const w of worlds.values()) sendState(w);
+    }
+    return json(res, 200, { ...steerDev });
+  }
+  if (p === '/__dev/steers' && req.method === 'GET') return json(res, 200, { steers: steerLog, launches: launchLog });
   if (p === '/__dev/asks' && req.method === 'POST') {
     const q = url.searchParams;
     if (q.get('reset') === '1') {
@@ -457,6 +501,36 @@ const server = createServer(async (req, res) => {
       });
       return json(res, 200, { asks: [...onSessions, ...w.orphans.filter((a) => !a.answered).map(publicAsk)], undelivered: w.undelivered });
     }
+    // ---- 2.3 ----
+    if (p === '/api/launches' && (req.method === 'GET' || req.method === 'POST')) {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      if (req.method === 'GET') return json(res, 200, { launches: launches.slice(0, 50).map(publicLaunch) });
+      if (req.headers['x-bridge-action'] !== 'launch') return json(res, 403, { error: 'missing X-Bridge-Action' });
+      const body = await readJson(req);
+      const [st, out] = launch(body, emitLaunch, (l) => addLaunched(l));
+      return json(res, st, out);
+    }
+    const lt = /^\/api\/launches\/([^/]+)\/trust$/.exec(p);
+    if (lt && req.method === 'POST') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      if (req.headers['x-bridge-action'] !== 'trust') return json(res, 403, { error: 'missing X-Bridge-Action' });
+      const [st, out] = trust(decodeURIComponent(lt[1]), await readJson(req));
+      return json(res, st, out);
+    }
+    const hd = /^\/api\/hosts\/([^/]+)\/(dirs|folders)$/.exec(p);
+    if (hd && req.method === 'GET') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const host = decodeURIComponent(hd[1]);
+      const [st, out] = hd[2] === 'dirs' ? dirs(host, url.searchParams.get('path') || '/') : folders(host);
+      return json(res, st, out);
+    }
+    const so = /^\/api\/sessions\/([^/]+)\/(prompt|interrupt|end|mode)$/.exec(p);
+    if (so && req.method === 'POST') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const s = w.sessions.find((x) => x.id === decodeURIComponent(so[1]));
+      const [st, out] = await steerOp(s, so[2], await readJson(req), req.headers['x-bridge-action'], () => sendState(w));
+      return json(res, st, out);
+    }
     const am = /^\/api\/asks\/([^/]+)\/answer$/.exec(p);
     if (am && req.method === 'POST') return answer(req, res, w, mode, decodeURIComponent(am[1]));
     const dm = /^\/api\/requests\/([^/]+)\/decision$/.exec(p);
@@ -522,6 +596,38 @@ const server = createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
   return serveStatic(req, res, p);
 });
+
+async function readJson(req) {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** 2.3: the SSE `launch` event, to every signed-in stream. */
+function emitLaunch(ev) {
+  const data = JSON.stringify(ev);
+  for (const w of worlds.values()) for (const c of w.clients) if (c.bridgeMode === 'signedin') c.write(`event: launch\ndata: ${data}\n\n`);
+}
+
+/** 2.3: a launch reached running: its session appears in the rich world. */
+function addLaunched(l) {
+  const w = world('rich');
+  const now = new Date().toISOString();
+  const p = w.registry.projects.find((x) => x.id === l.project);
+  const role = l.role || '';
+  w.sessions.push({
+    id: l.session_id, host: l.host, label: l.label, project: l.project || l.cwd.split('/').pop(), role, cwd: l.cwd, title: '', model: 'claude-opus-4-5',
+    permission_mode: l.mode, status: l.prompt ? 'working' : 'ready', status_since: now, detail: '', last_prompt: l.prompt || '', idle: false, subagents: 0,
+    need_kind: '', need_tool: '', need_agent: '', need_options: [], started_at: now, last_event_at: now, ended_at: null, end_reason: null, stale: false,
+    project_id: p ? p.id : null, project_name: p ? p.name : l.cwd.split('/').pop(), workspace_id: p ? p.workspace : null, workspace_name: null,
+    colour: p ? p.colour : null, slot: p ? w.registry.projects.indexOf(p) : null, steerable: true, tmux: 'bridge-' + l.id.slice(0, 8),
+  });
+  sendState(w);
+}
 
 /** POST /api/asks/<id>/answer (PHASE2.md section 9), recorded for shoot.py. */
 async function answer(req, res, w, mode, id) {

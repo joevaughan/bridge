@@ -34,6 +34,8 @@ import {
   Hello,
   Inventory,
   TranscriptRes,
+  parseOpRes,
+  OpRes,
 } from './wire';
 
 export interface LiveTimings {
@@ -49,6 +51,8 @@ export interface LiveTimings {
   transcriptMs: number;
   /** Keys mode falls back to watch after this long without input (section 12: 5 minutes). */
   keysIdleMs: number;
+  /** 2.3 (section 16): how long a relayed op (launch, steering, dirs) waits for the agent. */
+  relayMs: number;
 }
 
 export const DEFAULT_TIMINGS: LiveTimings = {
@@ -58,7 +62,28 @@ export const DEFAULT_TIMINGS: LiveTimings = {
   openMs: 10_000,
   transcriptMs: 10_000,
   keysIdleMs: 5 * 60_000,
+  relayMs: 20_000,
 };
+
+/** The outcome of a relayed 2.3 op. `extra` holds only the error fields the op's check let through. */
+export type OpResult<T> =
+  | { kind: 'ok'; value: T }
+  | { kind: 'error'; code: string; extra: Record<string, unknown> }
+  | { kind: 'timeout' }
+  | { kind: 'offline' };
+
+export interface OpCheck<T> {
+  /** The ok body, validated and rebuilt; null = malformed (counted, and the request waits for its time-out). */
+  ok: (body: Record<string, unknown>) => T | null;
+  /** Whitelisted extra fields of an error. */
+  err?: (error: Record<string, unknown>) => Record<string, unknown>;
+}
+
+interface OpPending {
+  check: OpCheck<unknown>;
+  done: (r: OpResult<unknown>) => void;
+  timer: NodeJS.Timeout;
+}
 
 export const TERMS_PER_PERSON = 8;
 export const TERMS_PER_HOST = 4;
@@ -99,6 +124,10 @@ export interface LiveDeps {
   /** Something the `state` event shows changed (agent, inventory). */
   changed: () => void;
   timings?: Partial<LiveTimings>;
+  /** 2.3: a `launch` frame from a host's agent (the host is the connection's, from its token). */
+  launchFrame?: (host: string, f: { launch: string; state: string; code: string | null }) => void;
+  /** 2.3: a host's agent became ready, or went away. */
+  hostState?: (host: string, connected: boolean) => void;
 }
 
 /** `GET /api/hosts` gains this per host whose agent has connected since the hub started. */
@@ -166,6 +195,10 @@ interface AgentConn {
   malformed: number;
   terms: Map<string, Term>;
   pending: Map<string, Pending>;
+  /** 2.3 ops in flight, by request id. */
+  ops: Map<string, OpPending>;
+  /** Ops that timed out: a late answer is dropped quietly, not counted as malformed. */
+  opsLate: Set<string>;
   /** Terminal ids recently closed or unknown, so late frames for them are not counted as malformed. */
   stale: Set<string>;
   helloTimer: NodeJS.Timeout | null;
@@ -448,6 +481,8 @@ export class Live {
       malformed: 0,
       terms: new Map(),
       pending: new Map(),
+      ops: new Map(),
+      opsLate: new Set(),
       stale: new Set(),
       helloTimer: null,
     };
@@ -481,6 +516,11 @@ export class Live {
       p.resolve({ status: 503, body: { error: 'agent_offline' } });
       conn.pending.delete(id);
     }
+    for (const [id, p] of conn.ops) {
+      clearTimeout(p.timer);
+      conn.ops.delete(id);
+      p.done({ kind: 'offline' });
+    }
     if (this.agents.get(conn.host) === conn) this.agents.delete(conn.host);
     if (conn.ready) {
       const r = this.records.get(conn.host);
@@ -489,6 +529,7 @@ export class Live {
         r.since = this.iso();
       }
       if (exitReason !== 'agent_replaced') this.d.log(`agent: ${logSafe(conn.host)} disconnected`);
+      this.d.hostState?.(conn.host, false);
       this.d.changed();
     }
   }
@@ -506,7 +547,23 @@ export class Live {
     this.touch(conn.ws);
     if (conn.gone) return;
     if (isBinary) return this.bad(conn, 'a binary frame');
-    const f = parseAgentFrame(String(data));
+    const raw = String(data);
+    // 2.3: an answer to an op the hub sent is checked against that op, not as a transcript.
+    if (conn.ready && (conn.ops.size > 0 || conn.opsLate.size > 0) && raw.includes('"res"')) {
+      let o: unknown = null;
+      try {
+        o = JSON.parse(raw);
+      } catch {
+        /* falls through to the malformed path */
+      }
+      const r = parseOpRes(o);
+      if (r && conn.ops.has(r.id)) return this.agentOpRes(conn, r);
+      if (r && conn.opsLate.has(r.id)) {
+        conn.opsLate.delete(r.id);
+        return;
+      }
+    }
+    const f = parseAgentFrame(raw);
     if (!f) return this.bad(conn, 'a malformed frame');
     if (!conn.ready) {
       if (f.t !== 'hello') return this.bad(conn, `${f.t} before hello`);
@@ -520,6 +577,9 @@ export class Live {
         return this.agentInventory(conn, f.inventory);
       case 'res':
         return this.agentRes(conn, f.id, f.res);
+      case 'launch':
+        this.d.launchFrame?.(conn.host, f);
+        return;
       default:
         return this.agentTerm(conn, f);
     }
@@ -556,6 +616,7 @@ export class Live {
       features: { transcripts: this.signinOn, terminals: this.signinOn },
     });
     this.d.log(`agent: ${logSafe(conn.host)} ready (agent ${logSafe(h.agent_version)}, caps ${h.caps.join(',') || 'none'})`);
+    this.d.hostState?.(conn.host, true);
     this.d.changed();
   }
 
@@ -582,7 +643,44 @@ export class Live {
     p.resolve({ status, body: { error: r.code } });
   }
 
-  private agentTerm(conn: AgentConn, f: Exclude<AgentFrame, Hello | { t: 'inventory' } | { t: 'res' }>): void {
+  private agentOpRes(conn: AgentConn, r: OpRes): void {
+    const p = conn.ops.get(r.id)!;
+    if (r.ok) {
+      const value = p.check.ok(r.body);
+      if (value === null) return this.bad(conn, 'a malformed answer');
+      conn.ops.delete(r.id);
+      clearTimeout(p.timer);
+      return p.done({ kind: 'ok', value });
+    }
+    conn.ops.delete(r.id);
+    clearTimeout(p.timer);
+    p.done({ kind: 'error', code: r.code, extra: p.check.err ? p.check.err(r.error) : {} });
+  }
+
+  /** 2.3: the connected, ready agent of a host, as the hub knows it: caps and hello. */
+  hostAgent(host: string): { caps: Set<string>; hello: Hello } | null {
+    const c = this.agents.get(host.toLowerCase());
+    return c && c.ready && !c.gone && c.hello ? { caps: c.caps, hello: c.hello } : null;
+  }
+
+  /** 2.3: sends one op (`{"t":"req","id","op",…}`) to a host's agent and waits up to relayMs for its answer. */
+  request<T>(host: string, payload: Record<string, unknown>, check: OpCheck<T>, timeoutMs = this.t.relayMs): Promise<OpResult<T>> {
+    const conn = this.agents.get(host.toLowerCase());
+    if (!conn || !conn.ready || conn.gone) return Promise.resolve({ kind: 'offline' });
+    const id = newId();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        conn.ops.delete(id);
+        conn.opsLate.add(id);
+        if (conn.opsLate.size > 200) conn.opsLate.delete(conn.opsLate.values().next().value as string);
+        resolve({ kind: 'timeout' });
+      }, timeoutMs);
+      conn.ops.set(id, { check: check as OpCheck<unknown>, done: resolve as (r: OpResult<unknown>) => void, timer });
+      send(conn.ws, { ...payload, t: 'req', id });
+    });
+  }
+
+  private agentTerm(conn: AgentConn, f: Exclude<AgentFrame, Hello | { t: 'inventory' } | { t: 'res' } | { t: 'launch' }>): void {
     const t = conn.terms.get(f.term);
     if (!t) {
       // Late frames for a terminal the hub already closed are normal and dropped. A

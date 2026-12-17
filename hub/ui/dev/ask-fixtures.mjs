@@ -101,6 +101,7 @@ export function reportsFor(now) {
     }),
     R(26, 'songs-arranger', 'pyra', 'songs/arranger', 'progress', 'Second verse: fill rewritten', 'The fill now answers the pipes instead of doubling them.'),
     R(18, 'ifec-reviewer', 'pyra', 'ifec/reviewer', 'progress', 'Looking at the cooldown tracker\u2019s update loop', 'The loop runs every frame; a 0.1 s throttle looks safe.'),
+    R(12, 'ask-quills', 'pyra', 'quills-and-swoon/publisher', 'progress', 'EPUB build: 14 of 14 chapters converted', 'Images and the table of contents are in; the cover is waiting on the builder subagent.', { unread: true }),
     R(9, 'tintean-lead', 'pyra', 'tintean/lead-dev', 'done', 'Realm-transfer matching rule written, behind a setting', 'Off by default; the officer is asked when a match is ambiguous.', { unread: true }),
     R(285, 'qs-editor', 'pyra', 'quills-and-swoon/editor', 'progress', 'Market scene cut from 3,100 to 2,200 words \u202e(odd title test)', 'A title with a right-to-left override, to show that agent text cannot reorder itself.'),
   ];
@@ -131,6 +132,7 @@ export function undeliveredFor(now) {
   const ago = (m) => new Date(now - m * MIN).toISOString();
   return [
     { id: 'ak-old-1', host: 'pyra', session_id: 'songs-arranger', label: 'songs/arranger', question: 'Should the reel end on the pipes alone, or with the whole band for the last two bars?', answer: { text: 'Whole band for the last two bars, pipes hold the final note.', option: null }, answered_by: 'joe', answered_at: ago(50), reason: 'server_gone' },
+    { id: 'ak-old-3', host: 'pyra', session_id: 'ask-quills', label: 'quills-and-swoon/publisher', question: 'Use the 2024 cover or the new one for the preview build?', answer: { text: 'The new one.', option: null }, answered_by: 'joe', answered_at: ago(40), reason: 'server_gone' },
     { id: 'ak-old-2', host: 'feng', session_id: null, label: '', question: 'Rename the dotfiles branch to main?', answer: { text: '', option: 0 }, answered_by: 'joe', answered_at: ago(80), reason: 'session_ended' },
   ];
 }
