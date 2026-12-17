@@ -370,3 +370,38 @@ Agent 0.3.0. Tested against real tmux 3.4 and a stand-in program that draws each
 5. **Dialogs drawn without a box** (permission and trust on both hosts): no status area is drawn under them in any capture. If one ever were, its text would count as dialog signs. A test appends hostile lines under real boxless dialogs: none of them then reads as idle, working, exit_dialog or trust, and trust keeps its pointer or reads `unknown`.
 6. **Unknown on purpose / not tested with a status line:** the slash-command list after `/exit` (used by `session.end`). I have no capture of it with a status line, and the reader still wants only `/…` lines under the box. So `session.end` on a status-line host may answer `state_changed` (Ctrl-U clears the pasted `/exit`) until such a capture shows where the custom lines go. The same goes for `ctrl+c again to exit` and the `@` file picker: no capture with a status line.
 7. **fyre fixtures** (`agent/src/tmux/fixtures/real-win-*`, 16, `verified: true`): every one reads as a person would, except `idle-manual` and `idle-plan`. Those two were taken with `NO_COLOR=1`, so the suggestion is not dim, and they read **not empty**. That is safe (`input_not_empty`), but it blocks prompts on such a host; the psmux server must be started without `NO_COLOR`. `← 1 agent` on the mode line, the `tmux focus-events off …` hint above the box, the PowerShell dialog with only `1. Yes` / `2. No`, `C:\…` paths and CRLF line ends (tested) disturb no reading. No reconstructed or Linux fixture changed its reading.
+
+## fyre agent: psmux
+
+`bridge-agent` 0.4.0, section 21. Everything below ran against tmux 3.4 with the psmux path forced (`FORCE_PSMUX`, a symbol key that only tests can set), unless it says "never ran".
+
+1. **Flavour:** `<bin> -V` is read once per `TmuxSessions` (one shared detection, retried while it fails). A line beginning `psmux ` means psmux, which needs 3.4.0 or newer. The daemon's `TmuxProvider.available()` is now false for psmux, so there are no terminals or keys through psmux in 0.4.0.
+2. **Refusal codes I chose** where section 21 names none:
+   - A `session` that fails the name pattern: `not_steerable`, the same as a missing one.
+   - A socket that is not `/tmp/psmux-<pid>/<ns>`: `bad_request`.
+   - Another namespace: `not_claude`, as for another tmux server.
+   - No such session or pane: `not_found`. Real tmux 3.4 can answer some missing targets with exit 0 and another session's line; that reads `not_steerable`. Both refuse before any key.
+   - The answer naming another session or pane, or a server pid that is not the hook's: `not_steerable`.
+3. **Added beyond the text:**
+   - The pane must be listed by `list-panes -t =S:`. tmux resolves `=S2:.%N` to a pane of another session and reports S2 as its session; on psmux the server-pid check would catch that.
+   - Every psmux read checks the session name and the server pid again.
+   - The agent kills its own session by name only after `#{session_id}` and `#{pid}` are unchanged.
+   - Children of the agent get no `PSMUX_*` variables: `PSMUX_TARGET_SESSION` redirects commands (multi-session run M8.e).
+   - Option commands use `=S:`, because tmux refuses `set-option -t =S`.
+   - New-session reads its ids with `display-message` instead of `-P -F` (not measured on psmux).
+   - `launch.claude` is passed as written: a name on PATH, not the resolved path. On Windows only an `.exe` counts as Claude Code.
+4. **Failure in the middle of a paste:** `ESC[201~` is always sent. Ctrl-U is sent only when a fresh read shows the same session, so a session that replaced it never loses its draft. `pasted_removed` is true only when both were sent. Section 21 says Ctrl-U always.
+5. **Never ran against psmux; checked only by unit tests fed with the fyre values:**
+   - `parsePsmuxSocket` on a real hook's `TMUX`.
+   - `startLineMatches` against psmux's real `#{pane_start_command}`. On tmux the line matches exactly.
+   - `isClaudeCommand` against `claude` / `claude.exe` as psmux reports it.
+   - The `win32` branch of `findExecutable`.
+   - `sameFolder` and `realpathSync.native` on 8.3 short paths.
+   - Windows roots in `parseSessionSettings`.
+   - `muxDoctor`'s `show-environment -g`. Each psmux session has its own server, so I do not know which server answers. With no session running it says "not checked".
+   - `list-panes -t =S:` and the chained `capture-pane … ; display-message …`, both with `=S:.%N`, on psmux.
+   - A `send-keys -H` call of 1,000 hex words on Windows (about 3 KB of command line).
+6. **Open:**
+   - The default `launch.roots` is `["/"]`. On Windows the agent resolves it to the current drive's root, but `"/"` is what `hello` advertises to the hub. agent-shell should pass drive roots. I did not check how the hub treats `"/"` for a Windows host.
+   - `hello.tmux` stays null for a provider whose kind is not `"tmux"`, so the hub never learns the psmux version.
+   - Session names with `.` (allowed by psmux) can never be steered, by the pattern.

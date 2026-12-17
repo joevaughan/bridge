@@ -1,25 +1,31 @@
 #!/usr/bin/env node
-// steer-proof: drive the host agent's 2.3 operations directly against the
-// DEFAULT tmux server, for the proof with real Claude Code. No hub, no
-// daemon, no ~/.config/bridge-agent/config.json: launch and steer are ON here,
-// with roots from --root. Same code as the daemon (dist/tmux/sessions.js),
+// steer-proof: drive the host agent's operations directly against a tmux (or
+// psmux) server, for the proofs with real Claude Code. No hub, no daemon, no
+// ~/.config/bridge-agent/config.json: launch and steer are ON here, with roots
+// from --root. Same code as the daemon and agent-shell (dist/tmux/sessions.js),
 // same checks, same refusals.
 //
 // Build first, in agent/:   npm ci && npm run build
 //
-// Usage (every command needs --i-am-testing):
+// Usage (every command needs --i-am-testing). <pane> is %N on tmux, and
+// "<session> %N" on psmux (two words: the session's name, then the pane id):
+//   node scripts/steer-proof.mjs --i-am-testing doctor
 //   node scripts/steer-proof.mjs --i-am-testing list
-//   node scripts/steer-proof.mjs --i-am-testing classify %N
-//   node scripts/steer-proof.mjs --i-am-testing save %N <name>
+//   node scripts/steer-proof.mjs --i-am-testing classify <pane>
+//   node scripts/steer-proof.mjs --i-am-testing save <pane> <name>
 //   node scripts/steer-proof.mjs --i-am-testing launch --cwd <dir> --mode <default|acceptEdits|plan|auto> [--label a/b] [--prompt "…"]
 //   node scripts/steer-proof.mjs --i-am-testing trust <launch-id> yes|no
-//   node scripts/steer-proof.mjs --i-am-testing prompt %N "<text>" [--clear]
-//   node scripts/steer-proof.mjs --i-am-testing interrupt %N
-//   node scripts/steer-proof.mjs --i-am-testing end %N [--force]
-//   node scripts/steer-proof.mjs --i-am-testing mode %N <default|acceptEdits|plan|auto>
+//   node scripts/steer-proof.mjs --i-am-testing prompt <pane> "<text>" [--clear]
+//   node scripts/steer-proof.mjs --i-am-testing interrupt <pane>
+//   node scripts/steer-proof.mjs --i-am-testing end <pane> [--force]
+//   node scripts/steer-proof.mjs --i-am-testing mode <pane> <default|acceptEdits|plan|auto>
 //   node scripts/steer-proof.mjs --i-am-testing dirs <path>
-// Options: --root <dir> (repeatable; default $HOME and /tmp), --claude <bin> (default claude),
-//          --fixtures <dir> (save target; default src/tmux/fixtures).
+// Options: --bin <tmux|psmux|path> (default tmux), --ns <namespace> (passed as -L; REQUIRED
+//          with psmux, so the person's own sessions are never touched; default: the default
+//          server on tmux), --root <dir> (repeatable; default the home folder and the temp folder),
+//          --claude <bin> (default claude), --fixtures <dir> (save target; default src/tmux/fixtures),
+//          --socket <s> (psmux: the hook's socket to present, e.g. from `echo $env:TMUX` in the
+//          pane up to the first comma; default /tmp/psmux-<that session's server pid>/<ns>).
 // While `launch` waits at needs_trust, answer with a line `trust <launch-id> yes|no`
 // (or just `yes` / `no`) on its stdin, or by running the `trust` command above.
 // Exit: 0 ok:true, 2 refused (the code is printed), 1 tool error.
@@ -43,6 +49,8 @@ let dist;
 try {
   dist = {
     sessions: require(path.join(AGENT, "dist", "tmux", "sessions.js")),
+    factory: require(path.join(AGENT, "dist", "tmux", "factory.js")),
+    psmux: require(path.join(AGENT, "dist", "tmux", "psmux.js")),
     runner: require(path.join(AGENT, "dist", "tmux", "runner.js")),
     procs: require(path.join(AGENT, "dist", "procs.js")),
     classify: require(path.join(AGENT, "dist", "tmux", "classify.js")),
@@ -71,18 +79,34 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--prompt") flags.prompt = val();
   else if (a === "--claude") flags.claude = val();
   else if (a === "--fixtures") flags.fixtures = val();
+  else if (a === "--bin") flags.bin = val();
+  else if (a === "--ns") flags.ns = val();
+  else if (a === "--socket") flags.socket = val();
+  // Hidden, for this tool's own tests only: the psmux code path against real tmux.
+  else if (a === "--test-force-psmux") flags.forcePsmux = true;
   else if (a.startsWith("--")) die(`unknown option ${a}`);
   else pos.push(a);
 }
 if (!flags.testing) die("refusing to run without --i-am-testing (this tool sends keys to real Claude Code sessions)");
-console.error("steer-proof: this sends keys to REAL Claude Code sessions on the default tmux server (no hub involved).");
+if (flags.ns !== undefined && !/^[A-Za-z0-9._-]{1,64}$/.test(flags.ns)) die("--ns: letters, digits, . _ - only");
 
-const roots = (flags.roots.length ? flags.roots : [os.homedir(), "/tmp"]).map((r) => path.resolve(r));
-const tmux = dist.runner.defaultTmux;
-const ops = new dist.sessions.TmuxSessions(tmux, {
-  launch: { roots, modes: ["default", "acceptEdits", "plan", "auto"], max: 8, claude: flags.claude ?? "claude" },
+const bin = flags.bin ?? "tmux";
+const base = { bin, args: flags.ns ? ["-L", flags.ns] : [] };
+const ns = flags.ns ?? "default";
+const tmpRoot = process.platform === "win32" ? os.tmpdir() : "/tmp";
+const roots = (flags.roots.length ? flags.roots : [os.homedir(), tmpRoot]).map((r) => path.resolve(r));
+const claudeBin = flags.claude ?? "claude";
+const ops = new dist.sessions.TmuxSessions(base, {
+  launch: { roots, modes: ["default", "acceptEdits", "plan", "auto"], max: 8, claude: claudeBin },
   steer: { modes: ["default", "acceptEdits", "plan", "auto"] },
+  ...(flags.forcePsmux ? { [dist.sessions.FORCE_PSMUX]: true } : {}),
 });
+const mux = await ops.multiplexer();
+if (!mux) die(`${bin} was not found or did not answer -V`);
+const psmux = mux.flavour === "psmux";
+if (psmux && flags.ns === undefined) die("psmux needs --ns <namespace>: this tool runs only inside a private namespace there");
+const tmux = { ...base, flavour: mux.flavour };
+console.error(`steer-proof: this sends keys to REAL Claude Code sessions on ${mux.flavour} ${mux.version ?? "?"} (${bin}), namespace ${ns} (no hub involved).`);
 
 const print = (o) => console.log(JSON.stringify(o, null, 2));
 function finish(res) {
@@ -92,16 +116,34 @@ function finish(res) {
   process.exit(2);
 }
 
-async function socket() {
+/** The socket the hook would report for the pane: tmux #{socket_path}; psmux /tmp/psmux-<server pid>/<ns> (or --socket). */
+async function socket(p) {
+  if (psmux) {
+    if (flags.socket) return flags.socket;
+    const r = await dist.runner.runTmux(tmux, ["display-message", "-p", "-t", dist.psmux.sessionTarget(p.session) + ":", "#{pid}"]);
+    if (r.code !== 0) die(`no psmux session ${p.session} in namespace ${ns}`);
+    return `/tmp/psmux-${r.stdout.trim()}/${ns}`;
+  }
+  if (flags.socket) return flags.socket;
   const r = await dist.runner.runTmux(tmux, ["display-message", "-p", "#{socket_path}"]);
-  if (r.code !== 0) die("no tmux server is running (default socket)");
+  if (r.code !== 0) die(`no tmux server is running (${flags.ns ? `-L ${flags.ns}` : "default socket"})`);
   return r.stdout.trim();
 }
 
-function needPane(p) {
-  if (!/^%\d+$/.test(p ?? "")) die("a pane id like %3 is needed");
-  return p;
+/** <pane> at pos[i]: "%N" on tmux; "<session> %N" on psmux. Returns { pane, session, next }. */
+function needPane(i) {
+  if (psmux) {
+    const session = pos[i];
+    const pane = pos[i + 1];
+    if (!dist.psmux.SESSION_NAME_RE.test(session ?? "") || !/^%\d+$/.test(pane ?? "")) die("on psmux a pane is given as <session> <%N>, e.g. bridge-1a2b3c4d %1");
+    return { pane, session, next: i + 2 };
+  }
+  const pane = pos[i];
+  if (!/^%\d+$/.test(pane ?? "")) die("a pane id like %3 is needed");
+  return { pane, session: undefined, next: i + 1 };
 }
+
+const steer = async (op, p, extra = {}) => ops.request(op, { pane: p.pane, ...(p.session ? { session: p.session } : {}), socket: await socket(p), ...extra });
 
 function plainTail(capture, n = 12) {
   const lines = capture.split("\n").map((l) => dist.classify.stripSgr(l).replace(/\s+$/, ""));
@@ -114,33 +156,51 @@ const summary = (c) => ({ state: c.state, mode: c.mode, inputEmpty: c.inputEmpty
 const cmd = pos[0];
 try {
   switch (cmd) {
+    case "doctor": {
+      let problems = 0;
+      for (const l of await dist.factory.muxDoctor(base, claudeBin)) {
+        if (!l.ok) problems++;
+        console.log(`${l.ok ? "ok     " : "PROBLEM"} ${l.text}`);
+      }
+      process.exit(problems ? 1 : 0);
+    }
     case "list": {
-      const r = await dist.runner.runTmux(tmux, ["list-panes", "-a", "-F", "#{pane_id}~|~#{pane_tty}~|~#{session_name}"]);
-      if (r.code !== 0) die("no tmux server is running (default socket)");
-      const procs = await dist.procs.claudeProcs();
+      const r = await dist.runner.runTmux(tmux, ["list-panes", "-a", "-F", "#{pane_id}~|~#{pane_tty}~|~#{pane_current_command}~|~#{pane_current_path}~|~#{session_name}"]);
+      if (r.code !== 0) die(`no ${mux.flavour} server is running (${flags.ns ? `-L ${flags.ns}` : "default socket"})`);
+      // psmux (Windows): no /proc or ps; a pane runs Claude Code when its current command is claude's executable.
+      const procs = psmux ? [] : await dist.procs.claudeProcs();
       const out = [];
-      for (const line of r.stdout.split("\n").filter(Boolean)) {
-        const [pane, tty, ...name] = line.split("~|~");
-        const p = procs.find((x) => x.tty === tty);
-        if (!p) continue;
-        const read = await ops.read(pane);
-        out.push({ pane, session: name.join("~|~"), pid: p.pid, cwd: p.cwd, ...(read ? summary(read.cls) : { state: "gone" }) });
+      for (const line of r.stdout.split(/\r?\n/).filter(Boolean)) {
+        const [pane, tty, cmd, cwd, ...name] = line.split("~|~");
+        const session = name.join("~|~");
+        let where;
+        if (psmux) {
+          if (!dist.psmux.isClaudeCommand(cmd, claudeBin) || !dist.psmux.SESSION_NAME_RE.test(session)) continue;
+          where = { cwd };
+        } else {
+          const p = procs.find((x) => x.tty === tty);
+          if (!p) continue;
+          where = { pid: p.pid, cwd: p.cwd };
+        }
+        const read = await ops.read(pane, psmux ? session : undefined);
+        out.push({ pane, session, ...where, ...(read ? summary(read.cls) : { state: "gone" }) });
       }
       print(out);
       process.exit(0);
     }
     case "classify": {
-      const read = await ops.read(needPane(pos[1]));
-      if (!read) die(`no such pane ${pos[1]}`);
+      const p = needPane(1);
+      const read = await ops.read(p.pane, p.session);
+      if (!read) die(`no such pane ${p.session ? p.session + " " : ""}${p.pane}`);
       print({ ...summary(read.cls), last_lines: plainTail(read.capture) });
       process.exit(0);
     }
     case "save": {
-      const pane = needPane(pos[1]);
-      const name = pos[2];
+      const p = needPane(1);
+      const name = pos[p.next];
       if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(name ?? "")) die("save needs a name: lower-case letters, digits and -");
-      const read = await ops.read(pane);
-      if (!read) die(`no such pane ${pane}`);
+      const read = await ops.read(p.pane, p.session);
+      if (!read) die(`no such pane ${p.session ? p.session + " " : ""}${p.pane}`);
       const dir = path.resolve(flags.fixtures ?? path.join(AGENT, "src", "tmux", "fixtures"));
       const txt = path.join(dir, `real-${name}.txt`);
       if (fs.existsSync(txt)) die(`${txt} exists; choose another name`);
@@ -150,7 +210,7 @@ try {
       fs.writeFileSync(txt, read.capture + "\n");
       fs.writeFileSync(
         path.join(dir, `real-${name}.json`),
-        JSON.stringify({ _source: `real capture-pane -p -e of ${pane}, ${new Date().toISOString()}`, verified: false, expected, got }, null, 2) + "\n",
+        JSON.stringify({ _source: `real capture-pane -p -e of ${p.session ? p.session + " " : ""}${p.pane} (${mux.flavour} ${mux.version ?? "?"}, ${process.platform}), ${new Date().toISOString()}`, verified: false, expected, got }, null, 2) + "\n",
       );
       print({ saved: [txt, path.join(dir, `real-${name}.json`)], got });
       console.error('next: check the pane yourself; correct "expected" if it is wrong, then set "verified": true');
@@ -202,30 +262,34 @@ try {
         }
       }
       process.stdin.pause();
-      print({ done: final.state, launch, tmux: res.tmux, pane: res.pane, session_id: res.session_id, ...(final.code ? { code: final.code } : {}) });
+      print({ done: final.state, launch, tmux: res.tmux, session: res.tmux, pane: res.pane, session_id: res.session_id, ...(final.code ? { code: final.code } : {}) });
+      if (psmux) console.error(`steer it as: ${res.tmux} ${res.pane}`);
       process.exit(final.state === "running" ? 0 : 2);
     }
     case "prompt": {
-      const text = pos[2];
-      if (text === undefined) die('prompt %N "<text>" [--clear]');
-      finish(await ops.request("session.prompt", { pane: needPane(pos[1]), socket: await socket(), text, clear: flags.clear }));
+      const p = needPane(1);
+      const text = pos[p.next];
+      if (text === undefined) die('prompt <pane> "<text>" [--clear]');
+      finish(await steer("session.prompt", p, { text, clear: flags.clear }));
       break;
     }
     case "interrupt":
-      finish(await ops.request("session.interrupt", { pane: needPane(pos[1]), socket: await socket() }));
+      finish(await steer("session.interrupt", needPane(1)));
       break;
     case "end":
-      finish(await ops.request("session.end", { pane: needPane(pos[1]), socket: await socket(), force: flags.force }));
+      finish(await steer("session.end", needPane(1), { force: flags.force }));
       break;
-    case "mode":
-      finish(await ops.request("session.mode", { pane: needPane(pos[1]), socket: await socket(), mode: pos[2] }));
+    case "mode": {
+      const p = needPane(1);
+      finish(await steer("session.mode", p, { mode: pos[p.next] }));
       break;
+    }
     case "dirs":
       if (!pos[1]) die("dirs <path>");
       finish(await ops.request("fs.dirs", { path: path.resolve(pos[1]) }));
       break;
     default:
-      die("commands: list, classify, save, launch, trust, prompt, interrupt, end, mode, dirs (see the header of this file)");
+      die("commands: doctor, list, classify, save, launch, trust, prompt, interrupt, end, mode, dirs (see the header of this file)");
   }
 } catch (e) {
   die(e?.message ?? String(e));

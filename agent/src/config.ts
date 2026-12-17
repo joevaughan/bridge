@@ -79,18 +79,24 @@ export function parseModes(v: unknown, where: string): SteerMode[] {
   return out;
 }
 
-function parseLaunch(v: unknown): LaunchConfig {
+function parseLaunch(v: unknown, platform: string = process.platform): LaunchConfig {
   const c = defaultLaunchConfig();
   if (v === undefined) return c;
   if (!isObj(v)) throw new ConfigError("launch must be an object");
   for (const k of Object.keys(v)) if (!LAUNCH_KEYS.has(k)) throw new ConfigError(`unknown launch key "${k}"`);
   if (v.roots !== undefined) {
     if (!Array.isArray(v.roots) || v.roots.length === 0) throw new ConfigError("launch.roots must be a non-empty list of absolute folders");
+    const P = platform === "win32" ? path.win32 : path.posix;
     c.roots = v.roots.map((r, i) => {
       if (typeof r !== "string" || r === "" || r.includes("\0")) throw new ConfigError(`launch.roots[${i}] must be a folder path`);
-      const p = expandHome(r);
-      if (!path.isAbsolute(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) is not absolute; write it starting with / (or ~/)`);
-      return path.resolve(p);
+      const p = expandHome(r, platform);
+      if (platform === "win32") {
+        // Drive paths only: UNC (\\server\share) and device paths (\\?\C:\) are refused (section 21.6).
+        if (!/^[A-Za-z]:[\\/]/.test(p) || /^[\\/]{2}/.test(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) must be a drive path such as E:\\src (UNC paths are not allowed)`);
+        return P.resolve(p);
+      }
+      if (!P.isAbsolute(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) is not absolute; write it starting with / (or ~/)`);
+      return P.resolve(p);
     });
   }
   if (v.modes !== undefined) c.modes = parseModes(v.modes, "launch.modes");
@@ -101,9 +107,15 @@ function parseLaunch(v: unknown): LaunchConfig {
   if (v.claude !== undefined) {
     const b = v.claude;
     if (typeof b !== "string" || b === "" || /[\x00-\x1f;]/.test(b)) throw new ConfigError("launch.claude must be a command name or an absolute path (no control characters or ;)");
-    const p = b.includes("/") ? expandHome(b) : b;
-    if (p.includes("/") && !path.isAbsolute(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or an absolute path");
-    c.claude = p;
+    if (platform === "win32") {
+      const p = /[\\/]/.test(b) ? expandHome(b, platform) : b;
+      if (/[\\/]/.test(p) && !/^[A-Za-z]:[\\/]/.test(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or a drive path (e.g. C:\\Users\\me\\.local\\bin\\claude.exe)");
+      c.claude = p;
+    } else {
+      const p = b.includes("/") ? expandHome(b) : b;
+      if (p.includes("/") && !path.isAbsolute(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or an absolute path");
+      c.claude = p;
+    }
   }
   return c;
 }
@@ -140,7 +152,16 @@ export function checkUrl(raw: unknown): string {
 /** Spaces that look like indentation but that JSON does not accept as whitespace. */
 const ODD_SPACES = /[\u00A0\u1680\u2000-\u200B\u202F\u205F\u3000\uFEFF]/;
 
-export function parseConfig(text: string): Config {
+/**
+ * The `launch` and `steer` objects of config.json, validated by the same
+ * rules, for an embedder that keeps its own configuration (agent-shell).
+ * Throws ConfigError. `platform` decides the path rules (default: this one).
+ */
+export function parseSessionSettings(launch: unknown, steer: unknown, platform: string = process.platform): { launch: LaunchConfig; steer: SteerConfig } {
+  return { launch: parseLaunch(launch, platform), steer: parseSteer(steer) };
+}
+
+export function parseConfig(text: string, platform: string = process.platform): Config {
   let obj: unknown;
   try {
     obj = JSON.parse(text);
@@ -176,7 +197,7 @@ export function parseConfig(text: string): Config {
       allow[k as keyof Allow] = a[k] as boolean;
     }
   }
-  const launch = parseLaunch(o.launch);
+  const launch = parseLaunch(o.launch, platform);
   const steer = parseSteer(o.steer);
   return { url, host: o.host, tokenFile, allow, launch, steer };
 }

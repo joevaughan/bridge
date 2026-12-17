@@ -275,6 +275,51 @@ no test framework and never throws; assert on `result.ok` in your own test
 and print `result.checks` when it fails. `TmuxProvider` passes it in this
 repository's tests.
 
+**Adding session operations to your provider (psmux on Windows, 0.4.0)**
+
+A provider gets the launch and steer caps from its `sessions` (a
+`SessionOps`). agent-shell keeps its own terminals and adds the psmux
+operations (docs/PHASE2.md section 21) beside them:
+
+```ts
+import { createAgent, createSessionOps, withSessionOps } from "bridge-agent";
+
+const r = await createSessionOps({
+  bin: "psmux",                       // the multiplexer: name on PATH or a path
+  args: ["-L", "bridge"],             // optional: before every subcommand (a namespace)
+  launch: { roots: ["E:\\src"], claude: "claude" },   // config.json's `launch` object, same rules
+  steer: { modes: ["default", "plan"] },              // config.json's `steer` object
+});
+// r: { ops: SessionOps, flavour: "psmux" | "tmux", version: string | null, launchOff: string | null }
+//  | { ops: null, reason: string }          (missing, or psmux older than 3.4.0 / tmux older than 3.2)
+// Rejects with ConfigError for bad settings (UNC roots, bypassPermissions, ...).
+if (r.ops) {
+  if (r.launchOff) log(r.launchOff);   // e.g. launch.claude has a space: launching off, steering on
+  const agent = createAgent({ ..., terminals: withSessionOps(myProvider, r.ops), allow: { launch: true, steer: true } });
+}
+```
+
+- `createSessionOps(options: SessionOpsOptions): Promise<SessionOpsResult>`
+  loads the session code on first call (the entry itself loads none). It
+  runs `<bin> -V` once: a line beginning `psmux ` makes everything follow
+  section 21 (panes addressed as `=S:.%N`, steering needs the hook's
+  `session`, prompts typed as `send-keys -H` bytes, only token arguments at
+  start). On psmux, `launch.claude` must be a name on PATH or a path
+  without spaces (letters, digits and `. _ : \ / = + -`); otherwise `launchOff`
+  says why and launching is not advertised.
+- `withSessionOps(terminals: TerminalProvider, ops: SessionOps): TerminalProvider`
+  returns a provider with `terminals`' kind, `list`, `open`, `available` and
+  `version`, and `ops` as its `sessions`. The agent then advertises
+  `terminals`/`keys` from `terminals.available()`, and `launch`/`steer` from
+  `ops.launchInfo()`/`ops.canSteer()`, each only when the host's `allow`
+  switches are on. `hello.terminal_kind` is `terminals.kind`.
+- The daemon's own `TmuxProvider` reports `available() === false` for psmux:
+  the Bridge's Terminal view of psmux sessions is not part of 0.4.0.
+- The psmux server keeps the environment of whatever started it. Start it
+  from a shell without `NO_COLOR`, or Claude Code's greyed suggestions read
+  as typed text and prompts are refused `input_not_empty` (fails safe).
+  `node scripts/steer-proof.mjs --i-am-testing --bin psmux --ns <ns> doctor` checks.
+
 ## Tests
 
 `npm test` builds and runs unit tests plus integration tests against real
