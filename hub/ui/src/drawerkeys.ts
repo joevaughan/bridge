@@ -1,6 +1,6 @@
 // Keyboard rules for the cards and the drawer (docs/PHASE1.md section 13). Pure.
 
-export type DrawerKind = 'terminal' | 'transcript';
+export type DrawerKind = 'terminal' | 'transcript' | 'report';
 
 export interface KeyLike {
   key: string;

@@ -2,6 +2,7 @@
 // sections 1.3 and 1.4) and docs/PHASE1.md (sections 1.2, 1.3 and 2).
 // The UI relies on nothing else.
 import type { DecisionRequest } from './decide';
+import type { Ask, SessionReport } from './reports';
 
 export type Status = 'ready' | 'working' | 'needs_permission' | 'needs_input' | 'done' | 'ended';
 
@@ -44,6 +45,12 @@ export interface Session {
   transcript?: boolean;
   /** Phase 2.1 (PHASE2.md 4): a pending permission request or question the hook is waiting on. */
   request?: DecisionRequest | null;
+  /** Phase 2.2 (PHASE2.md 9): a question the agent is waiting on, for a signed-in person only. */
+  ask?: Ask | null;
+  /** Phase 2.2: the session's latest report. */
+  report?: SessionReport | null;
+  /** 2.2: the hub says this session waits on you (pending question or unread blocked report). */
+  needs_you?: boolean;
 }
 
 export interface TerminalRef {
