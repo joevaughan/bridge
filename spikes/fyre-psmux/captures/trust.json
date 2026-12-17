@@ -1,0 +1,12 @@
+{
+ "name": "trust",
+ "said": {
+  "state": "trust",
+  "mode": null,
+  "inputEmpty": false,
+  "detail": "trust: Quick safety check + enter to confirm",
+  "pointer": "no"
+ },
+ "right": true,
+ "should_be": null
+}

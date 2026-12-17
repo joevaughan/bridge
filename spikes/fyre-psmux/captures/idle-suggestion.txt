@@ -1,0 +1,50 @@
+[0m
+[0m ▐▛███▛█   Claude Code v2.1.351[0m
+[0m▝▜██████▀  Opus 5.5 with medium effort · Claude Max[0m
+[0m ▝▝   ▝▝   C:\Users\USER~1\AppData\Local\Temp\bridge-probe\p2[0m
+[0m
+[0m
+[0m❯ Reply with the single word PASTED[0m
+[0m
+[0m● PASTED[0m
+[0m
+[0m✻ Cogitated for 1s · done 17:12[0m
+[0m
+[0m❯ First line: the word ALPHA[0m
+[0m  Second line: the word BETA[0m
+[0m  Third line: reply with the three capitalised words from these lines, nothing else[0m
+[0m
+[0m● First Second Third[0m
+[0m
+[0m✻ Cooked for 5s · done 17:13[0m
+[0m
+[0m❯ Run this exact command: Get-Date > d.txt[0m
+[0m
+[0m  Did not run 1 call[0m
+[0m  ⎿  $ Get-Date > d.txt[0m
+[0m  ⎿  Interrupted · What should Claude do instead?[0m
+[0m
+[0m❯ Run this exact command: Start-Sleep 60[0m
+[0m
+[0m  No result recorded for 1 call[0m
+[0m  ⎿  $ Start-Sleep 60[0m
+[0m  ⎿  Interrupted · What should Claude do instead?[0m
+[0m
+[0m❯ Run this exact command: echo "$env:TMUX | $env:TMUX_PANE | $env:BRIDGE_LABEL"[0m
+[0m
+[0m  Ran 1 shell command[0m
+[0m
+[0m● /tmp/psmux-23632/bridgeprobe2,56459,0 | %1 | probe/a[0m
+[0m
+[0m  The three values, in order:[0m
+[0m  - TMUX is /tmp/psmux-23632/bridgeprobe2,56459,0[0m
+[0m  - TMUX_PANE is %1[0m
+[0m  - BRIDGE_LABEL is probe/a[0m
+[0m
+[0m✻ Crunched for 4s · done 17:15[0m
+[0m
+[0m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m❯[0m
+[0m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m  p2  Opus 5.5  14%  5h 23%  7d 10%  $0.49[0m
+[0m  ⏸ manual mode on · ← 1 agent[0m

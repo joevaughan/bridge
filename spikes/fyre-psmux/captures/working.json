@@ -1,0 +1,14 @@
+{
+ "name": "working",
+ "said": {
+  "state": "unknown",
+  "mode": null,
+  "inputEmpty": false,
+  "detail": "esc to interrupt without the input box above it"
+ },
+ "right": false,
+ "should_be": {
+  "state": "working",
+  "mode": "default"
+ }
+}

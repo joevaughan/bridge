@@ -1,0 +1,50 @@
+[0m
+[0m ▐▛███▛█   Claude Code v2.1.351[0m
+[0m▝▜██████▀  Opus 5.5 with medium effort · Claude Max[0m
+[0m ▝▝   ▝▝   C:\Users\USER~1\AppData\Local\Temp\bridge-probe\p2[0m
+[0m
+[0m
+[0m❯ Reply with the single word PASTED[0m
+[0m
+[0m● PASTED[0m
+[0m
+[0m✻ Cogitated for 1s · done 17:12[0m
+[0m
+[0m❯ First line: the word ALPHA[0m
+[0m  Second line: the word BETA[0m
+[0m  Third line: reply with the three capitalised words from these lines, nothing else[0m
+[0m
+[0m● First Second Third[0m
+[0m
+[0m✻ Cooked for 5s · done 17:13[0m
+[0m
+[0m❯ Run this exact command: Get-Date > d.txt[0m
+[0m
+[0m● Writing current date to d.txt[0m
+[0m  ⎿  $ Get-Date > d.txt[0m
+[0m
+[0m
+[0m
+[0m
+[0m
+[0m
+[0m
+[0m
+[0m
+[0m
+[0m
+[0m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m PowerShell command[0m
+[0m Write current date to d.txt[0m
+[0m
+[0m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+[0m Get-Date > d.txt[0m
+[0m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+[0m
+[0m │ Claude requested permissions to write to C:\Users\USER~1\AppData\Local\Temp\bridge-probe\p2\d.txt, which contains a suspicious Windows path pattern that requires manual approval.[0m
+[0m
+[0m Do you want to proceed?[0m
+[0m ❯ 1. Yes[0m
+[0m   2. No[0m
+[0m
+[0m tab to amend · ctrl+x r to report unwanted prompt · esc to cancel[0m
