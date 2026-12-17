@@ -28,6 +28,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -532,14 +533,14 @@ class Server:
 
     # ---- end of input
 
-    def shutdown(self):
+    def shutdown(self, why="gone: input closed"):
         with self.state_lock:
             asks = [a for a in self.asks.values() if not a.done.is_set()]
         threads = []
         for a in asks:
             a.closing = True
             a.stop.set()
-            t = threading.Thread(target=a.say_gone, args=("gone: input closed",), daemon=True)
+            t = threading.Thread(target=a.say_gone, args=(why,), daemon=True)
             t.start()
             threads.append(t)
         with self.state_lock:
@@ -703,8 +704,34 @@ class Ask:
         return ANSWERED % reply, "answered" + (" (option)" if option is not None else "")
 
 
-def serve(argv=None, stdin=None, stdout=None, env=None, log_path=None):
+class _Signalled(Exception):
+    pass
+
+
+def _on_signals(stop):
+    """Claude Code may end this process with a signal instead of closing its input (measured:
+    "Exit and stop tasks" with a question waiting). Treat a signal like the end of input, so
+    the hub is told the questions are gone. Only possible from the main thread; a no-op elsewhere
+    and where a signal does not exist (Windows has no SIGHUP, and its terminate is not catchable)."""
+    def handler(signum, frame):
+        for sig in wanted:
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except Exception:
+                pass
+        stop.set()
+        raise _Signalled()
+    wanted = [getattr(signal, n) for n in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, n)]
+    for sig in wanted:
+        try:
+            signal.signal(sig, handler)
+        except Exception:
+            pass
+
+
+def serve(argv=None, stdin=None, stdout=None, env=None, log_path=None, stop=None):
     argv = sys.argv[1:] if argv is None else argv
+    stop = stop or threading.Event()
     env = os.environ if env is None else env
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
@@ -712,12 +739,14 @@ def serve(argv=None, stdin=None, stdout=None, env=None, log_path=None):
     if server.hub is None and server.why_off and server.why_off != "tools off":
         server.log("-", "tools not offered: %s" % server.why_off)
     threading.Thread(target=server.ticker, daemon=True).start()
-    while True:
+    while not stop.is_set():
         try:
             line = stdin.readline(LINE_MAX + 1)
         except Exception:
             break
         if not line:
+            break
+        if stop.is_set():
             break
         if len(line) > LINE_MAX and not line.endswith(b"\n"):
             # Too long: drop it and the rest of that line.
@@ -731,10 +760,12 @@ def serve(argv=None, stdin=None, stdout=None, env=None, log_path=None):
             continue
         try:
             server.handle_line(line)
+        except _Signalled:
+            break
         except Exception as exc:  # never exit because of a message
             server.log("-", "error %s" % type(exc).__name__)
     if server.hub is not None:
-        server.shutdown()
+        server.shutdown("gone: signal" if stop.is_set() else "gone: input closed")
     server.closed = True
     return 0
 
@@ -742,8 +773,10 @@ def serve(argv=None, stdin=None, stdout=None, env=None, log_path=None):
 def main():
     sys.stderr = open(os.devnull, "w")  # stderr stays empty whatever happens
     threading.excepthook = lambda args: None
+    stop = threading.Event()
+    _on_signals(stop)
     try:
-        serve()
+        serve(stop=stop)
     except BaseException:
         pass
     os._exit(0)

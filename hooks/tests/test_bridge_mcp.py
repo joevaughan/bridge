@@ -1,4 +1,5 @@
 """bridge_mcp.py: the report and ask tools, driven over real stdio against a fake hub (PHASE2.md 8 and 9)."""
+import signal
 import json
 import os
 import queue
@@ -488,6 +489,29 @@ class Ask(Base):
         ids = sorted(b["id"] for b in self.posts("/hooks/ask"))
         self.assertEqual(sorted(self.hub.gone), sorted("/hooks/ask/%s/gone" % i for i in ids))
         self.assertEqual(self.logtext().count("ask gone: input closed"), 2)
+
+    @unittest.skipIf(os.name == "nt", "signals cannot be caught on Windows")
+    def test_signalled_mid_wait(self):
+        # Claude Code's "Exit and stop tasks" ended the server without closing its input (proof 2.2).
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                self.hub.gone.clear()
+                before = len(self.posts("/hooks/ask"))
+                self.hub.responder = self.ask_route([Reply(200, {"state": "pending"}, delay=1.5)] * 50)
+                c = self.start()
+                c.call("ask", Q)
+                deadline = time.monotonic() + 5
+                while len(self.posts("/hooks/ask")) < before + 1 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.3)
+                started = time.monotonic()
+                c.p.send_signal(sig)
+                c.p.wait(timeout=5)
+                self.assertLess(time.monotonic() - started, 2.5)
+                self.assertEqual(c.p.returncode, 0)
+                asked = self.posts("/hooks/ask")[-1]["id"]
+                self.assertEqual(self.hub.gone, ["/hooks/ask/%s/gone" % asked])
+                self.assertIn("ask gone: signal", self.logtext())
 
     def test_hub_restart_reregisters_the_same_id(self):
         self.hub.responder = self.ask_route([{"state": "pending"}, Reply(404, {"error": "not_found"}),
