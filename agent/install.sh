@@ -288,7 +288,29 @@ case "$OS" in
         if [ "$DRY" = 0 ]; then mkdir -p "$(dirname "$MAC_LOG")"; fi
         mac_plist | write_file "$PLIST"
         run launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-        run launchctl bootstrap "$DOMAIN" "$PLIST"
+        if [ "$DRY" = 1 ]; then
+          run launchctl bootstrap "$DOMAIN" "$PLIST"
+        else
+          # bootout returns before the old service has gone; a bootstrap that arrives too early
+          # fails with "Bootstrap failed: 5: Input/output error" and leaves NO agent running
+          # (seen on feng, 17 December 2026). Wait for it to go, then try a few times.
+          # BRIDGE_INSTALL_SLEEP (tests only) shortens the waits; unset, they are 0.2 s and 1 s.
+          _short="${BRIDGE_INSTALL_SLEEP:-0.2}"
+          _long="${BRIDGE_INSTALL_SLEEP:-1}"
+          _n=0
+          while launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && [ "$_n" -lt 50 ]; do sleep "$_short"; _n=$((_n + 1)); done
+          _n=0
+          until _err=$(launchctl bootstrap "$DOMAIN" "$PLIST" 2>&1); do
+            _n=$((_n + 1))
+            if [ "$_n" -ge 5 ]; then
+              echo "install.sh: launchctl could not start $LABEL after 5 tries (last: ${_err:-no message}). The agent is NOT running." >&2
+              echo "install.sh: run this again in a few seconds: $AGENT_DIR/install.sh install" >&2
+              exit 1
+            fi
+            sleep "$_long"
+          done
+          say "started $LABEL"
+        fi
         say "check it with: $AGENT_DIR/install.sh status"
         ;;
       status)

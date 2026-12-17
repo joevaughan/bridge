@@ -163,3 +163,62 @@ test("install.sh status (macOS): shows only the log of the current run, never fa
   r = run(["status"], env);
   assert.match(r.stdout, /no log yet/);
 });
+
+/**
+ * A fake launchctl for `install` on macOS. `print` succeeds PRINT_OK times
+ * (the old service is still there), then fails. `bootstrap` fails BOOT_FAIL
+ * times ("Bootstrap failed: 5: Input/output error"), then succeeds. Every call
+ * is logged.
+ */
+function macInstall(printOk: number, bootFail: number) {
+  const { home, bin, env } = fakeEnv("Darwin");
+  const state = path.join(home, "lc");
+  fs.mkdirSync(state);
+  fs.writeFileSync(
+    path.join(bin, "launchctl"),
+    `#!/bin/sh
+d="${state}"
+echo "$*" >> "$d/calls"
+n() { c=$(cat "$d/$1" 2>/dev/null || echo 0); c=$((c + 1)); echo "$c" > "$d/$1"; echo "$c"; }
+case "$1" in
+  print) [ "$(n print)" -le ${printOk} ] && { echo "state = running"; exit 0; }; echo "Could not find service" >&2; exit 113 ;;
+  bootstrap) [ "$(n boot)" -le ${bootFail} ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }; exit 0 ;;
+  *) exit 0 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const cfgDir = path.join(home, ".config", "bridge-agent");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, "config.json"), JSON.stringify({ url: "wss://bridge.example", host: "feng" }));
+  const t0 = Date.now();
+  const r = run(["install"], { ...env, BRIDGE_INSTALL_SLEEP: "0.01" });
+  const calls = fs.readFileSync(path.join(state, "calls"), "utf8").trim().split("\n").map((l) => l.split(" ")[0]);
+  const plist = fs.existsSync(path.join(home, "Library", "LaunchAgents", "net.8ty20.bridge-agent.plist"));
+  fs.rmSync(home, { recursive: true, force: true });
+  return { r, calls, plist, ms: Date.now() - t0 };
+}
+
+test("install.sh (macOS): waits for the old service to go before bootstrap", () => {
+  const { r, calls, plist, ms } = macInstall(2, 0);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls, ["bootout", "print", "print", "print", "bootstrap"]);
+  assert.match(r.stdout, /started net\.8ty20\.bridge-agent/);
+  assert.ok(plist);
+  assert.ok(ms < 10_000);
+});
+
+test("install.sh (macOS): a bootstrap that fails twice is retried and succeeds", () => {
+  const { r, calls } = macInstall(0, 2);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls, ["bootout", "print", "bootstrap", "bootstrap", "bootstrap"]);
+  assert.match(r.stdout, /started net\.8ty20\.bridge-agent/);
+});
+
+test("install.sh (macOS): a bootstrap that always fails exits 1 and says the agent is NOT running", () => {
+  const { r, calls } = macInstall(0, 99);
+  assert.equal(r.status, 1);
+  assert.equal(calls.filter((c) => c === "bootstrap").length, 5);
+  assert.match(r.stderr, /could not start net\.8ty20\.bridge-agent after 5 tries \(last: Bootstrap failed: 5: Input\/output error\)\. The agent is NOT running\./);
+  assert.doesNotMatch(r.stdout, /started net\.8ty20/);
+});
