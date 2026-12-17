@@ -1124,12 +1124,13 @@ def open_row_steer(page, sid):
     page.wait_for_selector(f'#s-{sid} .row-steer', timeout=3000)
 
 
-def new_form(page):
+def new_form(page, host='pyra'):
     page.click('[data-new-session]')
     page.wait_for_selector('.drawer-launch', timeout=5000)
     if page.locator('.drawer-launch .ns-progress').count():
         page.locator('.drawer-launch .ns-actions .linkish').click()
     page.wait_for_selector('.drawer-launch .ns-form', timeout=3000)
+    page.click(f'.ns-host[data-host="{host}"]')
 
 
 def launch_checks(browser):
@@ -1159,7 +1160,7 @@ def launch_checks(browser):
     ctx, page = steer_page(browser, 'launch', allow=('status of 400',))
     new_form(page)
     hosts = page.eval_on_selector_all('.ns-host', 'els => els.map(e => e.dataset.host)')
-    assert hosts == ['pyra'], f'hosts offered: {hosts}'
+    assert hosts == ['fyre', 'pyra'], f'hosts offered: {hosts}'
     assert page.get_attribute('.ns-mode[data-mode="acceptEdits"]', 'aria-checked') == 'true', 'mode not preset to the host default'
     assert page.locator('.ns-mode').count() == 4
     shot23(page, 'form-empty.png')
@@ -1257,6 +1258,91 @@ def launch_checks(browser):
     post('/__dev/steer?launch_refuse=')
     check_csp(page, 'launch')
     ctx.close()
+    windows_checks(browser)
+
+
+def windows_checks(browser):
+    """fyre is Windows: paths with drives and backslashes, completion with `\\`, mismatches in words."""
+    post('/__dev/steer?reset=1')
+    ctx, page = steer_page(browser, 'windows', allow=('status of 400', 'status of 409'))
+    new_form(page, 'fyre')
+    page.wait_for_selector('.ns-project[data-project="quills-and-swoon"]', timeout=4000)
+    # A registry project with a Windows folder fills the field unchanged.
+    page.click('.ns-project[data-project="quills-and-swoon"]')
+    assert page.input_value('#ns-cwd') == 'E:\\src\\veoj\\quills-and-swoon', page.input_value('#ns-cwd')
+    shot23(page, 'fyre-project.png')
+    # Recent folders: long Windows paths shortened in the middle, the last folder kept.
+    page.fill('#ns-cwd', '')
+    page.click('#ns-cwd')
+    page.wait_for_selector('.ff-item', timeout=3000)
+    labels = page.eval_on_selector_all('.ff-name', 'els => els.map(e => e.textContent)')
+    long = [x for x in labels if 'Spring Campaign' in x or '…' in x]
+    assert long and long[0].endswith('\\Very Long Folder Name For The Spring Campaign Material') and '…' in long[0], labels
+    shot23(page, 'fyre-recent.png')
+    # Completion one level at a time with \\, from the drive root, names with spaces and & ; $ ( ) # '.
+    page.keyboard.type('E:\\')
+    until(page, '[...document.querySelectorAll(".ff-name")].some(e => e.textContent === "src\\\\")', 4000)
+    page.keyboard.type('sr')
+    page.keyboard.press('Enter')
+    assert page.input_value('#ns-cwd') == 'E:\\src\\', page.input_value('#ns-cwd')
+    until(page, '[...document.querySelectorAll(".ff-name")].some(e => e.textContent === "joev\\\\")', 4000)
+    page.keyboard.type('jo')
+    page.keyboard.press('Enter')
+    page.wait_for_selector('.ff-item:has-text("New Jam & Co; $(test) #1")', timeout=4000)
+    shot23(page, 'fyre-dirs.png')
+    page.keyboard.type('Ne')
+    page.keyboard.press('Enter')
+    assert page.input_value('#ns-cwd') == 'E:\\src\\joev\\New Jam & Co; $(test) #1\\', page.input_value('#ns-cwd')
+    page.keyboard.press('Escape')
+    # Forward slashes are kept as typed.
+    page.fill('#ns-cwd', '')
+    page.click('#ns-cwd')
+    page.keyboard.type('C:/Users/joev.8TY20/My Projects/')
+    until(page, '[...document.querySelectorAll(".ff-name")].some(e => e.textContent === "Joe\'s Notes/")', 4000)
+    page.keyboard.press('Escape')
+    # Mismatches and UNC in words, before sending.
+    l0 = len(steer_log()['launches'])
+    page.fill('#ns-cwd', '/home/joe/src/songs')
+    page.wait_for_selector('[data-path-problem]', timeout=2000)
+    assert 'runs Windows' in page.inner_text('[data-path-problem]')
+    shot23(page, 'fyre-mismatch.png')
+    page.fill('#ns-cwd', '\\\\nas\\share\\proj')
+    page.wait_for_selector('[data-path-problem]', timeout=2000)
+    assert 'Network paths' in page.inner_text('[data-path-problem]')
+    page.click('[data-start]')
+    time.sleep(0.4)
+    assert len(steer_log()['launches']) == l0, 'a refused Windows path was sent'
+    # A path with spaces and odd characters: sent exactly as shown (trailing separator dropped in the field first).
+    page.fill('#ns-cwd', 'E:\\src\\joev\\New Jam & Co; $(test) #1\\')
+    page.click('[data-start]')
+    def sent():
+        assert len(steer_log()['launches']) == l0 + 1
+    eventually(sent)
+    body = steer_log()['launches'][-1]['body']
+    assert body['cwd'] == 'E:\\src\\joev\\New Jam & Co; $(test) #1' and body['host'] == 'fyre', body
+    # It asks for trust: the long Windows path wraps inside the drawer and on the card.
+    page.wait_for_selector('.drawer-launch [data-trust="yes"]', timeout=6000)
+    assert 'trust E:\\src\\joev\\New Jam & Co; $(test) #1.' in page.inner_text('.drawer-launch .trust-q')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    # A second one in the long C:\\ folder, to see the trust card wrap a long path.
+    new_form(page, 'fyre')
+    page.fill('#ns-cwd', 'C:\\Users\\joev.8TY20\\My Projects\\New Client Work (2026)\\Very Long Folder Name For The Spring Campaign Material')
+    page.click('[data-start]')
+    page.wait_for_selector('.drawer-launch [data-trust="yes"]', timeout=6000)
+    shot23(page, 'fyre-trust-drawer.png')
+    assert steer_log()['launches'][-1]['body']['cwd'] == 'C:\\Users\\joev.8TY20\\My Projects\\New Client Work (2026)\\Very Long Folder Name For The Spring Campaign Material'
+    page.keyboard.press('Escape')
+    page.wait_for_selector('#needs .trust-card', timeout=4000)
+    shot23(page, 'fyre-trust-card.png', '#needs .trust-card >> nth=-1')
+    for el in page.query_selector_all('#needs .trust-card'):
+        w = el.evaluate('e => e.scrollWidth - e.clientWidth')
+        assert w <= 0, f'trust card widened by {w}px'
+    over = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    assert over <= 0, f'horizontal overflow {over}px'
+    check_csp(page, 'windows')
+    ctx.close()
+    post('/__dev/steer?reset=1')
 
 
 def steer_checks(browser):

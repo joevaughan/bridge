@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  afterClear,
+  folderProblem,
+  hostPlatform,
+  isUnc,
+  middle,
+  pathKind,
+  tidyPath,
   applyLaunchEvent,
   completions,
   failureCode,
@@ -118,9 +125,9 @@ describe('launches', () => {
 
 describe('folder completion', () => {
   it('splits and joins paths', () => {
-    expect(splitPath('/home/joe/sr')).toEqual({ parent: '/home/joe', partial: 'sr' });
-    expect(splitPath('/home/joe/')).toEqual({ parent: '/home/joe', partial: '' });
-    expect(splitPath('/ho')).toEqual({ parent: '/', partial: 'ho' });
+    expect(splitPath('/home/joe/sr')).toEqual({ parent: '/home/joe', partial: 'sr', sep: '/' });
+    expect(splitPath('/home/joe/')).toEqual({ parent: '/home/joe', partial: '', sep: '/' });
+    expect(splitPath('/ho')).toEqual({ parent: '/', partial: 'ho', sep: '/' });
     expect(splitPath('rel')).toBeNull();
     expect([joinPath('/', 'home'), joinPath('/home', 'joe')]).toEqual(['/home', '/home/joe']);
   });
@@ -143,5 +150,64 @@ describe('folder completion', () => {
   it('reads folders, tolerant of shapes', () => {
     const f = parseFolders({ folders: [{ path: '/a', project: 'songs', kind: 'registry' }, { path: '/b', kind: 'recent', at: 'x' }, '/c', { nope: 1 }] });
     expect(f.map((x) => [x.path, x.project, x.kind])).toEqual([['/a', 'songs', 'registry'], ['/b', null, 'recent'], ['/c', null, 'recent']]);
+  });
+});
+
+describe('Windows and POSIX paths (fyre)', () => {
+  it('tells the kinds apart', () => {
+    expect(['/home/joe', 'E:\\src', 'e:/src', 'C:\\', '\\\\nas\\share', '//nas/share', 'src', 'E:'].map(pathKind)).toEqual(['posix', 'windows', 'windows', 'windows', 'unc', 'unc', null, null]);
+    expect([isUnc('\\\\nas\\share'), isUnc('E:\\x')]).toEqual([true, false]);
+  });
+  it('splits Windows paths with either separator, keeping the one typed', () => {
+    expect(splitPath('E:\\src\\veoj\\qu', true)).toEqual({ parent: 'E:\\src\\veoj', partial: 'qu', sep: '\\' });
+    expect(splitPath('E:\\', true)).toEqual({ parent: 'E:\\', partial: '', sep: '\\' });
+    expect(splitPath('E:\\sr', true)).toEqual({ parent: 'E:\\', partial: 'sr', sep: '\\' });
+    expect(splitPath('E:/src/veoj/', true)).toEqual({ parent: 'E:/src/veoj', partial: '', sep: '/' });
+    expect(splitPath('C:\\Users\\joev.8TY20\\My Proj', true)).toEqual({ parent: 'C:\\Users\\joev.8TY20', partial: 'My Proj', sep: '\\' });
+    expect(splitPath('/home/joe', true)).toBeNull();
+    expect(splitPath('E:\\src', false)).toBeNull();
+    expect(splitPath('/home/joe/sr')).toEqual({ parent: '/home/joe', partial: 'sr', sep: '/' });
+  });
+  it('joins one level at a time, names with spaces and & ; $ ( ) # \' untouched', () => {
+    expect(joinPath('E:\\', 'src', '\\')).toBe('E:\\src');
+    expect(joinPath('C:\\Users\\joev.8TY20', "Joe's & Co; $(x) #1", '\\')).toBe("C:\\Users\\joev.8TY20\\Joe's & Co; $(x) #1");
+    expect(joinPath('E:/src', 'veoj', '/')).toBe('E:/src/veoj');
+  });
+  it('tidies trailing separators but keeps roots', () => {
+    expect(['E:\\src\\veoj\\', 'E:\\', 'E:/', '/home/joe/', '/', ' C:\\My Projects '].map(tidyPath)).toEqual(['E:\\src\\veoj', 'E:\\', 'E:/', '/home/joe', '/', 'C:\\My Projects']);
+  });
+  it('says what is wrong for this host, in words', () => {
+    expect(folderProblem('E:\\src\\veoj', true)).toBeNull();
+    expect(folderProblem('C:/Users/joev.8TY20/My Projects', true)).toBeNull();
+    expect(folderProblem('/home/joe', true)).toMatch(/runs Windows/);
+    expect(folderProblem('E:\\src', false)).toMatch(/not Windows/);
+    expect(folderProblem('\\\\nas\\share', true)).toMatch(/Network paths/);
+    expect(folderProblem('src\\x', true)).toMatch(/drive/);
+    expect(launchProblems({ host: 'fyre', cwd: 'E:\\src\\x', mode: 'default', project: null, role: '', prompt: '', modes: ['default'], win: true })).toEqual({});
+  });
+  it('knows the platform from the hub first, then roots, then folders', () => {
+    expect(hostPlatform('win32', ['/x'])).toEqual({ win: true, from: 'hub' });
+    expect(hostPlatform('linux', ['E:\\src'])).toEqual({ win: false, from: 'hub' });
+    expect(hostPlatform(null, ['E:\\src', 'C:\\Users\\joev.8TY20'])).toEqual({ win: true, from: 'roots' });
+    expect(hostPlatform(null, [], ['E:\\src\\veoj'])).toEqual({ win: true, from: 'folders' });
+    expect(hostPlatform(null, ['/'])).toEqual({ win: false, from: 'roots' });
+    expect(hostPlatform(undefined, null)).toEqual({ win: false, from: 'default' });
+  });
+  it('shortens long paths in the middle, keeping the last folder', () => {
+    const w = middle('C:\\Users\\joev.8TY20\\My Projects\\Clients\\2026\\Very Long Folder Name Here\\quills-and-swoon', 48);
+    expect(w.length).toBeLessThanOrEqual(48);
+    expect(w.endsWith('\\quills-and-swoon')).toBe(true);
+    expect(w).toContain('…');
+    expect(middle('/home/joe/src/a/b/c/d/e/f/g/h/i/j/k/quills-and-swoon', 30).endsWith('/quills-and-swoon')).toBe(true);
+    expect(middle('/short')).toBe('/short');
+  });
+});
+
+describe('Send anyway that cleared and then failed', () => {
+  const w = { text: 'The terminal changed while sending, so nothing was sent. Try again.', next: 'none' as const };
+  it('adds that the box was cleared, only then', () => {
+    expect(afterClear(w, true, { error: 'state_changed', cleared: true }).text).toBe(w.text + ' The text that was in its terminal has been cleared; yours is still here.');
+    expect(afterClear(w, true, { error: 'state_changed' })).toBe(w);
+    expect(afterClear(w, false, { cleared: true })).toBe(w);
   });
 });

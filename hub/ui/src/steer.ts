@@ -93,12 +93,11 @@ export function launchBody(f: { host: string; cwd: string; mode: string; project
 }
 
 /** Everything the hub would refuse, in words, before sending. Empty when the form can go. */
-export function launchProblems(f: { host: string; cwd: string; mode: string; project: string | null; role: string; prompt: string; modes: string[] }): Record<string, string> {
+export function launchProblems(f: { host: string; cwd: string; mode: string; project: string | null; role: string; prompt: string; modes: string[]; win?: boolean }): Record<string, string> {
   const out: Record<string, string> = {};
   if (!f.host) out.host = 'Choose a host.';
-  const cwd = f.cwd.trim();
-  if (!cwd) out.cwd = 'Choose a project or type a folder.';
-  else if (!cwd.startsWith('/')) out.cwd = 'The folder must be a full path, starting with /.';
+  const cp = folderProblem(f.cwd, !!f.win);
+  if (cp) out.cwd = cp;
   if (!f.modes.includes(f.mode)) out.mode = 'Choose a mode this host allows.';
   // A role goes with a project; without one it is not sent (the field is off then).
   const r = f.project ? roleProblem(f.role) : null;
@@ -182,6 +181,15 @@ export function refusal(code: string, extra: { state?: string; stops?: string[];
     default:
       return { text: `The Bridge could not do that (${code || 'error ' + (extra.status ?? '?')}).`, next: 'none' };
   }
+}
+
+/**
+ * A refused prompt after Send anyway: the hub says `cleared: true` when it cleared the
+ * terminal's box and then could not send. Say so after the refusal, since that text is gone.
+ */
+export function afterClear(w: Words, clear: boolean, body: unknown): Words {
+  const cleared = clear && !!body && typeof body === 'object' && (body as Record<string, unknown>).cleared === true;
+  return cleared ? { ...w, text: w.text + ' The text that was in its terminal has been cleared; yours is still here.' } : w;
 }
 
 /** The code of a failed steer or launch answer. */
@@ -337,16 +345,102 @@ export function launchRefusal(code: string, host = ''): string {
 
 // ---- folder completion -------------------------------------------------------------------
 
-/** "/home/joe/sr" → parent "/home/joe", partial "sr"; "/home/joe/" → parent "/home/joe", partial "". */
-export function splitPath(p: string): { parent: string; partial: string } | null {
-  if (!p.startsWith('/')) return null;
-  const i = p.lastIndexOf('/');
-  const parent = i === 0 ? '/' : p.slice(0, i);
-  return { parent, partial: p.slice(i + 1) };
+// ---- paths, POSIX and Windows ---------------------------------------------------------------
+
+/** `E:\`, `e:/`: a Windows drive path. */
+const DRIVE_RE = /^[A-Za-z]:[\\/]/;
+
+/** `\\server\share` or `//server/share`: a UNC path (the hub refuses them). */
+export function isUnc(p: string): boolean {
+  return /^(\\\\|\/\/)[^\\/]/.test(p);
 }
 
-export function joinPath(parent: string, name: string): string {
-  return (parent.endsWith('/') ? parent : parent + '/') + name;
+/** What kind of absolute path this is, or null when it is not one (yet). */
+export function pathKind(p: string): 'posix' | 'windows' | 'unc' | null {
+  if (isUnc(p)) return 'unc';
+  if (DRIVE_RE.test(p)) return 'windows';
+  if (p.startsWith('/')) return 'posix';
+  return null;
+}
+
+/** Does a path look like a Windows one (for guessing a host's platform from its folders)? */
+export function looksWindows(p: string): boolean {
+  return DRIVE_RE.test(p) || isUnc(p);
+}
+
+/**
+ * "/home/joe/sr" → parent "/home/joe", partial "sr"; "/home/joe/" → parent "/home/joe", "".
+ * Windows (`win`): "E:\src\ve" → parent "E:\src", "ve", sep "\"; "E:\" → parent "E:\", "".
+ * Either separator is accepted on Windows; `sep` is the one typed last, to keep his style.
+ */
+export function splitPath(p: string, win = false): { parent: string; partial: string; sep: string } | null {
+  if (!win) {
+    if (!p.startsWith('/')) return null;
+    const i = p.lastIndexOf('/');
+    return { parent: i === 0 ? '/' : p.slice(0, i), partial: p.slice(i + 1), sep: '/' };
+  }
+  if (!DRIVE_RE.test(p)) return null;
+  const i = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
+  const sep = p[i];
+  // The drive root keeps its separator: "E:\" is a folder, "E:" is not.
+  const parent = i === 2 ? p.slice(0, 3) : p.slice(0, i);
+  return { parent, partial: p.slice(i + 1), sep };
+}
+
+export function joinPath(parent: string, name: string, sep = '/'): string {
+  return (parent.endsWith('/') || parent.endsWith('\\') ? parent : parent + sep) + name;
+}
+
+/** Without trailing separators, except a root ("/", "E:\"). */
+export function tidyPath(p: string): string {
+  const t = p.trim();
+  if (/^[A-Za-z]:[\\/]+$/.test(t)) return t.slice(0, 3);
+  return t.length > 1 ? t.replace(/[\\/]+$/, '') || t.slice(0, 1) : t;
+}
+
+export type Platform = { win: boolean; from: 'hub' | 'roots' | 'folders' | 'default' };
+
+/**
+ * Is the host Windows? The hub's word first (`platform` on the host entry, or the agent's
+ * `os.platform`, `win32` = Windows); else guessed from its `launch.roots`; else from the folders
+ * the hub lists for it; else not.
+ */
+export function hostPlatform(declared: string | null | undefined, roots: string[] | null | undefined, folders: string[] = []): Platform {
+  if (declared) return { win: /^win/i.test(declared), from: 'hub' };
+  const r = (roots ?? []).filter((x) => pathKind(x) !== null);
+  if (r.length) return { win: r.some(looksWindows), from: 'roots' };
+  const f = folders.filter((x) => pathKind(x) !== null);
+  if (f.length) return { win: f.some(looksWindows), from: 'folders' };
+  return { win: false, from: 'default' };
+}
+
+/** What is wrong with a folder for this host, in words, or null. */
+export function folderProblem(p: string, win: boolean): string | null {
+  const t = p.trim();
+  if (!t) return 'Choose a project or type a folder.';
+  const k = pathKind(t);
+  if (k === 'unc') return 'Network paths (\\\\server\\share) are not allowed: use a folder on one of the host\'s own drives.';
+  if (win) {
+    if (k === 'posix') return 'This host runs Windows: the folder must start with a drive, like E:\\src\\veoj.';
+    if (k !== 'windows') return 'The folder must be a full path, starting with a drive, like E:\\src.';
+    return null;
+  }
+  if (k === 'windows') return 'This host is not Windows: the folder must start with /, like /home/joe/src.';
+  if (k !== 'posix') return 'The folder must be a full path, starting with /.';
+  return null;
+}
+
+/**
+ * Shorten a path in the middle so its last folder stays visible:
+ * "/home/joe/src/very/long/quills-and-swoon" → "/home/joe/…/quills-and-swoon".
+ */
+export function middle(p: string, max = 48): string {
+  if (p.length <= max) return p;
+  const i = Math.max(p.lastIndexOf('\\', p.length - 2), p.lastIndexOf('/', p.length - 2));
+  const tail = i >= 0 ? p.slice(i) : p.slice(-Math.floor(max / 2));
+  const room = max - tail.length - 1;
+  if (room < 4) return '…' + p.slice(-(max - 1));
+  return p.slice(0, room) + '…' + tail;
 }
 
 /** Sub-folder names that start with what is typed (case-insensitive), at most `max`. */

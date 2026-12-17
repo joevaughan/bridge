@@ -1,0 +1,15 @@
+{
+  "_source": "real capture on fyre (Windows 11, psmux 3.4.0, Claude Code 2.1.351), spikes/fyre-psmux/captures/permission-typed.txt; docs/SPIKE-fyre-psmux.md section 3",
+  "verified": true,
+  "expected": {
+    "state": "permission",
+    "mode": null,
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "permission",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "permission: Do you want … ? + numbered options + Send or clear (text typed under it)"
+  }
+}

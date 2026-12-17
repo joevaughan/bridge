@@ -7,7 +7,7 @@ import type { HostCaps, Session } from './types';
 import { bridgePost } from './useLaunches';
 import { isSendKey } from './reports';
 import { who } from './model';
-import { failureCode, modeLine, modeName, offeredModes, outcomeWords, promptBody, promptProblem, refusal, type Words } from './steer';
+import { afterClear, failureCode, modeLine, modeName, offeredModes, outcomeWords, promptBody, promptProblem, refusal, type Words } from './steer';
 
 type OpenTerminal = (s: Session, from: HTMLElement) => void;
 
@@ -79,9 +79,8 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
         setOpen(false);
       }, 2600);
     } else {
-      const w = refusal(r.code, extraOf(s, r.json));
       // Send anyway clears the terminal's box first; if the send then failed, say that the box was cleared.
-      setProblem(clear && r.json && r.json.cleared === true ? { ...w, text: w.text + ' The text that was in its terminal has been cleared; yours is still here.' } : w);
+      setProblem(afterClear(refusal(r.code, extraOf(s, r.json)), clear, r.json));
     }
   };
 

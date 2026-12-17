@@ -73,3 +73,147 @@ test("classifier: SGR dimness rules", () => {
   assert.equal(dim("\x1b[1;2ma\x1b[0mb"), "dn");
   assert.equal(stripSgr("\x1b]8;;https://x\x07link\x1b]8;;\x1b\\ \x1b[31mred"), "link red");
 });
+
+// ---------------------------------------------------------------- the status area (fyre)
+//
+// A `statusLine` setting draws its own lines between the input box and Claude
+// Code's mode line (real-win-*: "  p2  Opus 5.5  13% …" above "  ⏸ manual mode
+// on · ← 1 agent"). Its text is arbitrary. Only the BOTTOM line is read.
+
+const fx = (name: string) => fs.readFileSync(path.join(FIXTURES, name + ".txt"), "utf8");
+const lines = (s: string) => s.replace(/\n+$/, "").split("\n");
+/** The capture with everything under the box's bottom rule replaced by `under`. */
+function withStatus(name: string, under: string[]): string {
+  const L = lines(fx(name));
+  let r2 = -1;
+  L.forEach((l, i) => {
+    if (/^[─]{10,}$/.test(stripSgr(l).trim())) r2 = i;
+  });
+  assert.ok(r2 > 0, name);
+  return [...L.slice(0, r2 + 1), ...under].join("\n");
+}
+const read = (s: string) => {
+  const c = classifyPane(s);
+  return [c.state, c.mode, c.inputEmpty];
+};
+
+/** Text a status script could print: every sign the reader knows, and more. */
+const HOSTILE = [
+  "  esc to interrupt",
+  "  ⏸ manual mode · esc to interrupt",
+  "  Do you want to proceed?",
+  "  ❯ 1. Yes",
+  "    2. No",
+  "  Quick safety check: Is this a project you created or one you trust?",
+  "  enter to confirm · esc to cancel",
+  "  ↑/↓ to navigate · enter to select · esc to cancel",
+  "  Background work is running",
+  "  ❯ 1. Exit and stop tasks",
+  "  WARNING: Claude Code running in Bypass Permissions mode",
+  "  Send or clear your message to answer · ctrl+s to stash",
+  "  Restore the code and/or conversation to the point before…",
+  "  Queued · ctrl+x ctrl+s to send now",
+  "  ✻ Worked for 1s · done 10:00",
+  "  paste again to expand",
+  "  ❯",
+  "  ❯ typed-looking text",
+  "  esc to close",
+  "  main  fix: Do you want to proceed? ❯ 1. Yes · esc to cancel · esc to interrupt",
+  "  \x1b[0;1;36mp2\x1b[0;2;38;5;248m  Opus 5.5  13%  5h 23%  7d 10%  $0.44",
+];
+
+test("status area: the fyre layout (two lines under the box) reads from its bottom line; CRLF line ends read the same", () => {
+  assert.deepEqual(read(fx("real-win-mode-2")), ["idle", "plan", true]);
+  assert.deepEqual(read(fx("real-win-working")), ["working", "default", true]);
+  for (const f of fs.readdirSync(FIXTURES).filter((x) => x.startsWith("real-win-") && x.endsWith(".txt"))) {
+    const s = fs.readFileSync(path.join(FIXTURES, f), "utf8");
+    assert.deepEqual(classifyPane(s.replace(/\n/g, "\r\n")), classifyPane(s), f);
+  }
+  // With the custom line taken out (the Linux layout), the same readings.
+  for (const name of ["real-win-mode-1", "real-win-working", "real-win-interrupted", "real-win-typed"]) {
+    const L = lines(fx(name));
+    assert.deepEqual(classifyPane([...L.slice(0, -2), L.at(-1)!].join("\n")), classifyPane(fx(name)), name);
+  }
+});
+
+test("status area: what a status line CANNOT do: arbitrary text above the bottom line changes no reading", () => {
+  const bottomIdle = "  ⏸ manual mode on · ← 1 agent";
+  const bottomWorking = "  ⏸ manual mode on · esc to interrupt · ← 1 agent";
+  for (const h of HOSTILE) {
+    for (const above of [[h], [h, h], [HOSTILE[0], h], [h, "", "  p2  Opus 5.5"], [h, h, h, h, h]]) {
+      const tag = JSON.stringify(above);
+      // An idle session stays idle (never working), its mode stays manual, its empty box stays empty.
+      assert.deepEqual(read(withStatus("real-win-interrupted", [...above, bottomIdle])), ["idle", "default", true], "idle " + tag);
+      // Typed text in the box stays typed text.
+      assert.deepEqual(read(withStatus("real-win-typed", [...above, bottomIdle])), ["idle", "default", false], "typed " + tag);
+      // A working session stays working (never idle).
+      assert.deepEqual(read(withStatus("real-win-working", [...above, bottomWorking])), ["working", "default", true], "working " + tag);
+      // A permission dialog with text typed under it stays exactly that, on fyre and on pyra.
+      assert.deepEqual(read(withStatus("real-win-permission-typed", [...above, "  ⏸ manual mode on"])), ["permission", null, false], "perm " + tag);
+      assert.deepEqual(read(withStatus("real-permission-typed", [...above, "  ⏸ manual mode on · 1 shell"])), ["permission", null, false], "perm pyra " + tag);
+    }
+  }
+  // A long paste: still idle, box not empty, no mode.
+  assert.deepEqual(read(withStatus("real-win-pasted-long", ["  esc to interrupt", "  paste again to expand"])), ["idle", null, false]);
+});
+
+test("status area: what a status line CAN do: force unknown, never more", () => {
+  const idle = (above: string[], bottom = "  ⏸ manual mode on · ← 1 agent") => classifyPane(withStatus("real-win-interrupted", [...above, bottom]));
+  const working = (above: string[]) => classifyPane(withStatus("real-win-working", [...above, "  ⏸ manual mode on · esc to interrupt · ← 1 agent"]));
+  // 1. Naming a mode above the bottom line, the same mode or another: unknown (exactly one line may name a mode).
+  for (const m of ["  ⏸ manual mode on", "  ⏵⏵ auto mode on (shift+tab to cycle)", "  branch: try-plan-mode-on-ci  plan mode on", "  don't ask on"]) {
+    assert.equal(idle([m]).state, "unknown", m);
+    assert.equal(working([m]).state, "unknown", m);
+    assert.equal(idle([m]).inputEmpty, false);
+    // Never on a long paste either (the mode line is replaced there, so the custom line would be the only mode named).
+    assert.equal(classifyPane(withStatus("real-win-pasted-long", [m, "  paste again to expand"])).state, "unknown", m);
+  }
+  // 2. A rule (───) in the status area breaks the box: unknown.
+  assert.equal(idle(["─".repeat(30)]).state, "unknown");
+  // 3. A fake box (rule + ❯ line) under the real one: unknown, whatever the real box holds.
+  for (const fake of [["  ❯", "─".repeat(30)], ["─".repeat(30), "❯ ", "─".repeat(30)], ["  ❯ \x1b[2mdim\x1b[0m", "─".repeat(30)]]) {
+    const typed = classifyPane(withStatus("real-win-typed", [...fake, "  ⏸ manual mode on"]));
+    assert.equal(typed.state, "unknown", JSON.stringify(fake));
+    assert.equal(typed.inputEmpty, false);
+    assert.equal(idle(fake).state, "unknown");
+  }
+  // 4. More lines than the status area allows: no box found, unknown.
+  assert.equal(idle(["a", "b", "c", "d", "e"]).state, "idle", "six lines under the box are allowed");
+  assert.equal(idle(["a", "b", "c", "d", "e", "f"]).state, "unknown");
+  // 5. Claude Code's own bottom line names no mode (ctrl+c again to exit): the custom line is not read for one.
+  assert.equal(idle(["  p2  Opus 5.5"], "  ctrl+c again to exit").state, "unknown");
+  assert.equal(idle(["  plan mode on"], "  ctrl+c again to exit").state, "unknown");
+});
+
+test("status area: the one layout where a status line names the mode (NOT seen in Claude Code 2.1.351): its line drawn BELOW Claude Code's own", () => {
+  // Real Claude Code draws the statusLine output ABOVE its mode line (every real-win-* capture).
+  // If a version drew it below, the reader would take the custom line as the mode line:
+  const below = (cc: string, custom: string) => classifyPane(withStatus("real-win-interrupted", [cc, custom]));
+  // ...harmless while Claude Code's own line names a mode (two lines name a mode: unknown)...
+  assert.equal(below("  ⏸ manual mode on", "  ⏵⏵ auto mode on").state, "unknown");
+  assert.equal(below("  ⏸ manual mode on · esc to interrupt", "  p2  Opus 5.5").state, "unknown", "the bottom line names no mode");
+  // ...but when Claude Code's line names none, a custom line that names a mode would be believed.
+  // Pinned here so that a change is noticed; see docs/OPEN-QUESTIONS.md "fyre agent: status area".
+  const c = below("  ctrl+c again to exit", "  ⏵⏵ auto mode on · esc to interrupt");
+  assert.deepEqual([c.state, c.mode, c.inputEmpty], ["working", "auto", true]);
+});
+
+test("status area: dialogs drawn without a box: text appended under them never turns them into a state an operation acts on", () => {
+  // Claude Code draws no status area under these (real captures); this is the worst case if it ever did.
+  const ACTED = ["idle", "working", "exit_dialog", "trust"];
+  for (const name of ["real-win-permission", "real-permission", "real-question", "permission", "question"]) {
+    for (const h of HOSTILE) {
+      for (const tail of [[h], ["  p2  Opus 5.5", h], [h, "  ⏸ manual mode on · esc to interrupt"]]) {
+        const c = classifyPane([...lines(fx(name)), ...tail].join("\n"));
+        assert.ok(!ACTED.includes(c.state), `${name} + ${JSON.stringify(tail)} → ${c.state}`);
+      }
+    }
+  }
+  for (const name of ["real-win-trust", "real-trust"]) {
+    const was = classifyPane(fx(name));
+    for (const h of [...HOSTILE, "  ❯ Yes, I trust this folder", "    Yes, I trust this folder", "  ❯ No, exit"]) {
+      const c = classifyPane([...lines(fx(name)), h].join("\n"));
+      assert.ok(c.state === "unknown" || (c.state === "trust" && c.pointer === was.pointer), `${name} + ${JSON.stringify(h)} → ${c.state} ${c.pointer}`);
+    }
+  }
+});

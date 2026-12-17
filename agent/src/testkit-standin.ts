@@ -10,7 +10,8 @@
 //   events.jsonl what it did with them (submit, approved, exit, ...)
 //   ctl.json     written by tests: {"seq":n, "state"?, "mode"?, "box"?,
 //                "afterPaste"?, "afterEnter"?, "workOnSubmit"?, "exitDialog"?,
-//                "ignoreExit"?} applied when seq changes
+//                "ignoreExit"?, "statusLines"?} applied when seq changes
+//                (statusLines, like state/mode/box, stays until changed)
 // $STANDIN_DIR/trusted.json: folders that start without the trust dialog.
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -51,6 +52,7 @@ let pasteCount = 0;
 let yankUntil = 0;
 let queued = false;
 let trustYes = false;
+let statusLines: string[] = [];
 const transcript: string[] = [];
 let ctl: Record<string, unknown> = {};
 let ctlSeq = -1;
@@ -68,7 +70,7 @@ const RING = ["default", "acceptEdits", "plan", "auto"];
 
 function draw(): void {
   const cols = process.stdout.columns || 100;
-  const lines = render({ state, mode, box, cols, transcript, queued, trustYes, suggestion: ctl.suggestion as string | undefined, pastedLabel, yankHint: Date.now() < yankUntil });
+  const lines = render({ state, mode, box, cols, transcript, queued, trustYes, suggestion: ctl.suggestion as string | undefined, pastedLabel, yankHint: Date.now() < yankUntil, statusLines });
   process.stdout.write("\x1b[H\x1b[2J" + lines.join("\r\n"));
 }
 
@@ -87,6 +89,7 @@ function readCtl(): void {
     if (typeof c.state === "string") state = c.state;
     if (typeof c.mode === "string") mode = c.mode;
     if (typeof c.box === "string") box = c.box;
+    if (Array.isArray(c.statusLines)) statusLines = c.statusLines.map(String);
     draw();
     ev({ ev: "ctl", seq: c.seq });
   } catch {

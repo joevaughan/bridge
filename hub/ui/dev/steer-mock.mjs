@@ -5,7 +5,9 @@
 export const CAPS = {
   pyra: { can: { launch: true, steer: true }, launch: { modes: ['default', 'acceptEdits', 'plan', 'auto'], default_mode: 'acceptEdits', roots: ['/home/joe'] }, steer: { modes: ['default', 'acceptEdits', 'plan', 'auto'] } },
   feng: { can: { launch: false, steer: true }, launch: { modes: ['default', 'acceptEdits', 'plan'], default_mode: 'default', roots: ['/Users/joe'] } },
-  fyre: { can: { launch: false, steer: false }, launch: null },
+  // Windows (agent-shell's agent on psmux). No platform is declared, as the hub does today:
+  // the screen tells it is Windows from these roots.
+  fyre: { can: { launch: true, steer: false }, launch: { modes: ['default', 'acceptEdits', 'plan', 'auto'], default_mode: 'default', roots: ['E:\\src', 'C:\\Users\\joev.8TY20'] } },
 };
 
 export const STEER_HOSTS = new Set(['pyra', 'feng']);
@@ -43,8 +45,40 @@ const TREE = {
   '/home/joe/.cache': [],
 };
 
+/** The fake Windows tree for fyre (keys lower-cased, with `\`; Windows paths are case-insensitive). */
+const WIN = {
+  'e:\\': ['src', 'games'],
+  'e:\\src': ['joev', 'veoj'],
+  'e:\\src\\veoj': ['aetherui', 'back-issues', 'ifec', 'lattice', 'quills-and-swoon'],
+  'e:\\src\\joev': ['bridge', 'agent-core', 'New Jam & Co; $(test) #1'],
+  'e:\\src\\joev\\new jam & co; $(test) #1': [],
+  'e:\\src\\joev\\bridge': ['hooks', 'hub'],
+  'e:\\src\\veoj\\quills-and-swoon': ['chapters'],
+  'c:\\': ['Users'],
+  'c:\\users': ['joev.8TY20'],
+  'c:\\users\\joev.8ty20': ['Documents', 'My Projects'],
+  'c:\\users\\joev.8ty20\\my projects': ["Joe's Notes", 'New Client Work (2026)'],
+  "c:\\users\\joev.8ty20\\my projects\\joe's notes": [],
+  'c:\\users\\joev.8ty20\\my projects\\new client work (2026)': ['Very Long Folder Name For The Spring Campaign Material'],
+  'c:\\users\\joev.8ty20\\my projects\\new client work (2026)\\very long folder name for the spring campaign material': [],
+};
+const winKey = (p) => {
+  const k = p.replace(/\//g, '\\').toLowerCase();
+  return /^[a-z]:\\$/.test(k) ? k : k.replace(/\\+$/, '');
+};
+const winRoot = (p) => /^[a-z]:\\$/.test(winKey(p)) || ['e:\\src', 'c:\\users\\joev.8ty20'].some((r) => winKey(p) === r || winKey(p).startsWith(r + '\\'));
+
 export function dirs(host, path) {
   if (!capsFor(host)?.can.launch) return [403, { error: 'not_allowed' }];
+  if (host === 'fyre') {
+    if (/^(\\\\|\/\/)/.test(path)) return [400, { error: 'bad_path' }];
+    if (!/^[A-Za-z]:[\\/]/.test(path)) return [400, { error: 'bad_path' }];
+    const k = winKey(path);
+    if (!(k in WIN)) return [409, { error: 'bad_cwd' }];
+    // Drive roots and C:\Users are listed so he can walk down to the allowed roots.
+    if (!winRoot(path) && !['c:\\', 'c:\\users', 'e:\\'].includes(k)) return [409, { error: 'outside_roots' }];
+    return [200, { path, dirs: WIN[k], truncated: false }];
+  }
   const p = path.length > 1 ? path.replace(/\/+$/, '') : path;
   if (p === '/' || p === '/home') return [200, { path: p, dirs: p === '/' ? ['home'] : ['joe'], truncated: false }];
   if (!p.startsWith('/home/joe')) return [400, { error: 'outside_roots' }];
@@ -57,6 +91,18 @@ export function folders(host) {
   const now = Date.now();
   const ago = (m) => new Date(now - m * 60000).toISOString();
   // The hub's shape: registry project folders on this host, then recent session folders.
+  if (host === 'fyre') return [200, {
+    host,
+    projects: [
+      { id: 'lattice', name: 'Lattice', cwd: 'E:\\src\\veoj\\lattice' },
+      { id: 'back-issues', name: 'Back Issues', cwd: 'E:\\src\\veoj\\back-issues' },
+      { id: 'quills-and-swoon', name: 'Quills & Swoon', cwd: 'E:\\src\\veoj\\quills-and-swoon' },
+    ],
+    recent: [
+      { cwd: 'C:\\Users\\joev.8TY20\\My Projects\\New Client Work (2026)\\Very Long Folder Name For The Spring Campaign Material', last_seen: ago(20) },
+      { cwd: 'E:\\src\\joev\\bridge', last_seen: ago(90) },
+    ],
+  }];
   return [200, {
     host,
     projects: [
@@ -87,9 +133,15 @@ export function launch(body, emit, addSession) {
     return [code === 'host_offline' ? 409 : code === 'not_allowed' ? 403 : 400, { error: code }];
   }
   if (!capsFor(b.host)?.can.launch) return [403, { error: 'not_allowed' }];
-  if (typeof b.cwd !== 'string' || !b.cwd.startsWith('/')) return [400, { error: 'bad_cwd' }];
-  if (!b.cwd.startsWith('/home/joe')) return [400, { error: 'outside_roots' }];
-  if (!(b.cwd in TREE)) return [400, { error: 'bad_cwd' }];
+  if (b.host === 'fyre') {
+    if (typeof b.cwd !== 'string' || !/^[A-Za-z]:[\\/]/.test(b.cwd)) return [400, { error: 'bad_cwd' }];
+    if (!(winKey(b.cwd) in WIN)) return [400, { error: 'bad_cwd' }];
+    if (!winRoot(b.cwd)) return [400, { error: 'outside_roots' }];
+  } else {
+    if (typeof b.cwd !== 'string' || !b.cwd.startsWith('/')) return [400, { error: 'bad_cwd' }];
+    if (!b.cwd.startsWith('/home/joe')) return [400, { error: 'outside_roots' }];
+    if (!(b.cwd in TREE)) return [400, { error: 'bad_cwd' }];
+  }
   if (!CAPS[b.host].launch.modes.includes(b.mode)) return [400, { error: 'bad_mode' }];
   const label = b.project ? (b.role ? `${b.project}/${b.role}` : b.project) : '';
   if (label && !LABEL_RE.test(label)) return [400, { error: 'bad_label' }];
@@ -101,7 +153,7 @@ export function launch(body, emit, addSession) {
   const ev = () => emit({ id: l.id, host: l.host, state: l.state, cwd: l.cwd, ...(l.code ? { code: l.code } : {}) });
   setTimeout(() => {
     if (b.cwd.includes('broken')) Object.assign(l, { state: 'failed', code: 'claude_not_found' });
-    else if (b.cwd.includes('/new-')) l.state = 'needs_trust';
+    else if (b.cwd.includes('/new-') || /\\New /.test(b.cwd)) l.state = 'needs_trust';
     else {
       l.state = 'running';
       addSession(l);

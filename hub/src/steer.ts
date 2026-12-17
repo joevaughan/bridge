@@ -64,19 +64,47 @@ export function checkText(v: unknown): { ok: true; text: string } | { ok: false;
   return { ok: true, text };
 }
 
-/** Absolute for the host's platform (from its hello), at most 4096, no control characters. */
+/**
+ * Absolute for the host's platform (from its hello), at most 4096, no control characters.
+ * Windows: a drive path (`E:\src`, `C:/Users/x`); UNC and device paths (`\\server\share`,
+ * `\\?\C:\`) are refused. The hub does not normalise case or slashes: the agent decides.
+ */
 export function isAbsolute(p: unknown, platform: string): p is string {
   if (!str(p, 4096, 1) || CONTROL_RE.test(p)) return false;
-  if (platform === 'win32') return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]/.test(p);
+  if (platform === 'win32') return /^[A-Za-z]:[\\/]/.test(p);
   return p.startsWith('/');
 }
 
-/** The reporting hook's pane fields (section 15), or null when absent or invalid. */
-export function paneOf(ev: Obj): { pane: string; socket: string | null } | null {
+/**
+ * A folder name as `fs.dirs` may return it. Windows: no `\ / : * ? " < > |` (spaces, `&`, `;`,
+ * `$`, `(`, `)`, `#`, `'` are legal). Elsewhere: no `/` (nor `\`, as before). Never `.`, `..`,
+ * or a control character.
+ */
+export function isDirName(n: unknown, platform: string): n is string {
+  if (!str(n, 255, 1) || CONTROL_RE.test(n) || n === '.' || n === '..') return false;
+  return platform === 'win32' ? !/[\\/:*?"<>|]/.test(n) : !/[\\/]/.test(n);
+}
+
+export interface PaneRef {
+  pane: string;
+  socket: string | null;
+  /** psmux (fyre): the session's name, because psmux pane ids are not unique across sessions. Absent on tmux. */
+  session?: string;
+}
+
+/**
+ * The reporting hook's pane fields (section 15), or null when absent or invalid. `tmux_socket` is
+ * an absolute POSIX-looking path also on psmux (`/tmp/psmux-<pid>/<namespace>`). `tmux_session`
+ * (psmux's `PSMUX_SESSION`, 1 to 128 characters, no control characters) is dropped alone when malformed.
+ */
+export function paneOf(ev: Obj): PaneRef | null {
   if (typeof ev.tmux_pane !== 'string' || !PANE_RE.test(ev.tmux_pane)) return null;
   const s = ev.tmux_socket;
   const socket = typeof s === 'string' && s.length <= 255 && s.startsWith('/') && !CONTROL_RE.test(s) ? s : null;
-  return { pane: ev.tmux_pane, socket };
+  const n = ev.tmux_session;
+  const out: PaneRef = { pane: ev.tmux_pane, socket };
+  if (str(n, 128, 1) && !CONTROL_RE.test(n)) out.session = n;
+  return out;
 }
 
 export interface HostFields {
@@ -145,7 +173,9 @@ type Action = 'prompt' | 'interrupt' | 'end' | 'mode';
 export class Steering {
   private readonly t: SteerTimings;
   /** Latest pane per session, from the reporting hook (section 15). */
-  private readonly panes = new Map<string, { host: string; pane: string; socket: string | null }>();
+  private readonly panes = new Map<string, { host: string } & PaneRef>();
+  /** The platform each host's agent last said in hello (memory only). */
+  private readonly platforms = new Map<string, string>();
   /** One steering request in flight per session. */
   private readonly inflight = new Set<string>();
   /** Launches not yet linked to their first hook event: session id -> launch id. */
@@ -155,7 +185,7 @@ export class Steering {
 
   constructor(private readonly d: SteerDeps) {
     this.t = { ...DEFAULT_STEER_TIMINGS, ...(d.timings ?? {}) };
-    for (const p of d.store.loadPanes()) this.panes.set(p.session_id, { host: p.host, pane: p.pane, socket: p.socket });
+    for (const p of d.store.loadPanes()) this.panes.set(p.session_id, { host: p.host, pane: p.pane, socket: p.socket, ...(p.session ? { session: p.session } : {}) });
     for (const l of d.store.listLaunches(1000)) if (l.session_id && !l.linked_at) this.unlinked.set(l.session_id, l.id);
     // Launches still on their way whose host is not here yet: unknown after unknownMs.
     for (const l of d.store.openLaunches()) this.armUnknown(l.id, l.host);
@@ -190,6 +220,12 @@ export class Steering {
     return out;
   }
 
+  /** The connected agent's `hello.os.platform` when it is one of linux, darwin, win32; else undefined. */
+  platformOf(host: string): 'linux' | 'darwin' | 'win32' | undefined {
+    const p = this.d.live.hostAgent(host)?.hello.os.platform;
+    return p === 'linux' || p === 'darwin' || p === 'win32' ? p : undefined;
+  }
+
   // ---- the reporting hook's events ----
 
   onEvent(host: string, sessionId: string, event: string, ev: Obj): void {
@@ -205,9 +241,9 @@ export class Steering {
       const p = paneOf(ev);
       if (p) {
         const old = this.panes.get(sessionId);
-        if (!old || old.host !== h || old.pane !== p.pane || old.socket !== p.socket) {
+        if (!old || old.host !== h || old.pane !== p.pane || old.socket !== p.socket || old.session !== p.session) {
           this.panes.set(sessionId, { host: h, ...p });
-          this.d.store.setPane(sessionId, h, p.pane, p.socket, at);
+          this.d.store.setPane(sessionId, h, p.pane, p.socket, at, p.session ?? null);
           this.d.changed();
         }
       }
@@ -250,6 +286,8 @@ export class Steering {
     if (this.closed) return;
     const h = host.toLowerCase();
     if (connected) {
+      const a = this.d.live.hostAgent(h);
+      if (a) this.platforms.set(h, a.hello.os.platform);
       for (const [id, t] of this.unknownTimers) {
         const l = this.d.store.getLaunch(id);
         if (l && l.host === h) {
@@ -469,7 +507,8 @@ export class Steering {
     this.inflight.add(s.id);
     let r: OpResult<Obj>;
     try {
-      r = await this.d.live.request<Obj>(host, { ...payload, pane: p.pane, socket: p.socket }, { ok: (b) => okOf(action, b), err: errExtra });
+      // The pane, socket and (psmux) session name are the hub's own, from the hook; `session` only when the hook sent one.
+      r = await this.d.live.request<Obj>(host, { ...payload, pane: p.pane, socket: p.socket, ...(p.session ? { session: p.session } : {}) }, { ok: (b) => okOf(action, b), err: errExtra });
     } finally {
       this.inflight.delete(s.id);
     }
@@ -523,18 +562,21 @@ export class Steering {
   /** `GET /api/hosts/<host>/folders`: the host's registry project folders, then recent session folders. */
   folders(hostIn: string): Reply {
     const host = hostIn.toLowerCase();
-    const platform = this.d.live.hostAgent(host)?.hello.os.platform ?? 'linux';
+    // The platform from the agent's hello, now or the last one since the hub started (so fyre's
+    // Windows folders stay listed while it is away); a host never heard from is taken as POSIX.
+    const platform = this.d.live.hostAgent(host)?.hello.os.platform ?? this.platforms.get(host) ?? 'linux';
+    const ok = (p: string) => isAbsolute(p, platform);
     const reg = this.d.registry();
     const projects: Array<{ id: string; name: string; cwd: string }> = [];
     for (const p of reg?.projects ?? []) {
       for (const e of p.paths) {
         if (e.host !== undefined && e.host.toLowerCase() !== host) continue;
-        if (!isAbsolute(e.path, platform)) continue;
+        if (!ok(e.path)) continue;
         projects.push({ id: p.id, name: p.name, cwd: e.path });
       }
     }
     const since = new Date(this.d.now() - FOLDERS_DAYS_MS).toISOString();
-    const recent = this.d.store.recentFolders(host, since, FOLDERS_RECENT).filter((f) => isAbsolute(f.cwd, platform));
+    const recent = this.d.store.recentFolders(host, since, FOLDERS_RECENT).filter((f) => ok(f.cwd));
     return { status: 200, body: { host, projects, recent } };
   }
 
@@ -549,7 +591,7 @@ export class Steering {
       {
         ok: (b) => {
           if (!str(b.path, 4096, 1) || typeof b.truncated !== 'boolean' || !Array.isArray(b.dirs) || b.dirs.length > DIRS_MAX) return null;
-          for (const n of b.dirs) if (!str(n, 255, 1) || /[\\/]/.test(n) || CONTROL_RE.test(n) || n === '.' || n === '..') return null;
+          for (const n of b.dirs) if (!isDirName(n, h.platform)) return null;
           return { path: b.path, dirs: [...(b.dirs as string[])], truncated: b.truncated };
         },
       },

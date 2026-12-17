@@ -16,6 +16,11 @@ export interface ScreenOpts {
   pastedLabel?: string;
   /** The right-aligned "ctrl+y to paste deleted text" hint above the box (after Ctrl-U). */
   yankHint?: boolean;
+  /**
+   * A `statusLine` setting's output: drawn under the box, ABOVE Claude Code's
+   * own bottom line, as on fyre (docs/SPIKE-fyre-psmux.md, real-win-*).
+   */
+  statusLines?: string[];
 }
 
 const E = "\x1b";
@@ -37,7 +42,8 @@ export function render(o: ScreenOpts): string[] {
   const shown = o.pastedLabel ?? o.box;
   const boxLines = shown ? shown.split("\n").map((l, i) => (i === 0 ? "❯\u00a0" : "  ") + l) : ["❯\u00a0" + (o.suggestion ? E + "[2m" + o.suggestion + E + "[22m" : "")];
   const hint = o.yankHint ? [" ".repeat(Math.max(0, Math.min(o.cols, 200) - 30)) + GREY + "ctrl+y to paste deleted text" + FG] : [];
-  const box = [...hint, rule, ...boxLines, rule];
+  const custom = (o.statusLines ?? []).map((l) => "  " + E + "[0;1;36m" + l + E + "[0m");
+  const box = [...hint, rule, ...boxLines, rule, ...custom];
   const status = (s: string) => (o.pastedLabel ? "  paste again to expand" : s);
   switch (o.state) {
     case "idle":
