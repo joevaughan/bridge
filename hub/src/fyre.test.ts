@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { startLive, LiveCtx, httpReq, post, E, LIVE_PUBLIC, PYRA_TOKEN, FENG_TOKEN, tmp } from './testkit';
-import { isAbsolute, paneOf } from './steer';
+import { isAbsolute, paneOf, sameFolder } from './steer';
+import { waitUntil } from './testkit';
 import type { AppOptions } from './app';
 
 const FYRE_TOKEN = 'fyre-token-0123456789abcdefghijkl';
@@ -288,6 +289,106 @@ test('agent.platform: linux, darwin or win32 beside can/launch, for a person onl
     await c2.agent({ platform: 'linux' });
     const a = (await get(c2, '/api/hosts')).body.hosts[0].agent;
     assert.ok(!('platform' in a));
+  } finally {
+    await c2.close();
+  }
+});
+
+// ---- the launched session's folder, checked by the hub (the agent may answer "folder":"unverified") ----
+
+test('sameFolder: by platform, no realpath; Windows case and slashes; POSIX exact; macOS /private only', () => {
+  assert.equal(sameFolder('C:\\Users\\joev.8TY20\\My Projects\\x', 'c:/users/joev.8ty20/my projects/x/', 'win32'), true);
+  assert.equal(sameFolder('E:\\src\\a', 'E:\\src\\b', 'win32'), false);
+  assert.equal(sameFolder('E:\\src\\a', 'E:\\src\\a\\b', 'win32'), false);
+  assert.equal(sameFolder('/home/joe/x/', '/home/joe/x', 'linux'), true);
+  assert.equal(sameFolder('/home/joe/X', '/home/joe/x', 'linux'), false);
+  assert.equal(sameFolder('/', '/', 'linux'), true);
+  assert.equal(sameFolder('/private/tmp/x', '/tmp/x', 'darwin'), true);
+  assert.equal(sameFolder('/tmp/x', '/private/tmp/x/', 'darwin'), true);
+  assert.equal(sameFolder('/private/tmp/x', '/tmp/x', 'linux'), false);
+  assert.equal(sameFolder('/private/var/x', '/tmp/x', 'darwin'), false);
+  assert.equal(sameFolder('/Users/joe/x', '/users/joe/x', 'darwin'), false, 'no case folding on macOS');
+});
+
+async function launchList(c: LiveCtx) {
+  return (await get(c, '/api/launches')).body.launches;
+}
+
+async function launched(c: LiveCtx, host: string, cwd: string, prompt: string | null = 'Read the README.') {
+  const r = await call(c, '/api/launches', 'launch', { host, cwd, mode: 'default', ...(prompt ? { prompt } : {}) });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  return r.body.launch;
+}
+
+test('launch folder on a tmux host: equal -> verified; different -> failed wrong_folder, logged, the session not ended', async () => {
+  const c = await start();
+  try {
+    const a = await c.agent({ caps: CAPS, launch: { modes: ['default'], default_mode: 'default', roots: ['/home/joe'] }, hookEvents: true });
+    const l1 = await launched(c, 'pyra', '/home/joe/src/x/');
+    assert.ok(!('folder' in l1), 'the agent did not say unverified');
+    await waitUntil(() => c.logs.some((x) => x.includes(`${l1.id.slice(0, 8)} linked`)));
+    let row = (await launchList(c)).find((x: any) => x.id === l1.id);
+    assert.deepEqual([row.state, row.folder], ['running', 'verified']);
+    a.opts.hookCwd = () => '/home/joe/elsewhere';
+    const l2 = await launched(c, 'pyra', '/home/joe/src/y');
+    await waitUntil(() => c.logs.some((x) => x.includes(`${l2.id.slice(0, 8)} pyra -> failed (wrong_folder)`)));
+    row = (await launchList(c)).find((x: any) => x.id === l2.id);
+    assert.deepEqual([row.state, row.code, 'folder' in row, row.linked], ['failed', 'wrong_folder', false, true]);
+    const log = (await get(c, '/api/steer-log')).body.items;
+    assert.deepEqual([log[0].action, log[0].outcome, log[0].session_id, log[0].username], ['launch', 'wrong_folder', l2.session_id, 'joe']);
+    assert.ok(!a.ops.some((o) => o.op === 'session.end'), 'the hub does not end it');
+    // A later `running` frame does not undo it.
+    a.launchFrame(l2.id, 'running');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal((await launchList(c)).find((x: any) => x.id === l2.id).state, 'failed');
+  } finally {
+    await c.close();
+  }
+});
+
+test('launch folder on Windows: "unverified" from the agent until the first event; the two spellings Claude Code uses are equal', async () => {
+  const c = await start();
+  try {
+    const a = await fyre(c, { launchFolderUnverified: true, hookEvents: true, launchDelayMs: 300, hookCwd: (cwd) => cwd.replace(/\\/g, '/').toLowerCase() });
+    const l = await launched(c, 'fyre', 'C:\\Users\\joev.8TY20\\My Projects\\x', null);
+    assert.equal(l.folder, 'unverified');
+    assert.equal((await launchList(c))[0].folder, 'unverified', 'before the first hook event');
+    await waitUntil(() => c.logs.some((x) => x.includes(`${l.id.slice(0, 8)} linked`) && x.includes('(folder verified)')), 3000);
+    assert.deepEqual([(await launchList(c))[0].state, (await launchList(c))[0].folder], ['running', 'verified']);
+    // Another folder on Windows: failed.
+    a.opts.hookCwd = () => 'E:\\src\\other';
+    const l2 = await launched(c, 'fyre', 'E:\\src\\veoj\\quills-and-swoon');
+    await waitUntil(() => c.logs.some((x) => x.includes(`${l2.id.slice(0, 8)} fyre -> failed (wrong_folder)`)), 3000);
+    // A folder value other than "unverified" is not kept.
+    a.opts.launchFolderUnverified = false;
+    const orig = (a as any).reply.bind(a);
+    (a as any).reply = (f: any, body: any) => orig(f, f.op === 'session.launch' ? { ...body, folder: 'trust me' } : body);
+    const l3 = await launched(c, 'fyre', 'E:\\src\\z');
+    assert.ok(!('folder' in l3));
+  } finally {
+    await c.close();
+  }
+});
+
+test('launch folder on macOS: /private/tmp equals /tmp; the event before the running frame; on Linux the same pair differs', async () => {
+  const c = await start();
+  try {
+    await c.agent({ caps: CAPS, platform: 'darwin', launch: { modes: ['default'], default_mode: 'default', roots: ['/tmp'] }, hookEvents: true, hookBeforeRunning: true, hookCwd: (cwd) => '/private' + cwd });
+    const l = await launched(c, 'pyra', '/tmp/x');
+    await waitUntil(() => c.logs.some((x) => x.includes(`${l.id.slice(0, 8)} pyra -> running`) || x.includes(`${l.id.slice(0, 8)} linked`)), 3000);
+    await new Promise((r) => setTimeout(r, 100));
+    const row = (await launchList(c))[0];
+    assert.deepEqual([row.state, row.folder, row.linked], ['running', 'verified', true]);
+  } finally {
+    await c.close();
+  }
+  const c2 = await start();
+  try {
+    await c2.agent({ caps: CAPS, platform: 'linux', launch: { modes: ['default'], default_mode: 'default', roots: ['/tmp'] }, hookEvents: true, hookBeforeRunning: true, hookCwd: (cwd) => '/private' + cwd });
+    const l = await launched(c2, 'pyra', '/tmp/x', null);
+    await waitUntil(() => c2.logs.some((x) => x.includes(`${l.id.slice(0, 8)} pyra -> failed (wrong_folder)`)), 3000);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal((await launchList(c2))[0].state, 'failed', 'the later running frame does not undo it');
   } finally {
     await c2.close();
   }

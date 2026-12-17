@@ -102,13 +102,25 @@ test("steer-proof: save writes both files; the fixture check skips them until ve
     assert.equal(meta.verified, false);
     assert.deepEqual(meta.expected, { state: "permission", mode: null, inputEmpty: false });
     assert.match(fs.readFileSync(path.join(fx, "real-permission-date.txt"), "utf8"), /Do you want to proceed\?/);
-    assert.equal((await r.tool("save", pane, "permission-date", "--fixtures", fx)).code, 1, "no overwrite");
+    // An unverified capture (a failed attempt) is replaced by the next save of that name.
+    const again = await r.tool("save", pane, "permission-date", "--fixtures", fx);
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.err, /replacing .*\(unverified\)/);
     let rep = checkFixtures(fx);
     assert.deepEqual([rep.checked, rep.unverified, rep.failures], [[], ["real-permission-date"], []]);
     meta.verified = true;
     fs.writeFileSync(path.join(fx, "real-permission-date.json"), JSON.stringify(meta));
     rep = checkFixtures(fx);
     assert.deepEqual([rep.checked, rep.failures], [["real-permission-date"], []]);
+    // A verified one is kept unless --force.
+    const keep = await r.tool("save", pane, "permission-date", "--fixtures", fx);
+    assert.equal(keep.code, 1);
+    assert.match(keep.err, /exists and is verified.*--force/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fx, "real-permission-date.json"), "utf8")).verified, true);
+    assert.equal((await r.tool("save", pane, "permission-date", "--fixtures", fx, "--force")).code, 0);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fx, "real-permission-date.json"), "utf8")).verified, false, "replaced: to be checked again");
+    meta.verified = true;
+    fs.writeFileSync(path.join(fx, "real-permission-date.json"), JSON.stringify(meta));
     // The operator corrects "expected": a classification that disagrees now fails.
     meta.expected.state = "question";
     fs.writeFileSync(path.join(fx, "real-permission-date.json"), JSON.stringify(meta));
@@ -170,8 +182,9 @@ test("steer-proof on the psmux path (forced, real tmux): --ns required; panes as
     const list = await P("list");
     assert.equal(list.code, 0, list.err);
     assert.deepEqual(
-      JSON.parse(list.out).map((x: { pane: string; session: string; state: string }) => [x.session, x.pane, x.state]),
-      [["work-a", pane, "idle"]],
+      JSON.parse(list.out).map((x: { pane: string; session: string; state: string; how: string; cwd: unknown }) => [x.session, x.pane, x.state, x.how, x.cwd]),
+      [["work-a", pane, "idle", "root", null]],
+      "decided from the process table; the folder is not known on psmux (shown as null, never a wrong one)",
     );
     assert.equal((await P("classify", pane)).code, 1, "a pane alone is not enough on psmux");
     const c = await P("classify", "work-a", pane);

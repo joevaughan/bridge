@@ -128,6 +128,7 @@ export interface LaunchItem {
   updated_at: string;
   prompt_length: number;
   linked: boolean;
+  folder?: 'unverified' | 'verified';
 }
 
 function launchItem(r: LaunchRow): LaunchItem {
@@ -147,6 +148,8 @@ function launchItem(r: LaunchRow): LaunchItem {
     updated_at: r.updated_at,
     prompt_length: r.prompt_length,
     linked: r.linked_at !== null,
+    // fyre: only when known (`unverified` from the agent, `verified` from the hub's own check).
+    ...(r.folder === 'unverified' || r.folder === 'verified' ? { folder: r.folder } : {}),
   };
 }
 
@@ -254,10 +257,21 @@ export class Steering {
       const l = this.d.store.getLaunch(lid);
       this.unlinked.delete(sessionId);
       if (l && l.host === h) {
-        const running = l.state === 'starting' || l.state === 'needs_trust' || l.state === 'unknown';
-        this.d.store.updateLaunch(lid, { linked_at: at, ...(running ? { state: 'running' } : {}) }, at);
-        this.d.log(`launch: ${lid.slice(0, 8)} linked to session ${logSafe(sessionId.slice(0, 8))}`);
-        if (running) this.d.launchEvent({ id: lid, host: l.host, state: 'running', cwd: l.cwd });
+        // fyre: the folder is checked from the session itself (the agent may not have been able to).
+        const cwd = typeof ev.cwd === 'string' && ev.cwd.length > 0 ? ev.cwd : null;
+        const platform = this.platformOf(h) ?? this.platforms.get(h) ?? (/^[A-Za-z]:[\\/]/.test(l.cwd) ? 'win32' : 'linux');
+        const same = cwd === null ? null : sameFolder(cwd, l.cwd, platform);
+        if (same === false && !FINAL.has(l.state)) {
+          this.d.store.updateLaunch(lid, { linked_at: at, state: 'failed', code: 'wrong_folder' }, at);
+          this.d.log(`launch: ${lid.slice(0, 8)} ${logSafe(l.host)} -> failed (wrong_folder): session ${logSafe(sessionId.slice(0, 8))} reports another folder`);
+          this.audit({ ts: at, username: l.username, host: l.host, session_id: sessionId, action: 'launch', outcome: 'wrong_folder', detail: '', prompt_length: null });
+          this.d.launchEvent({ id: lid, host: l.host, state: 'failed', cwd: l.cwd, code: 'wrong_folder' });
+        } else {
+          const running = l.state === 'starting' || l.state === 'needs_trust' || l.state === 'unknown';
+          this.d.store.updateLaunch(lid, { linked_at: at, ...(running ? { state: 'running' } : {}), ...(same === true ? { folder: 'verified' } : {}) }, at);
+          this.d.log(`launch: ${lid.slice(0, 8)} linked to session ${logSafe(sessionId.slice(0, 8))}${same === true ? ' (folder verified)' : ''}`);
+          if (running) this.d.launchEvent({ id: lid, host: l.host, state: 'running', cwd: l.cwd });
+        }
       }
     }
   }
@@ -373,6 +387,7 @@ export class Steering {
       code: null,
       trust_by: null,
       linked_at: null,
+      folder: null,
     };
     this.d.store.addLaunch(row);
     this.d.log(`launch: ${logSafe(username)} ${id.slice(0, 8)} ${logSafe(host)} mode ${o.mode}${label ? ` label ${logSafe(label)}` : ''}${text ? ` (prompt ${text.length} characters)` : ''}`);
@@ -382,19 +397,31 @@ export class Steering {
       {
         ok: (b) =>
           typeof b.session_id === 'string' && UUID_RE.test(b.session_id) && str(b.tmux, 64, 1) && typeof b.pane === 'string' && PANE_RE.test(b.pane)
-            ? { session_id: b.session_id.toLowerCase(), tmux: b.tmux, pane: b.pane }
+            ? {
+                session_id: b.session_id.toLowerCase(),
+                tmux: b.tmux,
+                pane: b.pane,
+                // fyre: the agent could not check the folder (psmux). Whitelisted: nothing else is kept.
+                folder: b.folder === 'unverified' ? ('unverified' as const) : null,
+              }
             : null,
       },
     );
     const now = this.iso();
     if (r.kind === 'ok') {
-      this.d.store.updateLaunch(id, { session_id: r.value.session_id, tmux: r.value.tmux, pane: r.value.pane }, now);
+      this.d.store.updateLaunch(
+        id,
+        { session_id: r.value.session_id, tmux: r.value.tmux, pane: r.value.pane, ...(r.value.folder ? { folder: r.value.folder } : {}) },
+        now,
+      );
       this.unlinked.set(r.value.session_id, id);
       this.d.launchEvent({ id, host, state: 'starting', cwd: o.cwd });
       const cur = this.d.store.getLaunch(id)!;
       return {
         status: 201,
-        body: { launch: { id, host, cwd: o.cwd, mode: o.mode, label, state: cur.state, session_id: r.value.session_id } },
+        body: {
+          launch: { id, host, cwd: o.cwd, mode: o.mode, label, state: cur.state, session_id: r.value.session_id, ...(cur.folder ? { folder: cur.folder } : {}) },
+        },
       };
     }
     if (r.kind === 'error') {
@@ -607,6 +634,23 @@ export class Steering {
     for (const t of this.unknownTimers.values()) clearTimeout(t);
     this.unknownTimers.clear();
   }
+}
+
+/**
+ * fyre: is the folder a session reports the one it was launched in? By the host's platform, no realpath:
+ * Windows case-insensitive with `/` and `\` equal; POSIX exact; no trailing separator either way;
+ * on macOS `/x` and `/private/x` are the same (and nothing else is).
+ */
+export function sameFolder(a: string, b: string, platform: string): boolean {
+  if (platform === 'win32') {
+    const n = (p: string) => p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    return n(a) === n(b);
+  }
+  const n = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p);
+  const x = n(a);
+  const y = n(b);
+  if (x === y) return true;
+  return platform === 'darwin' && (x === '/private' + y || y === '/private' + x);
 }
 
 /** The ok answer of each steering op, rebuilt with known fields only. */

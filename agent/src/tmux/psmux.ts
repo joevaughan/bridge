@@ -3,6 +3,9 @@
 // psmux-specific decision in the agent hangs off the one Flavour value
 // decided from `<bin> -V` (parseFlavour).
 import * as path from "node:path";
+import type { PaneProc } from "../procs";
+
+export type { PaneProc };
 
 export type Flavour = "tmux" | "psmux";
 
@@ -100,7 +103,10 @@ export function isToken(s: unknown): s is string {
  */
 export function startLineMatches(got: string, argv: readonly string[]): boolean {
   if (!argv.every(isToken)) return false;
-  return got.replace(/\r?\n$/, "") === argv.join(" ");
+  const line = got.replace(/\r?\n$/, "");
+  const want = argv.join(" ");
+  // psmux 3.4.0 wraps the line in one pair of double quotes (PROOF-2.4-fyre finding 1); nothing else is relaxed.
+  return line === want || line === `"${want}"`;
 }
 
 /** The executable's name as `#{pane_current_command}` shows it: basename, no `.exe`, lower case. */
@@ -109,10 +115,31 @@ export function commandName(bin: string): string {
   return base.replace(/\.exe$/i, "").toLowerCase();
 }
 
-/** Rule 2's Claude Code check on psmux: `#{pane_current_command}` is launch.claude's executable. */
-export function isClaudeCommand(current: string, claudeBin: string): boolean {
-  const want = commandName(claudeBin);
-  return want !== "" && commandName(current.trim()) === want;
+
+// ---------------------------------------------------------------- the pane's processes
+
+/** Shells a person may have typed `claude` into (names as commandName gives them). */
+export const SHELLS = ["pwsh", "powershell", "cmd", "bash", "nu"];
+
+/**
+ * Section 21, rule 2, as measured on fyre (PROOF-2.4-fyre finding 2): psmux's
+ * #{pane_current_command} and #{pane_current_path} follow a CHILD of Claude
+ * Code, so the decision rests on the process table instead. Claude Code holds
+ * the pane when its root process (#{pane_pid}) is the Claude executable, or
+ * when the root is a shell with exactly one direct child that is the Claude
+ * executable. `claudeName` is commandName() of the resolved launch.claude.
+ */
+export function claudeInPane(rows: readonly PaneProc[] | null, rootPid: number, claudeName: string): { ok: true; how: "root" | "shell" } | { ok: false; why: string } {
+  if (!rows) return { ok: false, why: "the process table could not be read" };
+  if (claudeName === "") return { ok: false, why: "no Claude executable name" };
+  const root = rows.find((r) => r.pid === rootPid);
+  if (!root) return { ok: false, why: "the pane's process is gone" };
+  const rootName = commandName(root.name);
+  if (rootName === claudeName) return { ok: true, how: "root" };
+  if (!SHELLS.includes(rootName)) return { ok: false, why: `the pane runs ${rootName || "an unnamed process"}, not Claude Code` };
+  const kids = rows.filter((r) => r.ppid === rootPid && r.pid !== rootPid && commandName(r.name) === claudeName);
+  if (kids.length === 1) return { ok: true, how: "shell" };
+  return { ok: false, why: kids.length === 0 ? `the pane's ${rootName} runs no Claude Code` : `the pane's ${rootName} runs ${kids.length} Claude Code processes` };
 }
 
 // ---------------------------------------------------------------- paths

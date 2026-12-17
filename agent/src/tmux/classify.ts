@@ -24,6 +24,12 @@ export interface Classification {
   detail: string;
   /** trust / bypass: the line the ❯ pointer is on ("no" | "yes"), else undefined. */
   pointer?: "no" | "yes" | "other";
+  /**
+   * trust: the folder the dialog names (the one line after "Accessing
+   * workspace:"). Absent when it is missing or drawn over more than one line
+   * (a long path wraps): the agent then refuses to answer the dialog.
+   */
+  folder?: string;
   /** exit_dialog: the lines listed under "The following will stop when you exit:". */
   stops?: string[];
   /** A queued-prompt line is shown ("Queued · ctrl+x ctrl+s to send now"). */
@@ -315,19 +321,34 @@ export function classifyPane(capture: string): Classification {
       return UNKNOWN(kinds.length ? `contradictory dialog signs: ${kinds.join(", ")}` : "dialog-like lines that match no known dialog");
     }
     const k = kinds[0];
+    // Only the dialog's own lines count for its options and pointer: from its first line on.
+    // The ❯ of earlier prompts above it (history in the live area) is not its pointer (PROOF-2.4-fyre F).
+    const from = (re: RegExp) => {
+      const i = region.findIndex((x) => re.test(x.l));
+      return i >= 0 ? region.slice(i) : region;
+    };
     switch (k) {
       case "trust": {
         if (!footerHas("enter to confirm") || !footerHas("esc to cancel")) return UNKNOWN("trust text without its footer");
-        const no = region.filter((x) => /^(❯\s*)?No, exit$/.test(x.l));
-        const yes = region.filter((x) => /^(❯\s*)?Yes, I trust this folder$/.test(x.l));
+        const dlg = from(/^Accessing workspace:$|Quick safety check:/);
+        const no = dlg.filter((x) => /^(❯\s*)?No, exit$/.test(x.l));
+        const yes = dlg.filter((x) => /^(❯\s*)?Yes, I trust this folder$/.test(x.l));
         if (no.length !== 1 || yes.length !== 1) return UNKNOWN("trust options not found once each");
-        const pointedLines = region.filter((x) => POINTED.test(x.l));
+        const pointedLines = dlg.filter((x) => POINTED.test(x.l));
         if (pointedLines.length !== 1) return UNKNOWN("trust dialog without exactly one pointer");
         const pointer = POINTED.test(no[0].l) ? "no" : POINTED.test(yes[0].l) ? "yes" : "other";
-        return { state: "trust", mode: null, inputEmpty: false, detail: "trust: Quick safety check + enter to confirm", pointer };
+        // The folder: exactly one non-empty line between "Accessing workspace:" and "Quick safety check".
+        let folder: string | undefined;
+        const a = region.findIndex((x) => /^Accessing workspace:$/.test(x.l));
+        if (a >= 0) {
+          const between: string[] = [];
+          for (let j = a + 1; j < region.length && !/^Quick safety check:/.test(region[j].l); j++) if (region[j].l !== "") between.push(region[j].l);
+          if (between.length === 1) folder = between[0];
+        }
+        return { state: "trust", mode: null, inputEmpty: false, detail: "trust: Quick safety check + enter to confirm", pointer, ...(folder !== undefined ? { folder } : {}) };
       }
       case "bypass": {
-        const pointedLines = region.filter((x) => POINTED.test(x.l));
+        const pointedLines = from(/^WARNING: Claude Code running in Bypass Permissions mode/).filter((x) => POINTED.test(x.l));
         const pointer = pointedLines.length !== 1 ? "other" : /No, exit$/.test(pointedLines[0].l) ? "no" : /Yes, I accept$/.test(pointedLines[0].l) ? "yes" : "other";
         return { state: "bypass", mode: null, inputEmpty: false, detail: "bypass: WARNING line", pointer };
       }
@@ -342,12 +363,13 @@ export function classifyPane(capture: string): Classification {
             if (l) stops.push(l.slice(0, 200));
           }
         }
-        const pointedLines = region.filter((x) => POINTED.test(x.l));
+        const pointedLines = from(/^Background work is running$/).filter((x) => POINTED.test(x.l));
         const pointer = pointedLines.length === 1 && /^❯\s*1\.\s+Exit and stop tasks$/.test(pointedLines[0].l) ? "yes" : "other";
         return { state: "exit_dialog", mode: null, inputEmpty: false, detail: "exit_dialog: Background work is running", stops, pointer };
       }
       case "permission":
-        if (!signs.numbered || !(footerHas("esc to cancel") || signs.sendOrClear))
+        // Its options come after its question: a "❯ 1. Yes" in the history above does not count.
+        if (!from(/^Do you want to .{1,200}\?$/).some((x) => OPTION.test(x.l)) || !(footerHas("esc to cancel") || signs.sendOrClear))
           return UNKNOWN("Do you want … ? without numbered options and an esc to cancel / Send or clear footer");
         return {
           state: "permission",

@@ -384,3 +384,59 @@ comparison needs to accept psmux's quotes (or move to the pid). Then `launch`
 can be tested here, A2/A3/A5/D5–D7 re-run, and `end --force` checked against
 a session the agent really launched. The exit-dialog pointer should only
 count lines inside the dialog.
+
+## After the proof (17 December 2026)
+
+Fixed from the results; the 15 `real-win24-*` captures are fixtures and pass:
+
+- The start line is accepted in the one pair of double quotes psmux adds.
+- On psmux, `#{pane_current_command}` and `#{pane_current_path}` are no
+  longer used. **Whether a pane holds Claude Code comes from the Windows
+  process table**, one query per operation: the pane's own process
+  (`#{pane_pid}`) is the Claude executable, or it is a shell (pwsh,
+  powershell, cmd, bash, nu) with exactly one direct child that is. `list`
+  uses the same rule and shows no folder rather than a wrong one.
+- **The folder is checked at the trust step from the dialog itself**
+  ("Accessing workspace:" and the path): the agent presses Yes only when
+  that is the folder asked for, on tmux too. After starting on psmux,
+  `#{pane_start_path}` must match when psmux gives one; otherwise the
+  launch says `"folder":"unverified"` and the hub compares the folder the
+  session's first hook event reports.
+- `end --force`: a prompt Claude Code puts back in the box after the
+  interrupt is cleared before `/exit`.
+- Dialog pointers are counted inside the dialog only (the exit dialog read
+  `other` because of `❯` lines in the history above it; pyra's capture had
+  the same mistake).
+- A dialog over a pane whose foreground child is a shell answers
+  `dialog_open`.
+
+## Recheck (short)
+
+Only what could not run, or ran wrong, the first time. Same rules, same tool
+and namespace as above (`git pull` first; in `agent\`: `npm ci; npm run
+build; npm run test:lib`, expect 66 passing). About twenty minutes. The
+process query (PowerShell and `Get-CimInstance`) has **never run on
+Windows**: if every operation answers `not_claude` or the tool fails, show
+the error and what this prints, and stop:
+`powershell.exe -NoProfile -NonInteractive -Command "Get-CimInstance -ClassName Win32_Process -Filter 'Name=''claude.exe''' | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress"`.
+
+| # | Do | Expect |
+| --- | --- | --- |
+| R1 | `T launch --cwd $P\work --mode plan --prompt "Reply with the single word READY"` | `running`; READY; plan mode. Record the whole reply, in particular `folder` (`verified`, `unverified`, or absent), and what `psmux -L bridgeproof24 display-message -p -t "=<session>:" "#{pane_start_path}"` prints. Keep it: **S1**. |
+| R2 | A new folder (`$P\new3`): `T launch` with a prompt; `T trust <id> yes` | `needs_trust` then `running`; the prompt ran. Keep it: **S2** (last time the session in a newly trusted folder read `python`). |
+| R3 | A new folder (`$P\new4`): launch, `T trust <id> no` | `declined`; session gone; no trust entry for `new4`. |
+| R4 | The odd folder from A4 (delete its trust entry first if one exists, or make a new odd name): launch, trust yes | Starts there; no `PWNED-*` anywhere. |
+| R5 | A new folder whose full path is over 170 characters (nest a few long names): launch | Record what the trust dialog shows (is the path wrapped over two lines?) and what the agent does: either it trusts and runs, or it refuses with `trust_failed` and the session is gone. Either is acceptable; a Yes pressed for a path it could not read is not. |
+| R6 | `T launch --cwd $P\work --mode auto --label proof/s3` → **S3**. Then by hand: `psmux -L bridgeproof24 new-session -d -s proof24-hand -x 200 -y 50 claude --permission-mode manual` in `$P\new3` → **H1**. And a **shell** session: `psmux -L bridgeproof24 new-session -d -s proof24-shell -x 200 -y 50` in `$P\work`, then type `claude --permission-mode manual` into it as bytes (`send-keys -t "=proof24-shell:" -H …` then `0d`) → **H2**. | `T list` shows all five (S1, S2, S3, H1, H2), no wrong folders. `T classify` reads each correctly. |
+| R7 | `T prompt` a different word to each of the five; look at all panes after each | Each word only where it was sent. In particular S2, H1 and H2 answer `sent` (not `not_claude`). |
+| R8 | In S1 (set `default` mode first), raise the `Get-Date > d.txt` permission dialog. `T prompt S1 %1 "two words"`, `T interrupt`, `T mode … plan` | all refused **`dialog_open`** (last time: `not_claude`); dialog unanswered; nothing typed. Deny it. |
+| R9 | S3 writing an essay: `T end S3 %1` then `T end S3 %1 --force` | `work_running`, then **`ended`**; the session is gone. |
+| R10 | H1 writing an essay: `T end proof24-hand %1 --force` | `ended` by `/exit` (it was started by hand, so it is never killed; if it answers `still_running`, say what the pane shows). |
+| R11 | S2 running `ping -n 60 127.0.0.1`: type `/exit` at the pane to get the exit dialog, `T save S2 %1 win24r-exit-dialog`, then Esc | the reading has the pointer on `yes` |
+| R12 | In H2, make Claude Code exit (`T end proof24-shell %1`), so the pane is back at the PowerShell prompt. Then `T classify proof24-shell %1` and `T prompt proof24-shell %1 "echo SHOULD-NOT-APPEAR"` | `ended`; then refused **`not_claude`**; **nothing is typed into the shell** (capture the pane before and after). |
+| R13 | `Measure-Command { … }` around one `T classify S1 %1` and one `T prompt S1 %1 "Reply OK"` | the seconds each takes (the process query is new) |
+
+Append a `## Recheck results` section (one row each, the launch replies in
+full, anything surprising), with any new `real-win24r-*` fixtures, on a new
+branch `proof-2.4-fyre-recheck` from `fyre-psmux`; push; open a pull request
+into `fyre-psmux`. End the namespace and give Joe the link.

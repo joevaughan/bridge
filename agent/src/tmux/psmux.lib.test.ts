@@ -4,11 +4,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseSessionSettings, ConfigError } from "../config";
+import { parseWinProcJson, winProcArgs, type PaneProc } from "../procs";
 import {
+  claudeInPane,
   commandName,
   folderAllowed,
   hexWords,
-  isClaudeCommand,
   isToken,
   MAX_KEYS_BYTES,
   namespaceOf,
@@ -108,12 +109,6 @@ test("psmux: rule 4 tokens, the start line and the executable's name", () => {
   assert.equal(commandName("C:\\Users\\user\\.local\\bin\\claude.exe"), "claude");
   assert.equal(commandName("/usr/local/bin/claude"), "claude");
   assert.equal(commandName("CLAUDE.EXE"), "claude");
-  assert.ok(isClaudeCommand("claude", "C:\\Users\\user\\.local\\bin\\claude.exe"));
-  assert.ok(isClaudeCommand("Claude.exe\n", "claude"));
-  assert.ok(!isClaudeCommand("node", "claude"));
-  assert.ok(!isClaudeCommand("pwsh", "claude"));
-  assert.ok(!isClaudeCommand("claude-wrapper", "claude"));
-  assert.ok(!isClaudeCommand("", ""));
 });
 
 test("psmux: Windows folders: drive paths only; same folder with case, slashes and a trailing separator ignored", () => {
@@ -213,4 +208,89 @@ test("psmux: children never inherit TMUX, TMUX_PANE or PSMUX_* (PSMUX_TARGET_SES
     for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k];
     Object.assign(process.env, keep);
   }
+});
+
+test("psmux 2.4: #{pane_start_command} as measured on fyre (one pair of double quotes), and nothing looser", () => {
+  const id = "3f2a9c1e-5d6b-4a7b-9c1e-1234567890ab";
+  const argv = ["claude", "--permission-mode", "plan", "--session-id", id];
+  assert.ok(startLineMatches(`"claude --permission-mode plan --session-id ${id}"`, argv), "the measured value");
+  assert.ok(startLineMatches(`"claude --permission-mode plan --session-id ${id}"\r\n`, argv));
+  for (const bad of [
+    `'claude --permission-mode plan --session-id ${id}'`,
+    `""claude --permission-mode plan --session-id ${id}""`,
+    `"claude --permission-mode plan --session-id ${id}`,
+    `claude --permission-mode plan --session-id ${id}"`,
+    `"claude" "--permission-mode" "plan" "--session-id" "${id}"`,
+    ` "claude --permission-mode plan --session-id ${id}"`,
+    `"claude --permission-mode plan --session-id ${id}" x`,
+    `"pwsh -c claude --permission-mode plan --session-id ${id}"`,
+  ])
+    assert.ok(!startLineMatches(bad, argv), bad);
+});
+
+test("psmux 2.4: Claude Code from the process table: the root is Claude, or a shell with exactly one Claude child", () => {
+  const P = (pid: number, ppid: number, name: string): PaneProc => ({ pid, ppid, name, path: null });
+  // fyre: claude.exe at the root, with conhost, the MCP server and the rg helper (also claude.exe) under it.
+  const fyre = [P(100, 4, "claude.exe"), P(101, 100, "conhost.exe"), P(102, 100, "py.exe"), P(103, 100, "claude.exe")];
+  assert.deepEqual(claudeInPane(fyre, 100, "claude"), { ok: true, how: "root" });
+  assert.deepEqual(claudeInPane([P(7, 1, "CLAUDE.EXE")], 7, "claude"), { ok: true, how: "root" });
+  for (const sh of ["pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe", "nu.exe", "bash"])
+    assert.deepEqual(claudeInPane([P(50, 1, sh), P(51, 50, "conhost.exe"), P(52, 50, "claude.exe")], 50, "claude"), { ok: true, how: "shell" }, sh);
+  const no = (rows: PaneProc[] | null, root: number) => {
+    const r = claudeInPane(rows, root, "claude");
+    assert.equal(r.ok, false);
+    return r.ok ? "" : r.why;
+  };
+  assert.equal(no([P(50, 1, "pwsh.exe"), P(52, 50, "claude.exe"), P(53, 50, "claude.exe")], 50), "the pane's pwsh runs 2 Claude Code processes");
+  assert.equal(no([P(50, 1, "pwsh.exe"), P(51, 50, "conhost.exe")], 50), "the pane's pwsh runs no Claude Code");
+  assert.equal(no([P(50, 1, "pwsh.exe"), P(60, 51, "claude.exe")], 50), "the pane's pwsh runs no Claude Code", "a grandchild does not count");
+  assert.equal(no([P(50, 1, "python.exe"), P(52, 50, "claude.exe")], 50), "the pane runs python, not Claude Code");
+  assert.equal(no([P(50, 1, "claude-helper.exe")], 50), "the pane runs claude-helper, not Claude Code");
+  assert.equal(no([P(51, 50, "claude.exe")], 50), "the pane's process is gone");
+  assert.equal(no([], 50), "the pane's process is gone");
+  assert.equal(no(null, 50), "the process table could not be read");
+  assert.equal(claudeInPane([P(1, 0, "claude.exe")], 1, "").ok, false);
+});
+
+test("psmux 2.4: the Windows process query: its exact arguments, and its output parsed (one, many, none, garbage, a non-English Windows)", () => {
+  assert.deepEqual(winProcArgs(25712), [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    'Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=25712 OR ParentProcessId=25712" | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress',
+  ]);
+  for (const bad of [0, -1, 1.5, 2 ** 32, Number.NaN, "25712" as unknown as number]) assert.throws(() => winProcArgs(bad), String(bad));
+  const one = '{"ProcessId":25712,"ParentProcessId":1880,"Name":"claude.exe","ExecutablePath":"C:\\\\Users\\\\user\\\\.local\\\\bin\\\\claude.exe"}';
+  assert.deepEqual(parseWinProcJson(one), [{ pid: 25712, ppid: 1880, name: "claude.exe", path: "C:\\Users\\user\\.local\\bin\\claude.exe" }]);
+  const many =
+    "\uFEFF" +
+    '[{"ProcessId":25712,"ParentProcessId":1880,"Name":"claude.exe","ExecutablePath":"C:\\\\Users\\\\user\\\\.local\\\\bin\\\\claude.exe"},' +
+    '{"ProcessId":25720,"ParentProcessId":25712,"Name":"conhost.exe","ExecutablePath":null},' +
+    '{"ProcessId":25731,"ParentProcessId":25712,"Name":"py.exe","ExecutablePath":"C:\\\\WINDOWS\\\\py.exe"}]\r\n';
+  assert.deepEqual(parseWinProcJson(many)?.map((r) => [r.pid, r.ppid, r.name, r.path]), [
+    [25712, 1880, "claude.exe", "C:\\Users\\user\\.local\\bin\\claude.exe"],
+    [25720, 25712, "conhost.exe", null],
+    [25731, 25712, "py.exe", "C:\\WINDOWS\\py.exe"],
+  ]);
+  // German Windows: the CIM property names are not translated; paths and names may hold any letters.
+  const de = '{"ProcessId":4242,"ParentProcessId":1,"Name":"pwsh.exe","ExecutablePath":"C:\\\\Programme\\\\PowerShell\\\\7\\\\pwsh.exe"}';
+  assert.deepEqual(parseWinProcJson(de), [{ pid: 4242, ppid: 1, name: "pwsh.exe", path: "C:\\Programme\\PowerShell\\7\\pwsh.exe" }]);
+  assert.deepEqual(parseWinProcJson(""), [], "no such process: nothing printed");
+  assert.deepEqual(parseWinProcJson("\r\n"), []);
+  for (const bad of [
+    "Get-CimInstance : Zugriff verweigert",
+    "{",
+    "null",
+    "42",
+    '"claude.exe"',
+    '[{"ProcessId":"25712","ParentProcessId":1,"Name":"claude.exe"}]',
+    '[{"ProcessId":25712,"ParentProcessId":1}]',
+    '[{"ProcessId":25712,"ParentProcessId":1,"Name":"claude.exe","ExecutablePath":7}]',
+    '[{"ProcessId":-1,"ParentProcessId":1,"Name":"x"}]',
+    '[{"ProcessId":1,"ParentProcessId":1,"Name":"a\\nb"}]',
+    "[[1,2]]",
+    "[null]",
+  ])
+    assert.equal(parseWinProcJson(bad), null, bad);
+  assert.equal(parseWinProcJson(undefined), null);
 });

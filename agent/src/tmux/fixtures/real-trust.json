@@ -5,7 +5,8 @@
     "state": "trust",
     "mode": null,
     "inputEmpty": false,
-    "pointer": "no"
+    "pointer": "no",
+    "folder": "/tmp/bridge-proof23/work"
   },
   "got": {
     "state": "trust",

@@ -326,6 +326,8 @@ export function launchRefusal(code: string, host = ''): string {
       return `Claude Code was not found${on} (launch.claude in that host's bridge-agent config).`;
     case 'trust_failed':
       return 'The trust dialog did not behave as expected, so the session was closed and nothing was trusted. Start it at a terminal once.';
+    case 'wrong_folder':
+      return `The session${on} reports a different folder from the one asked for. It is still running: check its terminal and end it there.`;
     case 'bypass':
       return 'Claude Code asked to confirm bypass mode, which the Bridge never accepts. The session was closed.';
     case 'exited':

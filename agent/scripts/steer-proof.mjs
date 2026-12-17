@@ -12,7 +12,7 @@
 //   node scripts/steer-proof.mjs --i-am-testing doctor
 //   node scripts/steer-proof.mjs --i-am-testing list
 //   node scripts/steer-proof.mjs --i-am-testing classify <pane>
-//   node scripts/steer-proof.mjs --i-am-testing save <pane> <name>
+//   node scripts/steer-proof.mjs --i-am-testing save <pane> <name> [--force]   (replaces an unverified capture; a verified one only with --force)
 //   node scripts/steer-proof.mjs --i-am-testing launch --cwd <dir> --mode <default|acceptEdits|plan|auto> [--label a/b] [--prompt "…"]
 //   node scripts/steer-proof.mjs --i-am-testing trust <launch-id> yes|no
 //   node scripts/steer-proof.mjs --i-am-testing prompt <pane> "<text>" [--clear]
@@ -165,18 +165,22 @@ try {
       process.exit(problems ? 1 : 0);
     }
     case "list": {
-      const r = await dist.runner.runTmux(tmux, ["list-panes", "-a", "-F", "#{pane_id}~|~#{pane_tty}~|~#{pane_current_command}~|~#{pane_current_path}~|~#{session_name}"]);
+      const r = await dist.runner.runTmux(tmux, ["list-panes", "-a", "-F", "#{pane_id}~|~#{pane_tty}~|~#{pane_pid}~|~#{pane_current_path}~|~#{session_name}"]);
       if (r.code !== 0) die(`no ${mux.flavour} server is running (${flags.ns ? `-L ${flags.ns}` : "default socket"})`);
-      // psmux (Windows): no /proc or ps; a pane runs Claude Code when its current command is claude's executable.
+      // psmux: decided as the agent decides it, from the pane's root process and its children (one query per pane);
+      // psmux's pane_current_command/pane_current_path follow a child of Claude Code, so the folder is not known here.
       const procs = psmux ? [] : await dist.procs.claudeProcs();
+      const claudeName = dist.sessions.claudeNameOf(claudeBin);
       const out = [];
       for (const line of r.stdout.split(/\r?\n/).filter(Boolean)) {
-        const [pane, tty, cmd, cwd, ...name] = line.split("~|~");
+        const [pane, tty, panePid, cwd, ...name] = line.split("~|~");
         const session = name.join("~|~");
         let where;
         if (psmux) {
-          if (!dist.psmux.isClaudeCommand(cmd, claudeBin) || !dist.psmux.SESSION_NAME_RE.test(session)) continue;
-          where = { cwd };
+          if (!dist.psmux.SESSION_NAME_RE.test(session) || !/^\d{1,10}$/.test(panePid)) continue;
+          const held = dist.psmux.claudeInPane(await dist.procs.paneProcs(Number(panePid)), Number(panePid), claudeName);
+          if (!held.ok) continue;
+          where = { pid: Number(panePid), how: held.how, cwd: null };
         } else {
           const p = procs.find((x) => x.tty === tty);
           if (!p) continue;
@@ -203,7 +207,18 @@ try {
       if (!read) die(`no such pane ${p.session ? p.session + " " : ""}${p.pane}`);
       const dir = path.resolve(flags.fixtures ?? path.join(AGENT, "src", "tmux", "fixtures"));
       const txt = path.join(dir, `real-${name}.txt`);
-      if (fs.existsSync(txt)) die(`${txt} exists; choose another name`);
+      const jsonFile = path.join(dir, `real-${name}.json`);
+      if (fs.existsSync(txt)) {
+        // An unverified capture (a failed attempt) is replaced; a verified one only with --force.
+        let verified = true;
+        try {
+          verified = JSON.parse(fs.readFileSync(jsonFile, "utf8")).verified !== false;
+        } catch {
+          verified = true;
+        }
+        if (verified && !flags.force) die(`${txt} exists and is verified; choose another name, or add --force to replace it`);
+        console.error(`replacing ${txt}${verified ? " (verified; --force)" : " (unverified)"}`);
+      }
       const got = summary(read.cls);
       const expected = { state: got.state, mode: got.mode, inputEmpty: got.inputEmpty };
       for (const k of ["pointer", "stops", "queued"]) if (k in got) expected[k] = got[k];

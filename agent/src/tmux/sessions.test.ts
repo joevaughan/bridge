@@ -441,6 +441,59 @@ test("end: the exit dialog: Esc and work_running with its list; with force, Ente
 
 const LID = (n: number) => `${String(n).padStart(8, "0")}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`;
 
+test("launch: the trust dialog must name the launch's folder (tmux too): another folder → trust_failed, killed, nothing pressed", { skip }, async () => {
+  const r = await rig();
+  try {
+    const dir = path.join(r.root, "asked");
+    fs.mkdirSync(dir);
+    const res = await r.ops.request("session.launch", { launch: LID(40), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    await waitFor(() => r.events.some((e) => e.state === "needs_trust"), 5000);
+    const key = String(res.session_id);
+    assert.equal((await r.ops.read(String(res.pane)))?.cls.folder, dir, "the reader names the folder");
+    await r.s.ctl(key, { trustFolder: path.join(r.root, "other") });
+    assert.deepEqual(await r.ops.request("launch.trust", { launch: LID(40), trust: true }), { ok: true });
+    await waitFor(() => r.events.some((e) => e.state === "failed"), 5000, "failed");
+    assert.deepEqual(r.events.at(-1), { launch: LID(40), state: "failed", code: "trust_failed" });
+    assert.equal(r.s.received(key).length, 0, "nothing pressed");
+    assert.equal(r.t.tryRun("has-session", "-t", "=bridge-00000040"), null, "killed: it is ours");
+  } finally {
+    await r.done();
+  }
+});
+
+test("end --force on a working session whose prompt comes back after the interrupt: Esc, Ctrl-U, /exit; a hand-started one is never killed", { skip }, async () => {
+  const r = await rig();
+  try {
+    const h = await handSession(r.t, r.s, "fh", "working", { name: "hand-force" });
+    await r.s.ctl("fh", { restoreText: "Write a 400-word essay about glaciers." });
+    assert.deepEqual(await r.ops.request("session.end", { pane: h, socket: r.socket, force: true }), { ok: true, outcome: "ended" });
+    assert.equal(r.s.received("fh").toString(), "\x1b\x15\x1b[200~/exit\x1b[201~\r");
+    assert.ok(r.s.events("fh").some((e) => e.ev === "exit"), "ended by /exit, not killed");
+    // Without force the restored prompt is left alone: work_running, nothing sent.
+    const w = await handSession(r.t, r.s, "nf", "working", { name: "hand-noforce" });
+    await r.s.ctl("nf", { restoreText: "keep me" });
+    assert.deepEqual(await r.ops.request("session.end", { pane: w, socket: r.socket }), { ok: false, error: { code: "work_running" } });
+    nothing(r, "nf");
+    // A launched session: ends the same way.
+    const dir = path.join(r.root, "l");
+    fs.mkdirSync(dir);
+    r.s.trust(dir);
+    const res = await r.ops.request("session.launch", { launch: LID(41), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    await waitFor(() => r.events.some((e) => e.launch === LID(41) && e.state === "running"), 8000);
+    const key = String(res.session_id);
+    await r.s.ctl(key, { state: "working", restoreText: "Write an essay." });
+    await paneState(r.t, String(res.pane), "working");
+    assert.deepEqual(await r.ops.request("session.end", { pane: res.pane, socket: r.socket, force: true }), { ok: true, outcome: "ended" });
+    assert.equal(r.s.received(key).toString(), "\x1b\x15\x1b[200~/exit\x1b[201~\r");
+  } finally {
+    await r.done();
+  }
+});
+
 test("launch: a trusted folder; no shell; label and launch reach the environment; marked as ours; first prompt sent at idle", { skip }, async () => {
   const r = await rig();
   try {

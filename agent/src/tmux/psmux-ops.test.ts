@@ -14,6 +14,7 @@ import { handSession, paneState, Standin } from "../testkit-steer";
 import type { LaunchEvent, OpResult } from "../provider";
 import { FORCE_PSMUX, TmuxSessions, type Timing } from "./sessions";
 import type { Tmux } from "./runner";
+import type { PaneProc } from "../procs";
 
 const skip = TMUX_MISSING;
 const FAST: Partial<Timing> = { pollMs: 100, launchMs: 8000, trustWaitMs: 3000, settleMs: 200, endWaitMs: 3000, stepMs: 50, effectMs: 1500 };
@@ -35,11 +36,15 @@ interface Rig {
 }
 
 /** A tmux wrapper: logs each call; with failAt = N, the Nth send-keys -H call exits 1 without running tmux. */
-function wrapper(dir: string, log: string, failAt = 0, lie: [string, string] | null = null): string {
+function wrapper(dir: string, log: string, failAt = 0, lie: [string, string] | null = null, startPath: "blank" | "elsewhere" | null = null): string {
   const count = path.join(dir, "h-count");
   const f = path.join(dir, "tmux-wrapper");
   // lie: display-message answers name another session (as a confused server would).
   const lieLine = lie ? `case " $* " in *" display-message "*) tmux "$@" | sed 's/^${lie[0]}~/${lie[1]}~/'; exit $?;; esac\n` : "";
+  // startPath: what #{pane_start_path} (the last field) says: nothing, or another folder.
+  const spLine = startPath
+    ? `case " $* " in *"pane_start_path"*) tmux "$@" | sed 's/~|~[^~]*$/~|~${startPath === "blank" ? "" : "\\/elsewhere"}/'; exit $?;; esac\n`
+    : "";
   fs.writeFileSync(
     f,
     `#!/bin/sh
@@ -48,25 +53,26 @@ case " $* " in *" -H "*)
   n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '${count}'
   if [ "$n" = "${failAt}" ]; then exit 1; fi;;
 esac
-${lieLine}exec tmux "$@"
+${lieLine}${spLine}exec tmux "$@"
 `,
     { mode: 0o755 },
   );
   return f;
 }
 
-async function rig(o: { claude?: string; failAt?: number; lie?: [string, string]; timing?: Partial<Timing> } = {}): Promise<Rig> {
+async function rig(o: { claude?: string; failAt?: number; lie?: [string, string]; startPath?: "blank" | "elsewhere"; paneProcs?: (pid: number) => Promise<PaneProc[] | null>; timing?: Partial<Timing> } = {}): Promise<Rig> {
   const s = new Standin();
   const t = new PrivateTmux();
   const root = fs.realpathSync(tmpDir("bridge-root-"));
   const dir = tmpDir("bridge-psmux-");
   const log = path.join(dir, "calls.log");
-  const tmux: Tmux = { bin: wrapper(dir, log, o.failAt ?? 0, o.lie ?? null), args: [...t.tmux.args] };
+  const tmux: Tmux = { bin: wrapper(dir, log, o.failAt ?? 0, o.lie ?? null, o.startPath ?? null), args: [...t.tmux.args] };
   const ops = new TmuxSessions(tmux, {
     launch: { roots: [root], modes: ["default", "acceptEdits", "plan", "auto"], max: 8, claude: o.claude ?? s.claude },
     steer: { modes: ["default", "acceptEdits", "plan", "auto"] },
     timing: { ...FAST, ...o.timing },
     home: root,
+    ...(o.paneProcs ? { paneProcs: o.paneProcs } : {}),
     [FORCE_PSMUX]: true,
   });
   const events: LaunchEvent[] = [];
@@ -292,7 +298,7 @@ test("psmux path, rule 4: launch with token arguments only; start line, executab
   }
 });
 
-test("psmux path, rule 4: a launch.claude that is not a token turns launching off; a program that is not Claude Code, or not in the folder, is killed: tmux_failed", { skip }, async () => {
+test("psmux path, rule 4: a launch.claude that is not a token turns launching off; a program that is not Claude Code is killed: tmux_failed", { skip }, async () => {
   const spaced = tmpDir("bridge claude ");
   const r0 = await rig({ claude: path.join(spaced, "claude") });
   try {
@@ -306,34 +312,177 @@ test("psmux path, rule 4: a launch.claude that is not a token turns launching of
     await r0.done();
     fs.rmSync(spaced, { recursive: true, force: true });
   }
-  // A "claude" that becomes another program, and one that leaves the folder.
+  // A "claude" that becomes another program: the pane's root process is not Claude Code.
   const bins = tmpDir("bridge-bins-");
-  const s = new Standin();
-  const standin = s.claude;
   try {
-    for (const [sub, body, why] of [
-      ["sleeper", "exec sleep 30", /not running Claude Code/],
-      ["wanderer", `cd / && exec '${standin}' "$@"`, /did not start in that folder/],
-    ] as [string, string, RegExp][]) {
-      fs.mkdirSync(path.join(bins, sub));
-      const fake = path.join(bins, sub, "claude");
-      fs.writeFileSync(fake, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-      const r = await rig({ claude: fake });
-      try {
-        const dir = path.join(r.root, "w");
-        fs.mkdirSync(dir);
-        r.s.trust(dir);
-        const res = await r.ops.request("session.launch", { launch: LID(3), cwd: dir, mode: "default" });
-        assert.equal(err(res), "tmux_failed", sub);
-        assert.match(String(!res.ok && res.error.message), why, sub);
-        assert.equal(r.t.tryRun("has-session", "-t", "=bridge-00000003"), null, `${sub}: killed`);
-      } finally {
-        await r.done();
-      }
+    const fake = path.join(bins, "claude");
+    fs.writeFileSync(fake, `#!/bin/sh\nexec sleep 30\n`, { mode: 0o755 });
+    const r = await rig({ claude: fake });
+    try {
+      const dir = path.join(r.root, "w");
+      fs.mkdirSync(dir);
+      const res = await r.ops.request("session.launch", { launch: LID(3), cwd: dir, mode: "default" });
+      assert.equal(err(res), "tmux_failed");
+      assert.match(String(!res.ok && res.error.message), /the pane runs sleep, not Claude Code/);
+      assert.equal(r.t.tryRun("has-session", "-t", "=bridge-00000003"), null, "killed");
+    } finally {
+      await r.done();
     }
   } finally {
-    s.cleanup();
     fs.rmSync(bins, { recursive: true, force: true });
+  }
+});
+
+test("psmux path, rule 4: #{pane_start_path}: another folder → killed, tmux_failed; empty → the launch goes on with folder: unverified", { skip }, async () => {
+  const bad = await rig({ startPath: "elsewhere" });
+  try {
+    const dir = path.join(bad.root, "w");
+    fs.mkdirSync(dir);
+    bad.s.trust(dir);
+    const res = await bad.ops.request("session.launch", { launch: LID(4), cwd: dir, mode: "default" });
+    assert.deepEqual(res, { ok: false, error: { code: "tmux_failed", message: "Claude Code did not start in that folder" } });
+    assert.equal(bad.t.tryRun("has-session", "-t", "=bridge-00000004"), null, "killed");
+  } finally {
+    await bad.done();
+  }
+  const blank = await rig({ startPath: "blank" });
+  try {
+    const dir = path.join(blank.root, "w");
+    fs.mkdirSync(dir);
+    blank.s.trust(dir);
+    const res = await blank.ops.request("session.launch", { launch: LID(5), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.ok && res.folder, "unverified");
+    await waitFor(() => blank.events.some((e) => e.state === "running"), 8000, "running");
+  } finally {
+    await blank.done();
+  }
+  // Verified (real tmux fills it): no folder field.
+  const ok = await rig();
+  try {
+    const dir = path.join(ok.root, "w");
+    fs.mkdirSync(dir);
+    ok.s.trust(dir);
+    const res = await ok.ops.request("session.launch", { launch: LID(6), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true);
+    assert.ok(res.ok && !("folder" in res));
+  } finally {
+    await ok.done();
+  }
+});
+
+test("psmux path, rule 2: Claude Code from the process table: root Claude, or a shell with exactly one Claude child; never by pane_current_command", { skip }, async () => {
+  const r = await rig();
+  try {
+    // A person typed claude in a shell: bash is the root, the stand-in its one child. pane_current_command would say claude or bash.
+    const sh = r.t
+      .run("new-session", "-d", "-s", "typed-in-shell", "-x", "100", "-y", "40", "-P", "-F", "#{pane_id}", "bash", "-c", `'${r.s.claude}' --standin-key sh1 --standin-state idle; true`)
+      .trim();
+    await paneState(r.t, sh, "idle");
+    assert.deepEqual(await r.ops.request("session.prompt", { pane: sh, session: "typed-in-shell", socket: r.socket, text: "hello there" }), { ok: true, outcome: "sent" });
+    // A shell with something else in it: not Claude Code, zero bytes.
+    const other = r.t.run("new-session", "-d", "-s", "just-a-shell", "-P", "-F", "#{pane_id}", "bash", "-c", "sleep 60; true").trim();
+    await sleep(200);
+    const res = await r.ops.request("session.prompt", { pane: other, session: "just-a-shell", socket: r.socket, text: "hello there" });
+    assert.deepEqual(res.ok ? null : [res.error.code, res.error.message], ["not_claude", "the pane's bash runs no Claude Code"]);
+    // A permission dialog while a command runs under Claude Code (a shell child in the foreground): dialog_open, not not_claude.
+    const d = await handSession(r.t, r.s, "dlg", "idle", { name: "with-child" });
+    await r.s.ctl("dlg", { childShell: true, state: "permission" });
+    await paneState(r.t, d, "permission");
+    const cur = r.t.run("display-message", "-p", "-t", "=with-child:", "#{pane_current_command}").trim();
+    for (const op of ["session.prompt", "session.interrupt", "session.mode", "session.end"]) {
+      const x = await r.ops.request(op, { pane: d, session: "with-child", socket: r.socket, text: "hello there", mode: "plan", force: true });
+      assert.deepEqual(x.ok ? null : [x.error.code, x.error.state], ["dialog_open", "permission"], `${op} (pane_current_command ${cur})`);
+    }
+    nothing(r, "dlg");
+    assert.equal(r.s.received("sh1").toString(), "\x1b[200~hello there\x1b[201~\r", "only the prompt sent to it");
+  } finally {
+    await r.done();
+  }
+});
+
+test("psmux path, rule 2: process-table answers that are not Claude Code: refused not_claude with zero bytes", { skip }, async () => {
+  const P = (pid: number, ppid: number, name: string): PaneProc => ({ pid, ppid, name, path: null });
+  for (const [what, rows] of [
+    ["the MCP server's python at the root", (root: number) => [P(root, 1, "python.exe")]],
+    ["a shell with two Claude children", (root: number) => [P(root, 1, "pwsh.exe"), P(root + 1, root, "claude.exe"), P(root + 2, root, "claude.exe")]],
+    ["a shell with none", (root: number) => [P(root, 1, "cmd.exe"), P(root + 1, root, "conhost.exe")]],
+    ["the root gone", (root: number) => [P(root + 1, root, "claude.exe")]],
+    ["nothing readable", () => null],
+  ] as [string, (root: number) => PaneProc[] | null][]) {
+    const r = await rig({ paneProcs: async (pid) => rows(pid) });
+    try {
+      const pane = await handSession(r.t, r.s, "pq", "idle", { name: "pq" });
+      for (const op of ["session.prompt", "session.interrupt", "session.mode", "session.end"]) {
+        const x = await r.ops.request(op, { pane, session: "pq", socket: r.socket, text: "hello there", mode: "plan", force: true });
+        assert.equal(err(x), "not_claude", `${what}: ${op}`);
+      }
+      nothing(r, "pq");
+    } finally {
+      await r.done();
+    }
+  }
+});
+
+test("trust (psmux path): the dialog must name the launch's folder; another folder or a wrapped one → trust_failed, killed, nothing pressed", { skip }, async () => {
+  const r = await rig();
+  try {
+    // Another folder named in the dialog.
+    const dir = path.join(r.root, "asked");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(r.s.dir, "start.json"), JSON.stringify({ state: "trust" }));
+    const res = await r.ops.request("session.launch", { launch: LID(7), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    await waitFor(() => r.events.some((e) => e.state === "needs_trust"), 5000);
+    await r.s.ctl(String(res.session_id), { trustFolder: "/somewhere/else" });
+    assert.deepEqual(await r.ops.request("launch.trust", { launch: LID(7), trust: true }), { ok: true });
+    await waitFor(() => r.events.some((e) => e.launch === LID(7) && e.state === "failed"), 5000, "failed");
+    assert.deepEqual(r.events.at(-1), { launch: LID(7), state: "failed", code: "trust_failed" });
+    assert.equal(r.s.received(String(res.session_id)).length, 0, "nothing pressed");
+    assert.equal(r.t.tryRun("has-session", "-t", "=bridge-00000007"), null, "killed");
+    // A path longer than the pane is wide: drawn over two lines, so never read as the folder.
+    let long = r.root;
+    while (long.length < 260) long = path.join(long, "a-rather-long-folder-name");
+    fs.mkdirSync(long, { recursive: true });
+    const res2 = await r.ops.request("session.launch", { launch: LID(8), cwd: long, mode: "default" });
+    assert.equal(res2.ok, true);
+    if (!res2.ok) return;
+    await waitFor(() => r.events.some((e) => e.launch === LID(8) && e.state === "needs_trust"), 5000);
+    const cap = r.t.run("capture-pane", "-p", "-t", String(res2.pane));
+    assert.ok(!cap.split("\n").some((l) => l.trim() === long), "the path is wrapped in the dialog");
+    assert.deepEqual(await r.ops.request("launch.trust", { launch: LID(8), trust: true }), { ok: true });
+    await waitFor(() => r.events.some((e) => e.launch === LID(8) && e.state === "failed"), 5000, "failed");
+    assert.deepEqual(r.events.at(-1), { launch: LID(8), state: "failed", code: "trust_failed" });
+    assert.equal(r.s.received(String(res2.session_id)).length, 0, "nothing pressed");
+    fs.rmSync(path.join(r.s.dir, "start.json"));
+  } finally {
+    await r.done();
+  }
+});
+
+test("end --force (psmux path) on a working session whose prompt comes back after the interrupt: Esc, Ctrl-U, /exit; launched or hand-started", { skip }, async () => {
+  const r = await rig();
+  try {
+    const h = await handSession(r.t, r.s, "fh", "working", { name: "hand-force" });
+    await r.s.ctl("fh", { restoreText: "Write a 400-word essay about glaciers." });
+    assert.deepEqual(await r.ops.request("session.end", { pane: h, session: "hand-force", socket: r.socket, force: true }), { ok: true, outcome: "ended" });
+    assert.equal(r.s.received("fh").toString(), "\x1b\x15\x1b[200~/exit\x1b[201~\r", "Esc, Ctrl-U, /exit: never a kill");
+    assert.ok(!r.calls().some((l) => /kill-session -t =hand-force/.test(l)), "a hand-started session is never killed");
+    const dir = path.join(r.root, "l");
+    fs.mkdirSync(dir);
+    r.s.trust(dir);
+    const res = await r.ops.request("session.launch", { launch: LID(9), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    await waitFor(() => r.events.some((e) => e.launch === LID(9) && e.state === "running"), 8000);
+    const key = String(res.session_id);
+    await r.s.ctl(key, { state: "working", restoreText: "Write an essay." });
+    await paneState(r.t, String(res.pane), "working");
+    assert.deepEqual(await r.ops.request("session.end", { pane: res.pane, session: res.tmux, socket: r.socket, force: true }), { ok: true, outcome: "ended" });
+    assert.equal(r.s.received(key).toString(), "\x1b\x15\x1b[200~/exit\x1b[201~\r");
+  } finally {
+    await r.done();
   }
 });
 

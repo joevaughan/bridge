@@ -197,3 +197,127 @@ export function link(tmux: LinkSession[], procs: RawProc[]): ClaudeProc[] {
     .sort((a, b) => a.pid - b.pid);
 }
 
+
+// ---------------------------------------------------------------- a pane's processes (section 21)
+
+/** One process of a pane: its root (#{pane_pid}) or one of the root's direct children. */
+export interface PaneProc {
+  pid: number;
+  ppid: number;
+  name: string;
+  path: string | null;
+}
+
+/**
+ * The Windows process query's output (Get-CimInstance Win32_Process … |
+ * Select-Object ProcessId,ParentProcessId,Name,ExecutablePath |
+ * ConvertTo-Json -Compress): one object, an array, or nothing at all (no
+ * such process: []). Property names are the CIM class's own and are not
+ * translated on a non-English Windows. Anything else: null.
+ */
+export function parseWinProcJson(out: unknown): PaneProc[] | null {
+  if (typeof out !== "string") return null;
+  const t = out.replace(/^\uFEFF/, "").trim();
+  if (t === "") return [];
+  let v: unknown;
+  try {
+    v = JSON.parse(t);
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(v) ? v : [v];
+  const rows: PaneProc[] = [];
+  for (const o of list) {
+    if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+    const r = o as Record<string, unknown>;
+    const pid = r.ProcessId;
+    const ppid = r.ParentProcessId;
+    const name = r.Name;
+    const p = r.ExecutablePath;
+    if (!Number.isSafeInteger(pid) || (pid as number) < 0 || !Number.isSafeInteger(ppid) || (ppid as number) < 0) return null;
+    if (typeof name !== "string" || name.length > 260 || /[\x00-\x1f]/.test(name)) return null;
+    if (p !== null && p !== undefined && typeof p !== "string") return null;
+    rows.push({ pid: pid as number, ppid: ppid as number, name, path: typeof p === "string" ? p : null });
+  }
+  return rows;
+}
+
+
+/**
+ * The Windows query for a pane's root process and its direct children: ONE
+ * powershell.exe, no shell in between, argv only. `pid` must be a whole
+ * number (checked here; it is the only variable part of the command).
+ */
+export function winProcArgs(pid: number): string[] {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff) throw new Error("bad pid");
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    `Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=${pid} OR ParentProcessId=${pid}" | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress`,
+  ];
+}
+
+/** Windows: the query above, parsed by parseWinProcJson. null on any failure (time-out included). */
+export function windowsPaneProcs(pid: number, timeoutMs = 15_000): Promise<PaneProc[] | null> {
+  let args: string[];
+  try {
+    args = winProcArgs(pid);
+  } catch {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const c = execFile("powershell.exe", args, { timeout: timeoutMs, windowsHide: true, encoding: "utf8", maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      if (err) return resolve(null);
+      resolve(parseWinProcJson(String(stdout ?? "")));
+    });
+    c.stdin?.end();
+  });
+}
+
+/** Linux: the same rows from /proc (names from comm). Used when the psmux path runs against tmux in tests. */
+export function linuxPaneProcs(pid: number, procRoot = "/proc"): PaneProc[] | null {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const row = (dir: string): PaneProc | null => {
+    try {
+      const st = fs.readFileSync(path.join(procRoot, dir, "stat"), "utf8");
+      const close = st.lastIndexOf(")");
+      const open = st.indexOf("(");
+      if (open < 0 || close < open) return null;
+      const rest = st.slice(close + 2).split(" ");
+      const ppid = Number(rest[1]);
+      const p = Number(dir);
+      if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(p)) return null;
+      let exe: string | null = null;
+      try {
+        exe = fs.readlinkSync(path.join(procRoot, dir, "exe"));
+      } catch {
+        exe = null;
+      }
+      return { pid: p, ppid, name: st.slice(open + 1, close), path: exe };
+    } catch {
+      return null;
+    }
+  };
+  const root = row(String(pid));
+  if (!root) return [];
+  const rows = [root];
+  let dirs: string[];
+  try {
+    dirs = fs.readdirSync(procRoot).filter((d) => /^\d+$/.test(d) && d !== String(pid));
+  } catch {
+    return null;
+  }
+  for (const d of dirs) {
+    const r = row(d);
+    if (r && r.ppid === pid) rows.push(r);
+  }
+  return rows;
+}
+
+/** The pane's root process and its direct children, for this platform; null where it cannot be read (e.g. macOS). */
+export async function paneProcs(pid: number, platform: string = process.platform): Promise<PaneProc[] | null> {
+  if (platform === "win32") return windowsPaneProcs(pid);
+  if (platform === "linux") return linuxPaneProcs(pid);
+  return null;
+}

@@ -22,14 +22,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { defaultLaunchConfig, STEERABLE_MODES, type LaunchConfig, type SteerConfig } from "../config";
-import { claudeProcs, type RawProc } from "../procs";
+import { claudeProcs, paneProcs, type PaneProc, type RawProc } from "../procs";
 import type { LaunchEvent, LaunchInfo, OpResult, SessionOps } from "../provider";
 import { checkText } from "../textrules";
 import { classifyPane, type Classification, type PaneMode, type PaneState } from "./classify";
 import {
+  claudeInPane,
+  commandName,
   folderAllowed,
   hexWords,
-  isClaudeCommand,
   isToken,
   namespaceOf,
   PASTE_CLOSE,
@@ -108,6 +109,12 @@ export interface TmuxSessionsOptions {
   timing?: Partial<Timing>;
   /** Where ~/.claude/settings.json is looked for (default os.homedir()). */
   home?: string;
+  /**
+   * psmux: a pane's root process (#{pane_pid}) and its direct children
+   * (constructor-only, like procs). Default: the platform's process table
+   * (Windows: one powershell.exe Get-CimInstance query; Linux: /proc).
+   */
+  paneProcs?: (pid: number) => Promise<PaneProc[] | null>;
   /** TEST-ONLY, see FORCE_PSMUX. */
   [FORCE_PSMUX]?: boolean;
 }
@@ -138,7 +145,7 @@ export interface Read {
   sync: boolean;
   /** The server's pid (#{pid}). */
   pid: string;
-  /** #{pane_current_command}. */
+  /** #{pane_current_command} (tmux only; never used on psmux, where it follows a child of Claude Code). */
   command: string;
   socket: string;
   ref: Ref;
@@ -226,6 +233,11 @@ export function findExecutable(bin: string, platform: string = process.platform,
   return null;
 }
 
+/** The Claude executable's name as the process table shows it: launch.claude resolved on PATH, basename, no .exe, lower case. */
+export function claudeNameOf(launchClaude: string): string {
+  return commandName(findExecutable(launchClaude) ?? launchClaude);
+}
+
 /** ~/.claude/settings.json permissions.defaultMode, if it is one of `modes`. */
 export function defaultModeFrom(home: string, modes: readonly string[]): string {
   let m: unknown = null;
@@ -264,6 +276,7 @@ export class TmuxSessions implements SessionOps {
   private readonly t: Timing;
   private readonly home: string;
   private readonly procs: () => Promise<RawProc[]>;
+  private readonly paneProcs: (pid: number) => Promise<PaneProc[] | null>;
   private readonly forced: boolean;
   private detected: Mux | null = null;
   private detecting: Promise<Mux | null> | null = null;
@@ -282,6 +295,7 @@ export class TmuxSessions implements SessionOps {
     this.t = { ...DEFAULT_TIMING, ...o.timing };
     this.home = o.home ?? os.homedir();
     this.procs = o.procs ?? (() => claudeProcs());
+    this.paneProcs = o.paneProcs ?? ((pid) => paneProcs(pid));
     this.forced = o[FORCE_PSMUX] === true;
   }
 
@@ -563,7 +577,8 @@ export class TmuxSessions implements SessionOps {
     const sock = parsePsmuxSocket(req.socket);
     if (!sock) return fail("bad_request", { message: "socket must be /tmp/psmux-<pid>/<namespace> on psmux" });
     if (sock.ns !== namespaceOf(this.tmux.args)) return fail("not_claude", { message: "that pane is in another psmux namespace, not this agent's" });
-    const fmt = ["#{session_name}", "#{pane_id}", "#{pid}", "#{pane_current_command}"].join(SEP);
+    // Not #{pane_current_command}/#{pane_current_path}: on psmux they follow a child of Claude Code (PROOF-2.4-fyre).
+    const fmt = ["#{session_name}", "#{pane_id}", "#{pid}", "#{pane_pid}"].join(SEP);
     const a = await this.run(["display-message", "-p", "-t", ref.target, fmt]);
     if (a.code !== 0) return fail("not_found", { message: "no such psmux session or pane" });
     const f = a.stdout.replace(/\r?\n$/, "").split(SEP);
@@ -572,11 +587,14 @@ export class TmuxSessions implements SessionOps {
     // The pane must be one of that session's own (tmux resolves =S:.%N to a pane of another session and names S).
     const lp = await this.run(["list-panes", "-t", sessionTarget(ref.name!) + ":", "-F", "#{pane_id}"]);
     if (lp.code !== 0 || !lp.stdout.split(/\r?\n/).includes(ref.pane)) return fail("not_steerable", { message: "that pane is not in that session" });
-    if (!isClaudeCommand(f[3], this.launchCfg.claude)) return fail("not_claude");
+    // Claude Code: from the process table, once per operation.
+    if (!/^\d{1,10}$/.test(f[3])) return fail("not_claude");
+    const held = claudeInPane(await this.paneProcs(Number(f[3])), Number(f[3]), claudeNameOf(this.launchCfg.claude));
+    if (!held.ok) return fail("not_claude", { message: held.why });
     const pinned: Ref = { ...ref, serverPid: f[2] };
     const r = await this.readRef(pinned);
     if (!r) return fail("not_found", { message: "no such pane" });
-    if (r.dead || !isClaudeCommand(r.command, this.launchCfg.claude)) return fail("not_claude");
+    if (r.dead) return fail("not_claude");
     if (r.inMode) return fail("unknown_state", { message: "the pane is in a tmux mode (copy mode)" });
     if (r.sync) return fail("unknown_state", { message: "synchronize-panes is on for this window" });
     return r;
@@ -773,8 +791,15 @@ export class TmuxSessions implements SessionOps {
       if (!this.same(c, fresh)) return fail("state_changed");
       if (fresh.cls.state === "working") {
         if (!(await this.key(ref, "Escape"))) return fail("tmux_failed");
-        const idle = await this.until(ref, (r) => !r || (r.cls.state === "idle" && r.cls.inputEmpty), this.t.endWaitMs);
+        let idle = await this.until(ref, (r) => !r || r.cls.state === "idle", this.t.endWaitMs);
         if (!idle) return { ok: true, outcome: "ended" };
+        // After an early interrupt Claude Code puts the prompt back in the box (PROOF-2.4-fyre D4).
+        // Only here, with force: clear it, read again, then /exit.
+        if (this.same(c, idle) && idle.cls.state === "idle" && !idle.cls.inputEmpty) {
+          if (!(await this.key(ref, "C-u"))) return fail("tmux_failed");
+          idle = await this.until(ref, (r) => !r || (r.cls.state === "idle" && r.cls.inputEmpty), this.t.effectMs);
+          if (!idle) return { ok: true, outcome: "ended" };
+        }
         if (this.same(c, idle) && idle.cls.state === "idle" && idle.cls.inputEmpty) return this.exitFlow(idle, force, launched !== null);
       } else if (fresh.cls.state === "idle" && fresh.cls.inputEmpty) return this.exitFlow(fresh, force, launched !== null);
       return this.lastResort(c, launched !== null);
@@ -977,33 +1002,42 @@ export class TmuxSessions implements SessionOps {
     const marked = await this.run(["set-option", "-t", st + ":", "@bridge-launch", o.launch]);
     if (marked.code !== 0) return killNow("tmux_failed", "could not mark the session");
     const v = await this.verifyStart(ref, program, o.real);
-    if (v !== null) return killNow("tmux_failed", v);
-    return this.startWatch(o.launch, ref, { id: sid, name: o.name, pid }, o.real, o.prompt, { ok: true, session_id: o.sessionId, tmux: o.name, pane });
+    if ("error" in v) return killNow("tmux_failed", v.error);
+    const reply: OpResult = { ok: true, session_id: o.sessionId, tmux: o.name, pane, ...(v.folder === "unverified" ? { folder: "unverified" } : {}) };
+    return this.startWatch(o.launch, ref, { id: sid, name: o.name, pid }, o.real, o.prompt, reply);
   }
 
   /**
-   * After a psmux start: #{pane_start_command} is exactly the line expected,
-   * #{pane_current_command} is Claude Code, #{pane_current_path} is the folder
-   * (native real paths, case ignored on Windows). Re-read for up to 2 s (the
-   * program may not have settled). null when all hold, else what did not.
+   * After a psmux start: #{pane_start_command} is exactly the line expected
+   * (psmux wraps it in double quotes); the pane's root process (#{pane_pid})
+   * is the Claude executable (process table; re-read for up to 2 s while it
+   * starts); #{pane_start_path}, when psmux fills it, is the folder. When it
+   * is empty the folder is "unverified" (the trust dialog, if any, and the
+   * hub's first hook event check it). #{pane_current_command} and
+   * #{pane_current_path} are never used: they follow a child (PROOF-2.4-fyre).
    */
-  private async verifyStart(ref: Ref, program: string[], real: string): Promise<string | null> {
-    const fmt = ["#{session_name}", "#{pane_id}", "#{pid}", "#{pane_start_command}", "#{pane_current_command}", "#{pane_current_path}"].join(SEP);
+  private async verifyStart(ref: Ref, program: string[], real: string): Promise<{ error: string } | { folder: "verified" | "unverified" }> {
+    const fmt = ["#{session_name}", "#{pane_id}", "#{pid}", "#{pane_start_command}", "#{pane_pid}", "#{pane_start_path}"].join(SEP);
     const end = Date.now() + 2000;
+    const name = claudeNameOf(this.launchCfg.claude);
     let why = "psmux did not answer for the new pane";
     for (;;) {
       const r = await this.run(["display-message", "-p", "-t", ref.target, fmt]);
       const f = r.stdout.replace(/\r?\n$/, "").split(SEP);
       if (r.code === 0 && f.length >= 6 && f[0] === ref.name && f[1] === ref.pane && f[2] === ref.serverPid) {
-        if (!startLineMatches(f[3], program)) return "the start line is not the one the agent passed";
-        const shown = f.slice(5).join(SEP);
-        const folderOk = sameFolder(shown, real) || sameFolder(realpathOr(shown) ?? shown, real);
-        if (!isClaudeCommand(f[4], this.launchCfg.claude)) why = "the pane is not running Claude Code";
-        else if (!folderOk) why = "Claude Code did not start in that folder";
-        else return null;
+        if (!startLineMatches(f[3], program)) return { error: "the start line is not the one the agent passed" };
+        const start = f.slice(5).join(SEP);
+        if (start !== "" && !sameFolder(start, real) && !sameFolder(realpathOr(start) ?? start, real)) return { error: "Claude Code did not start in that folder" };
+        if (!/^\d{1,10}$/.test(f[4])) why = "psmux gave no process for the pane";
+        else {
+          // Started directly: the root process itself must be Claude Code (a shell around it is not what was asked).
+          const held = claudeInPane(await this.paneProcs(Number(f[4])), Number(f[4]), name);
+          if (held.ok && held.how === "root") return { folder: start === "" ? "unverified" : "verified" };
+          why = held.ok ? "the pane runs a shell, not Claude Code itself" : held.why;
+        }
       }
-      if (Date.now() > end) return why;
-      await sleep(50);
+      if (Date.now() > end) return { error: why };
+      await sleep(100);
     }
   }
 
@@ -1116,6 +1150,9 @@ export class TmuxSessions implements SessionOps {
     for (let step = 0; step < 4; step++) {
       const r = await this.readRef(w.ref);
       if (!r || r.session !== w.sess.id || r.cls.state !== "trust") return false;
+      // The dialog must name this launch's folder before anything is pressed (missing or wrapped: refuse).
+      const shown = r.cls.folder;
+      if (shown === undefined || !(sameFolder(shown, w.cwd) || sameFolder(realpathOr(shown) ?? shown, w.cwd))) return false;
       if (r.cls.pointer === "yes") {
         if (!(await this.key(w.ref, "Enter"))) return false;
         const after = await this.until(w.ref, (x) => !x || x.cls.state !== "trust", this.t.effectMs * 2);

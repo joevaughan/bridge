@@ -221,7 +221,8 @@ test('launch: checked, relayed with the hub\'s launch id, followed to running; S
     await waitUntil(() => events.some((e) => e.id === l.id && e.state === 'running'), 3000);
     await waitUntil(() => c.logs.some((x) => x.includes(`launch: ${l.id.slice(0, 8)} linked`)), 3000);
     const list = (await get(c, '/api/launches')).body.launches;
-    assert.deepEqual(Object.keys(list[0]), ['id', 'host', 'cwd', 'mode', 'label', 'project', 'session_id', 'tmux', 'state', 'code', 'by', 'at', 'updated_at', 'prompt_length', 'linked']);
+    // fyre addition: `folder` once the hub has checked the session's folder at its first hook event.
+    assert.deepEqual(Object.keys(list[0]), ['id', 'host', 'cwd', 'mode', 'label', 'project', 'session_id', 'tmux', 'state', 'code', 'by', 'at', 'updated_at', 'prompt_length', 'linked', 'folder']);
     assert.deepEqual([list[0].state, list[0].by, list[0].project, list[0].linked, list[0].prompt_length, list[0].tmux], ['running', 'joe', 'lattice', true, LAUNCH.prompt.length, `bridge-${l.id.slice(0, 8)}`]);
     const s = await sessionAs(c, { Cookie: c.cookie }, l.session_id);
     assert.equal(s.label, 'lattice/dev');

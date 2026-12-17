@@ -5,9 +5,9 @@
     "state": "exit_dialog",
     "mode": null,
     "inputEmpty": false,
-    "pointer": "other",
+    "pointer": "yes",
     "stops": [
-      "shell \u00b7 Sleep for 60 seconds"
+      "shell · Sleep for 60 seconds"
     ]
   },
   "got": {
@@ -17,7 +17,8 @@
     "detail": "exit_dialog: Background work is running",
     "pointer": "other",
     "stops": [
-      "shell \u00b7 Sleep for 60 seconds"
+      "shell · Sleep for 60 seconds"
     ]
-  }
+  },
+  "_corrected_pointer": "2.4 fix: was 'other', copied from the reader's wrong reading. The ❯ is on '1. Exit and stop tasks'; the reader counted the ❯ of the prompt in the history above the dialog (same mistake as real-win24-exit-dialog)."
 }

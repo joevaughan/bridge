@@ -92,6 +92,12 @@ export interface FakeAgentOptions {
   socket?: string;
   /** psmux: the hook events of launched sessions carry `tmux_session` (the tmux session name). */
   sendSessionName?: boolean;
+  /** fyre: answer `session.launch` with `"folder":"unverified"` (psmux cannot tell). */
+  launchFolderUnverified?: boolean;
+  /** The cwd a launched session's hook events report (default: the launch's cwd, unchanged). */
+  hookCwd?: (launchCwd: string) => string;
+  /** Post the launched session's first hook event before the `running` frame (default after). */
+  hookBeforeRunning?: boolean;
   /** What `fs.dirs` answers (default docs, src, tests). */
   dirs?: string[];
   /** Steering ops answer after this long (to exercise `busy`). */
@@ -356,7 +362,7 @@ export class FakeAgent {
     const tmux = `bridge-${String(f.launch).slice(0, 8)}`;
     const pane = `%${++this.paneSeq}`;
     this.launches.set(f.launch, { session_id, tmux, pane, label: f.label, cwd: f.cwd, prompt: f.prompt, waitingTrust: false, alive: true });
-    this.reply(f, { session_id, tmux, pane });
+    this.reply(f, { session_id, tmux, pane, ...(this.opts.launchFolderUnverified ? { folder: 'unverified' } : {}) });
     const go = () => {
       const b = this.opts.launchBehavior ?? 'run';
       if (b === 'silent') return;
@@ -377,8 +383,13 @@ export class FakeAgent {
   private started(launch: string): void {
     const l = this.launches.get(launch)!;
     this.setPane(l.pane, { state: l.prompt ? 'working' : 'idle', mode: 'default', input: '', ours: true });
+    const cwd = this.opts.hookCwd ? this.opts.hookCwd(l.cwd) : l.cwd;
+    if (this.opts.hookBeforeRunning) {
+      void this.hook('SessionStart', l.session_id, l.label, cwd, l.pane).then(() => this.launchFrame(launch, 'running'));
+      return;
+    }
     this.launchFrame(launch, 'running');
-    void this.hook('SessionStart', l.session_id, l.label, l.cwd, l.pane);
+    void this.hook('SessionStart', l.session_id, l.label, cwd, l.pane);
   }
 
   private opSteer(f: any): void {
