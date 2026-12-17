@@ -189,10 +189,27 @@ function boxText(boxRaw: string[]): string {
 
 const UNKNOWN = (detail: string): Classification => ({ state: "unknown", mode: null, inputEmpty: false, detail });
 
+/** The line Claude Code leaves when a turn ends: "✻ Churned for 12s · done 15:26" (with an optional "· 1 shell still running"). */
+const TURN_DONE = /^\S\s+\S+ for \d[\dhms ]* · done \d{1,2}:\d{2}\b/;
+
+/** Hint lines Claude Code draws that are not dialogs (key hints that do nothing to a sent prompt). */
+const BENIGN_HINT = /^(?:ctrl\+y to paste deleted text|paste again to expand|esc to interrupt)$/;
+
+/** Status-area lines that may sit beside the mode line. */
+const STATUS_FURNITURE = /focus-events|\/effort\b/;
+
 /**
  * Classify the visible screen. `capture` is `capture-pane -p -e` output
  * (lines separated by \n); SGR is used only to decide whether input-box text
  * is dimmed.
+ *
+ * Claude Code draws its live area (dialogs, the input box, the status line)
+ * below everything it has printed, and each finished turn leaves a
+ * "✻ … for Ns · done HH:MM" line in the printed part. So only the lines after
+ * the last such line (or the bottom 40 lines when there is none) can be a
+ * live dialog. Any dialog sign there makes the state a dialog, or "unknown"
+ * when the signs do not make up one known dialog, whatever the input box and
+ * status line below it say: text can be typed under an open dialog.
  */
 export function classifyPane(capture: string): Classification {
   if (typeof capture !== "string") return UNKNOWN("no capture");
@@ -223,26 +240,30 @@ export function classifyPane(capture: string): Classification {
   }
   const box = r1 >= 0 && r2 - r1 >= 2 && POINTED.test(L[r1 + 1]);
 
-  // ---- the region in which dialog signs count.
-  const from = box ? Math.max(0, r1 - 6) : Math.max(0, n - 30);
+  // ---- the live region: after the last turn-done line.
+  let liveStart = Math.max(0, n - 40);
+  for (let i = (box ? r1 : n) - 1; i >= 0; i--) {
+    if (TURN_DONE.test(L[i])) {
+      liveStart = i + 1;
+      break;
+    }
+  }
   const region: { i: number; l: string }[] = [];
-  for (let i = from; i < n; i++) if (!(box && i > r1 && i < r2)) region.push({ i, l: L[i] });
+  for (let i = liveStart; i < n; i++) if (!(box && i > r1 && i < r2) && !(box && i > r2)) region.push({ i, l: L[i] });
   const joined = region.map((x) => x.l).join(" ").replace(/\s+/g, " ");
 
   const has = (re: RegExp) => region.some((x) => re.test(x.l));
-  const footers = region.map((x) => ({ i: x.i, items: footerItems(x.l) })).filter((x) => x.items !== null) as { i: number; items: string[] }[];
-  // "esc to interrupt" alone is the working hint, not a dialog footer.
+  const footers = region.map((x) => ({ i: x.i, items: BENIGN_HINT.test(x.l) ? null : footerItems(x.l) })).filter((x) => x.items !== null) as { i: number; items: string[] }[];
   const dialogFooters = footers.filter((f) => f.items.some((it) => it !== "esc to interrupt"));
   const footerHas = (s: string) => dialogFooters.some((f) => f.items.includes(s));
-  // A footer only counts when it is at the bottom: within the last three non-empty lines.
-  const bottomFooter = dialogFooters.some((f) => f.i >= n - 3);
 
   const signs = {
     trust: joined.includes("Quick safety check: Is this a project you created or one you trust?"),
     bypass: joined.includes("WARNING: Claude Code running in Bypass Permissions mode"),
     exit: has(/^Background work is running$/),
     ask: has(/^Do you want to .{1,200}\?$/),
-    option: region.some((x) => /^❯\s*\d{1,2}\.\s+\S/.test(x.l)),
+    // With text typed under a permission dialog its footer becomes this, and no option carries ❯.
+    sendOrClear: has(/^Send or clear your message to answer\b/),
     numbered: region.some((x) => OPTION.test(x.l)),
     rewind: has(/^Restore the code and\/or conversation to the point before/),
     footer: dialogFooters.length > 0,
@@ -259,20 +280,24 @@ export function classifyPane(capture: string): Classification {
     if (footerHas("enter to select") && footerHas("esc to cancel") && signs.numbered) kinds.push("question");
     else kinds.push("overlay");
   }
-  const anySign = kinds.length > 0 || signs.option || signs.footer;
+  const anySign = kinds.length > 0 || signs.footer || signs.sendOrClear;
 
-  const lastModes = modesIn(last);
-  const working = /\besc to interrupt\b/.test(last);
-  const statusOk = box && r2 >= n - 4 && (lastModes.length === 1 || working);
-  const queued = region.some((x) => /\bctrl\+x ctrl\+s to send now\b/.test(x.l));
+  // Status area: the lines under the box (mode line, plus known furniture).
+  const statusLines = box ? L.slice(r2 + 1, n).filter((l) => l !== "") : [last];
+  const oddStatus = statusLines.filter((l) => !STATUS_FURNITURE.test(l));
+  const statusModes = oddStatus.flatMap(modesIn);
+  const working = oddStatus.some((l) => /\besc to interrupt\b/.test(l));
+  const queued = region.some((x) => /\bQueued · ctrl\+x ctrl\+s to send now\b/.test(x.l));
 
   if (anySign) {
-    if (kinds.length !== 1) return UNKNOWN(kinds.length ? `contradictory dialog signs: ${kinds.join(", ")}` : "dialog-like lines that match no known dialog");
+    if (kinds.length !== 1) {
+      if (signs.sendOrClear && kinds.length === 0) return UNKNOWN("a dialog with typed text under it, of no known kind");
+      return UNKNOWN(kinds.length ? `contradictory dialog signs: ${kinds.join(", ")}` : "dialog-like lines that match no known dialog");
+    }
     const k = kinds[0];
-    if (lastModes.length > 0 || working) return UNKNOWN(`${k} signs together with a status line`);
     switch (k) {
       case "trust": {
-        if (!footerHas("enter to confirm") || !footerHas("esc to cancel") || !bottomFooter) return UNKNOWN("trust text without its footer");
+        if (!footerHas("enter to confirm") || !footerHas("esc to cancel")) return UNKNOWN("trust text without its footer");
         const no = region.filter((x) => /^(❯\s*)?No, exit$/.test(x.l));
         const yes = region.filter((x) => /^(❯\s*)?Yes, I trust this folder$/.test(x.l));
         if (no.length !== 1 || yes.length !== 1) return UNKNOWN("trust options not found once each");
@@ -302,29 +327,43 @@ export function classifyPane(capture: string): Classification {
         return { state: "exit_dialog", mode: null, inputEmpty: false, detail: "exit_dialog: Background work is running", stops, pointer };
       }
       case "permission":
-        if (!signs.option || !footerHas("esc to cancel") || !bottomFooter) return UNKNOWN("Do you want … ? without ❯ options and an esc to cancel footer");
-        return { state: "permission", mode: null, inputEmpty: false, detail: "permission: Do you want … ? + ❯ 1. option + esc to cancel" };
+        if (!signs.numbered || !(footerHas("esc to cancel") || signs.sendOrClear))
+          return UNKNOWN("Do you want … ? without numbered options and an esc to cancel / Send or clear footer");
+        return {
+          state: "permission",
+          mode: null,
+          inputEmpty: false,
+          detail: signs.sendOrClear ? "permission: Do you want … ? + numbered options + Send or clear (text typed under it)" : "permission: Do you want … ? + numbered options + esc to cancel",
+        };
       case "question":
-        if (!bottomFooter) return UNKNOWN("question footer not at the bottom");
         return { state: "question", mode: null, inputEmpty: false, detail: "question: enter to select · esc to cancel + numbered list" };
       default:
         return { state: "overlay", mode: null, inputEmpty: false, detail: "overlay: key-hint footer or Rewind" };
     }
   }
 
+  // ---- no dialog sign in the live region.
+  if (box && oddStatus.length === 1 && oddStatus[0] === "paste again to expand") {
+    // After a long paste the status line is replaced; the box shows [Pasted text #N].
+    const typed = boxText(rawLines.slice(r1 + 1, r2));
+    if (/^\[Pasted text #\d+/.test(typed)) return { state: "idle", mode: null, inputEmpty: false, inputText: typed, detail: "idle: [Pasted text #N] in the box, paste again to expand under it" };
+    return UNKNOWN("paste again to expand without a pasted-text box");
+  }
+  const statusOk = box && oddStatus.length === 1 && (statusModes.length === 1 || working);
   if (!statusOk) {
     if (working) return UNKNOWN("esc to interrupt without the input box above it");
-    if (lastModes.length === 0) {
+    if (statusModes.length === 0) {
       // A slash-command list may be longer than the status area: look up to 15 lines up.
       for (let m2 = n - 2; m2 >= Math.max(1, n - 16); m2--) {
         if (!RULE.test(L[m2])) continue;
         const below = L.slice(m2 + 1, n).filter((l) => l !== "");
         if (!(below.length > 0 && below.every((l) => /^\/[a-z][a-z0-9:-]*(\s|$)/.test(l)))) break;
         let m1 = -1;
-        for (let i = m2 - 1; i >= Math.max(0, m2 - 40); i--) if (RULE.test(L[i])) {
-          m1 = i;
-          break;
-        }
+        for (let i = m2 - 1; i >= Math.max(0, m2 - 40); i--)
+          if (RULE.test(L[i])) {
+            m1 = i;
+            break;
+          }
         if (m1 < 0 || m2 - m1 < 2 || !POINTED.test(L[m1 + 1])) break;
         const typed = boxText(rawLines.slice(m1 + 1, m2));
         return { ...UNKNOWN("slash-command list below the input box"), slashMenu: true, ...(typed ? { inputText: typed } : {}) };
@@ -333,13 +372,13 @@ export function classifyPane(capture: string): Classification {
     return UNKNOWN(box ? "input box without a status line naming one mode" : "no input box at the bottom");
   }
 
-  if (lastModes.length > 1) return UNKNOWN("the last line names more than one mode");
+  if (statusModes.length > 1) return UNKNOWN("the status line names more than one mode");
   const typed = boxText(rawLines.slice(r1 + 1, r2));
   const inputEmpty = typed === "";
-  const mode = lastModes.length === 1 ? lastModes[0] : null;
+  const mode = statusModes.length === 1 ? statusModes[0] : null;
   const base: Classification = working
-    ? { state: "working", mode, inputEmpty, detail: "working: esc to interrupt on the last line, input box above" }
-    : { state: "idle", mode, inputEmpty, detail: "idle: ❯ input line between rules, last line names one mode" };
+    ? { state: "working", mode, inputEmpty, detail: "working: esc to interrupt in the status line, input box above" }
+    : { state: "idle", mode, inputEmpty, detail: "idle: ❯ input line between rules, status line names one mode" };
   if (!inputEmpty) base.inputText = typed;
   if (queued) base.queued = true;
   return base;

@@ -46,6 +46,9 @@ try {
 }
 let state: StandinState = (arg("--standin-state") as StandinState) ?? startState ?? (trusted.includes(fs.realpathSync(process.cwd())) ? "idle" : "trust");
 let box = "";
+let pastedLabel: string | undefined;
+let pasteCount = 0;
+let yankUntil = 0;
 let queued = false;
 let trustYes = false;
 const transcript: string[] = [];
@@ -65,7 +68,7 @@ const RING = ["default", "acceptEdits", "plan", "auto"];
 
 function draw(): void {
   const cols = process.stdout.columns || 100;
-  const lines = render({ state, mode, box, cols, transcript, queued, trustYes, suggestion: ctl.suggestion as string | undefined });
+  const lines = render({ state, mode, box, cols, transcript, queued, trustYes, suggestion: ctl.suggestion as string | undefined, pastedLabel, yankHint: Date.now() < yankUntil });
   process.stdout.write("\x1b[H\x1b[2J" + lines.join("\r\n"));
 }
 
@@ -91,9 +94,14 @@ function readCtl(): void {
   }
 }
 
+function clearBox(): void {
+  box = "";
+  pastedLabel = undefined;
+}
+
 function submit(): void {
   const text = box;
-  box = "";
+  clearBox();
   if (text === "/exit") {
     ev({ ev: "submit", text, state });
     if (ctl.ignoreExit) return draw();
@@ -103,10 +111,11 @@ function submit(): void {
     }
     return exit();
   }
-  ev({ ev: "submit", text, state, queued: state === "working" });
+  ev({ ev: "submit", text, state, queued: state !== "idle" });
   if (state === "working") queued = true;
+  else if (state === "permission") ev({ ev: "queued_under_dialog" }); // B10: the dialog stays open
   else {
-    transcript.push("> " + text.split("\n")[0], "⏺ ok");
+    transcript.push("❯ " + text.split("\n")[0], "", "● ok", "", "✻ Worked for 1s · done 10:00");
     if (ctl.workOnSubmit) state = "working";
   }
   draw();
@@ -133,7 +142,15 @@ function key(k: string, raw: string): void {
           state = ctl.afterEnter as StandinState;
           ctl.afterEnter = undefined;
         }
-      } else if (k === "ctrl-u") box = "";
+      } else if (k === "ctrl-u") {
+        clearBox();
+        yankUntil = Date.now() + Number(ctl.yankHintMs ?? 1500);
+        setTimeout(draw, Number(ctl.yankHintMs ?? 1500) + 10);
+        if (ctl.afterClear) {
+          state = ctl.afterClear as StandinState;
+          ctl.afterClear = undefined;
+        }
+      }
       else if (k === "btab") mode = mode === "dontAsk" ? "default" : RING[(RING.indexOf(mode) + 1) % RING.length];
       else if (k === "esc") {
         if (state === "working") {
@@ -148,6 +165,19 @@ function key(k: string, raw: string): void {
       } else if (k === "char") box += raw;
       break;
     case "permission":
+      // Typing under the dialog (real-permission-typed): text goes to the box under it.
+      if (k === "char" && !(raw.length === 1 && /^[1-4]$/.test(raw) && !box)) {
+        box += raw;
+        break;
+      }
+      if (k === "ctrl-u") {
+        clearBox();
+        break;
+      }
+      if (k === "enter" && box) {
+        submit();
+        return;
+      }
       if (k === "enter") {
         ev({ ev: "approved" });
         state = "idle";
@@ -178,7 +208,11 @@ function key(k: string, raw: string): void {
 
 function onPaste(text: string): void {
   ev({ ev: "paste", length: text.length, state });
-  if (state === "idle" || state === "working") box += text.replace(/\r/g, "\n");
+  if (state === "idle" || state === "working" || state === "permission") {
+    box += text.replace(/\r/g, "\n");
+    // A long paste collapses (real-pasted-long-unsent); the threshold is unknown, so it is a setting.
+    if (text.length > Number(ctl.collapseOver ?? 1000)) pastedLabel = `[Pasted text #${++pasteCount}]`;
+  }
   if (ctl.afterPaste) {
     state = ctl.afterPaste as StandinState;
     ctl.afterPaste = undefined;

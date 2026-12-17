@@ -12,6 +12,10 @@ export interface ScreenOpts {
   trustYes: boolean;
   /** A greyed suggestion in an empty box. */
   suggestion?: string;
+  /** The box shows this instead of the text (a collapsed long paste: "[Pasted text #1]"). */
+  pastedLabel?: string;
+  /** The right-aligned "ctrl+y to paste deleted text" hint above the box (after Ctrl-U). */
+  yankHint?: boolean;
 }
 
 const E = "\x1b";
@@ -29,15 +33,32 @@ export const MODE_LINE: Record<string, string> = {
 export function render(o: ScreenOpts): string[] {
   const rule = GREY + "─".repeat(Math.max(20, Math.min(o.cols, 200))) + FG;
   const head = ["╭────────────────────────────────╮", "│ ✻ Welcome to Claude Code!      │", "╰────────────────────────────────╯", "", ...o.transcript.slice(-8), ""];
-  const boxLines = o.box ? o.box.split("\n").map((l, i) => (i === 0 ? "❯ " : "  ") + l) : ["❯ " + (o.suggestion ? E + "[2m" + o.suggestion + E + "[22m" : "")];
-  const box = [rule, ...boxLines, rule];
+  // Claude Code 2.1.351 puts a no-break space after the box's ❯ (real captures).
+  const shown = o.pastedLabel ?? o.box;
+  const boxLines = shown ? shown.split("\n").map((l, i) => (i === 0 ? "❯\u00a0" : "  ") + l) : ["❯\u00a0" + (o.suggestion ? E + "[2m" + o.suggestion + E + "[22m" : "")];
+  const hint = o.yankHint ? [" ".repeat(Math.max(0, Math.min(o.cols, 200) - 30)) + GREY + "ctrl+y to paste deleted text" + FG] : [];
+  const box = [...hint, rule, ...boxLines, rule];
+  const status = (s: string) => (o.pastedLabel ? "  paste again to expand" : s);
   switch (o.state) {
     case "idle":
-      return [...head, ...box, MODE_LINE[o.mode] ?? MODE_LINE.default];
+      return [...head, ...box, status(MODE_LINE[o.mode] ?? MODE_LINE.default)];
     case "working":
-      return [...head, E + "[38;5;174m✢ Harmonizing… (7s · ↓ 267 tokens)" + FG, ...(o.queued ? ["  Queued · ctrl+x ctrl+s to send now"] : []), "", ...box, (MODE_LINE[o.mode] ?? "").replace(/ · \? for shortcuts| \(shift\+tab to cycle\)/, "") + " · esc to interrupt"];
-    case "permission":
-      return [...head, rule, " Bash command", "", "   date > /tmp/bridge-standin.txt", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and don't ask again for date commands", "   3. Yes, and switch to auto mode", "   4. No", "", " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel"];
+      return [
+        ...head,
+        E + "[38;5;174m✢ Harmonizing… (7s · ↓ 267 tokens)" + FG,
+        "  ⎿ \u00a0Tip: esc twice to rewind the code, the conversation or both to an earlier point",
+        ...(o.queued ? ["❯ queued prompt", "  ⎿  Queued · ctrl+x ctrl+s to send now"] : []),
+        "",
+        ...box,
+        status((MODE_LINE[o.mode] ?? "").replace(/ · \? for shortcuts| \(shift\+tab to cycle\)/, "") + " · esc to interrupt"),
+      ];
+    case "permission": {
+      const top = [...head, rule, " Bash command", "", "   date > /tmp/bridge-standin.txt", ""];
+      // Text typed while the dialog is open: no ❯ on an option, a different footer, the box UNDER the dialog (real-permission-typed).
+      if (o.box)
+        return [...top, " Do you want to proceed?", "   1. Yes", "   2. Yes, and don't ask again for date commands", "   3. Yes, and switch to auto mode", "   4. No", "", "  Send or clear your message to answer · ctrl+s to stash", "", ...box, MODE_LINE[o.mode] ?? MODE_LINE.default];
+      return [...top, " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and don't ask again for date commands", "   3. Yes, and switch to auto mode", "   4. No", "", " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel"];
+    }
     case "question":
       return [...head, rule, " ☐ Word", "", " Which word?", "", " ❯ 1. hello", "   2. world", "   3. Type something else", "", " ↑/↓ to navigate · enter to select · esc to cancel"];
     case "trust":

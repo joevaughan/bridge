@@ -18,14 +18,32 @@ test("classifier: every fixture classifies as its .json says (real-* ones once v
   assert.deepEqual(rep.failures, []);
 });
 
-test("classifier: only the bottom counts; the same dialog lines right above the box are a contradiction", () => {
+test("classifier: dialog lines are history only above the last turn-done line; in the live area they are a dialog, box or not", () => {
   const idle = fs.readFileSync(path.join(FIXTURES, "idle-manual.txt"), "utf8").replace(/\n+$/, "").split("\n");
   const at = idle.findIndex((l) => stripSgr(l).startsWith("──"));
-  const withDialog = [...idle.slice(0, at), " Do you want to proceed?", " ❯ 1. Yes", " esc to cancel", ...idle.slice(at)].join("\n");
-  assert.equal(classifyPane(withDialog).state, "unknown");
-  // Seven or more lines higher up, the same lines are transcript.
-  const far = [...idle.slice(0, at), " Do you want to proceed?", " ❯ 1. Yes", " enter to confirm · esc to cancel", "", "", "", "", "", "", "", ...idle.slice(at)].join("\n");
-  assert.equal(classifyPane(far).state, "idle");
+  const dialog = [" Do you want to proceed?", "   1. Yes", "   2. No", "", " Send or clear your message to answer · ctrl+s to stash", ""];
+  // Live (no turn-done line after it), with a box and a status line under it: a permission dialog.
+  const live = [...idle.slice(0, at), ...dialog, ...idle.slice(at)].join("\n");
+  assert.equal(classifyPane(live).state, "permission");
+  // The same lines printed by the model in a finished turn: history.
+  const history = [...idle.slice(0, at), "● Here it is:", ...dialog.map((l) => "  " + l.trim()), "✻ Worked for 2s · done 10:00", "", ...idle.slice(at)].join("\n");
+  assert.equal(classifyPane(history).state, "idle");
+  // Printed during a turn that has not finished (no done line yet): never idle.
+  const unfinished = [...idle.slice(0, at), "● Here it is:", "  Do you want to proceed?", "  1. Yes", "  2. No", "  esc to cancel", "", ...idle.slice(at)].join("\n");
+  assert.notEqual(classifyPane(unfinished).state, "idle");
+  // Typed text under a dialog of no known kind: unknown, never idle.
+  const odd = [...idle.slice(0, at), " Pick a colour", "   1. red", "   2. blue", "", " Send or clear your message to answer · ctrl+s to stash", "", ...idle.slice(at)].join("\n");
+  assert.equal(classifyPane(odd).state, "unknown");
+});
+
+test("classifier: transient footers: ctrl+y hint above the box; paste again to expand under a [Pasted text] box", () => {
+  const box = (text: string, status: string, above: string[] = []) => [...above, "─".repeat(40), "❯\u00a0" + text, "─".repeat(40), status].join("\n");
+  const c = classifyPane(box("", "  ⏸ manual mode on · ? for shortcuts", ["                                ctrl+y to paste deleted text"]));
+  assert.deepEqual([c.state, c.mode, c.inputEmpty], ["idle", "default", true]);
+  const p = classifyPane(box("[Pasted text #3]", "  paste again to expand"));
+  assert.deepEqual([p.state, p.mode, p.inputEmpty, p.inputText], ["idle", null, false, "[Pasted text #3]"]);
+  assert.equal(classifyPane(box("hello", "  paste again to expand")).state, "unknown", "only with a [Pasted text] box");
+  assert.equal(classifyPane(box("", "  paste again to expand")).state, "unknown");
 });
 
 test("classifier: hostile and odd input never throws and is unknown", () => {

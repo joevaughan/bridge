@@ -153,6 +153,84 @@ test("prompt: a dialog that appears after the paste gets no Enter; Ctrl-U and st
   }
 });
 
+test("text typed under a permission dialog (the real layout): it reads permission and every op refuses with zero bytes, --clear included", { skip }, async () => {
+  const r = await rig();
+  try {
+    const pane = await handSession(r.t, r.s, "pt", "idle");
+    await r.s.ctl("pt", { state: "permission", box: "typed under dialog" });
+    await paneState(r.t, pane, "permission");
+    const read = await r.ops.read(pane);
+    assert.match(read!.cls.detail, /Send or clear/);
+    for (const [op, extra] of [
+      ["session.prompt", { text: "hello there" }],
+      ["session.prompt", { text: "hello there", clear: true }],
+      ["session.interrupt", {}],
+      ["session.end", { force: true }],
+      ["session.end", {}],
+      ["session.mode", { mode: "plan" }],
+    ] as [string, Record<string, unknown>][]) {
+      const res = await r.ops.request(op, { pane, socket: r.socket, ...extra });
+      assert.deepEqual(res.ok ? null : [res.error.code, res.error.state], ["dialog_open", "permission"], `${op} ${JSON.stringify(extra)}`);
+    }
+    nothing(r, "pt");
+    assert.ok(!r.s.events("pt").some((e) => e.ev === "approved" || e.ev === "submit"));
+  } finally {
+    await r.done();
+  }
+});
+
+test("--clear: the draft is cleared only when the send can go ahead; if it then cannot, the reply says cleared", { skip }, async () => {
+  const r = await rig();
+  try {
+    const pane = await handSession(r.t, r.s, "cl", "idle");
+    await r.s.ctl("cl", { box: "my draft" });
+    // A refusal that can be known first clears nothing.
+    assert.equal(err(await r.ops.request("session.prompt", { pane, socket: r.socket, text: "!ls", clear: true })), "refused_prefix");
+    nothing(r, "cl");
+    // A dialog appears right after the Ctrl-U: refused, and the reply says the box was cleared.
+    await r.s.ctl("cl", { box: "my draft", afterClear: "permission" });
+    const res = await r.ops.request("session.prompt", { pane, socket: r.socket, text: "hello there", clear: true });
+    assert.deepEqual(res.ok ? null : [res.error.code, res.error.state, res.error.cleared], ["dialog_open", "permission", true]);
+    assert.equal(r.s.received("cl").toString(), "\x15", "only the Ctrl-U");
+    // The normal case, with the ctrl+y hint on screen after the Ctrl-U.
+    await r.s.ctl("cl", { state: "idle", box: "another draft", yankHintMs: 3000 });
+    assert.deepEqual(await r.ops.request("session.prompt", { pane, socket: r.socket, text: "go ahead", clear: true }), { ok: true, outcome: "sent" });
+  } finally {
+    await r.done();
+  }
+});
+
+test("long prompts: collapsed to [Pasted text #N] (paste again to expand) or not, both are sent whole", { skip }, async () => {
+  const r = await rig();
+  try {
+    const pane = await handSession(r.t, r.s, "lp", "idle");
+    const long = "word ".repeat(790) + "ENDSEEN";
+    await r.s.ctl("lp", { collapseOver: 100 });
+    assert.deepEqual(await r.ops.request("session.prompt", { pane, socket: r.socket, text: long }), { ok: true, outcome: "sent" });
+    // Not collapsed: a text that wraps over several lines of the box (one that fills the screen cannot be read and is refused).
+    const medium = "word ".repeat(120) + "ENDSEEN";
+    await r.s.ctl("lp", { collapseOver: 100000 });
+    assert.deepEqual(await r.ops.request("session.prompt", { pane, socket: r.socket, text: medium }), { ok: true, outcome: "sent" });
+    const sent = r.s.events("lp").filter((e) => e.ev === "submit").map((e) => e.text);
+    assert.deepEqual(sent, [long, medium]);
+  } finally {
+    await r.done();
+  }
+});
+
+test("a failed check after the paste removes the paste (Ctrl-U) and says so", { skip }, async () => {
+  const r = await rig();
+  try {
+    const pane = await handSession(r.t, r.s, "rm", "idle");
+    await r.s.ctl("rm", { afterPaste: "garbage" });
+    const res = await r.ops.request("session.prompt", { pane, socket: r.socket, text: "hello there" });
+    assert.deepEqual(res, { ok: false, error: { code: "state_changed", pasted_removed: true } });
+    assert.equal(r.s.received("rm").toString(), "\x1b[200~hello there\x1b[201~\x15");
+  } finally {
+    await r.done();
+  }
+});
+
 test("check 1: not claude, another tmux server, missing pane, malformed pane ids: zero bytes", { skip }, async () => {
   const r = await rig();
   try {
@@ -236,7 +314,7 @@ test("end: idle → /exit → ended; working without force → work_running; a h
     assert.equal(r.t.tryRun("has-session", "-t", "=hand-e1"), null);
 
     const w = await handSession(r.t, r.s, "e2", "working");
-    assert.deepEqual(await r.ops.request("session.end", { pane: w, socket: r.socket }), { ok: false, error: { code: "work_running", stops: [] } });
+    assert.deepEqual(await r.ops.request("session.end", { pane: w, socket: r.socket }), { ok: false, error: { code: "work_running" } });
     nothing(r, "e2");
 
     // A hand-made session with a dialog open: force does not kill it.

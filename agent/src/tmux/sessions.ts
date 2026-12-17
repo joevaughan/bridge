@@ -351,26 +351,29 @@ export class TmuxSessions implements SessionOps {
    * in before the paste; after it, idle and working are interchangeable
    * (a turn may end meanwhile) but nothing else is.
    */
-  private async sendText(first: Read, text: string, exitCommand = false): Promise<OpResult> {
+  private async sendText(first: Read, text: string, exitCommand = false, cleared = false): Promise<OpResult> {
     const pane = first.pane;
+    // After a --clear, every refusal says the box was cleared, so the screen can tell the person.
+    const failC = (code: string, extra: Record<string, unknown> = {}): OpResult => fail(code, cleared ? { ...extra, cleared: true } : extra);
+    const refuse = (r: OpResult): OpResult => (cleared && !r.ok ? { ok: false, error: { ...r.error, cleared: true } } : r);
     const buf = `bridge-${crypto.randomUUID()}`;
     const loaded = await runTmux(this.tmux, ["load-buffer", "-b", buf, "-"], 10_000, text);
     const drop = () => runTmux(this.tmux, ["delete-buffer", "-b", buf]);
     if (loaded.code !== 0) {
       await drop();
-      return fail("tmux_failed");
+      return failC("tmux_failed");
     }
     const before = await this.read(pane);
     if (!this.same(first, before) || !steerable(before) || !before.cls.inputEmpty) {
       await drop();
-      if (!this.same(first, before)) return fail("state_changed");
-      if (!steerable(before)) return stateRefusal(before.cls.state);
-      return fail("input_not_empty");
+      if (!this.same(first, before)) return failC("state_changed");
+      if (!steerable(before)) return refuse(stateRefusal(before.cls.state));
+      return failC("input_not_empty");
     }
     const pasted = await runTmux(this.tmux, ["paste-buffer", "-p", "-d", "-b", buf, "-t", pane]);
     if (pasted.code !== 0) {
       await drop();
-      return fail("tmux_failed");
+      return failC("tmux_failed");
     }
     await sleep(this.t.settleMs);
     const holds = (r: Read | null): r is Read => {
@@ -379,24 +382,31 @@ export class TmuxSessions implements SessionOps {
       return steerable(r) && !r.cls.inputEmpty;
     };
     const after = await this.read(pane);
-    if (!holds(after)) return this.clearAfterPaste(first, after);
+    if (!holds(after)) return refuse(await this.clearAfterPaste(first, after));
     // The last read before Enter.
     const last = await this.read(pane);
-    if (!holds(last)) return this.clearAfterPaste(first, last);
-    if (!(await this.key(pane, "Enter"))) return fail("tmux_failed");
+    if (!holds(last)) return refuse(await this.clearAfterPaste(first, last));
+    if (!(await this.key(pane, "Enter"))) return failC("tmux_failed");
     if (exitCommand) return { ok: true, outcome: "sent" };
-    const done = await this.until(pane, (r) => !!r && (r.cls.queued === true || (steerable(r) && r.cls.inputEmpty)) , this.t.effectMs);
-    if (done && done.cls.queued) return { ok: true, outcome: "queued" };
+    const done = await this.until(pane, (r) => !!r && (r.cls.queued === true || (steerable(r) && r.cls.inputEmpty)), this.t.effectMs);
+    // The Queued line can be drawn a moment after the box empties: one more look.
+    const settled = done && !done.cls.queued && steerable(done) && done.cls.inputEmpty ? ((await sleep(this.t.stepMs * 2), await this.read(pane)) ?? done) : done;
+    if (settled && settled.cls.queued) return { ok: true, outcome: "queued" };
     if (done && steerable(done) && done.cls.inputEmpty) return { ok: true, outcome: "sent" };
     // Enter was sent, but the box had not emptied yet when looked at last.
     return { ok: true, outcome: "sent", confirmed: false };
   }
 
-  /** The paste did not land as expected: Ctrl-U if the fresh read shows a box that it clears safely; state_changed. */
+  /**
+   * The paste did not land as expected: never leave the agent's text in the
+   * person's box. Ctrl-U clears the input line (with a permission dialog
+   * open it leaves the dialog intact, SPIKE-2.3 B8); it is sent whenever the
+   * pane is still the same pane, and the reply says whether it was.
+   */
   private async clearAfterPaste(first: Read, r: Read | null): Promise<OpResult> {
-    // Ctrl-U clears the box; with a permission dialog open it leaves the dialog intact (SPIKE-2.3 B8).
-    if (this.same(first, r) && (steerable(r) || r.cls.state === "permission" || r.cls.state === "question" || r.cls.slashMenu)) await this.key(first.pane, "C-u");
-    return fail("state_changed");
+    if (!this.same(first, r)) return fail("state_changed", { pasted_removed: false });
+    const ok = await this.key(first.pane, "C-u");
+    return fail("state_changed", { pasted_removed: ok });
   }
 
   // ------------------------------------------------------------ 14.3 prompt
@@ -404,23 +414,26 @@ export class TmuxSessions implements SessionOps {
   private async prompt(pane: string, req: Record<string, unknown>): Promise<OpResult> {
     const c = await this.check1(pane, req);
     if ("ok" in c) return c;
+    // Everything that can be checked is checked before anything is cleared.
     const tx = checkText(req.text);
     if (!tx.ok) return fail(tx.code, { message: tx.detail });
     if (!steerable(c)) return stateRefusal(c.cls.state);
-    let r: Read = c;
-    if (!r.cls.inputEmpty) {
-      if (req.clear !== true) return fail("input_not_empty");
-      const fresh = await this.read(pane);
-      if (!this.same(c, fresh)) return fail("state_changed");
-      if (!steerable(fresh)) return stateRefusal(fresh.cls.state);
-      if (!(await this.key(pane, "C-u"))) return fail("tmux_failed");
-      const cleared = await this.until(pane, (x) => !!x && steerable(x) && x.cls.inputEmpty, 1000);
-      if (!this.same(c, cleared)) return fail("state_changed");
-      if (!steerable(cleared)) return stateRefusal(cleared.cls.state);
-      if (!cleared.cls.inputEmpty) return fail("input_not_empty");
-      r = cleared;
+    if (c.cls.inputEmpty) return this.sendText(c, tx.text);
+    if (req.clear !== true) return fail("input_not_empty");
+    const fresh = await this.read(pane);
+    if (!this.same(c, fresh)) return fail("state_changed");
+    if (!steerable(fresh)) return stateRefusal(fresh.cls.state);
+    if (fresh.cls.inputEmpty) return this.sendText(fresh, tx.text);
+    if (!(await this.key(pane, "C-u"))) return fail("tmux_failed");
+    // From here the person's draft is gone: every refusal says so (cleared: true).
+    const after = await this.until(pane, (x) => !!x && steerable(x) && x.cls.inputEmpty, 1000);
+    if (!this.same(c, after)) return fail("state_changed", { cleared: true });
+    if (!steerable(after)) {
+      const r = stateRefusal(after.cls.state);
+      return r.ok ? r : { ok: false, error: { ...r.error, cleared: true } };
     }
-    return this.sendText(r, tx.text);
+    if (!after.cls.inputEmpty) return fail("input_not_empty", { cleared: true });
+    return this.sendText(after, tx.text, false, true);
   }
 
   // ------------------------------------------------------------ 14.4 interrupt
@@ -486,7 +499,8 @@ export class TmuxSessions implements SessionOps {
       return this.exitFlow(c, force, launched !== null);
     }
     if (s === "working") {
-      if (!force) return fail("work_running", { stops: [] });
+      // Nothing to list without opening the exit dialog: stops is omitted (not []).
+      if (!force) return fail("work_running");
       const since = Date.now() - (this.lastEsc.get(pane) ?? 0);
       if (since < this.t.escGapMs) await sleep(this.t.escGapMs - since);
       const fresh = await this.read(pane);

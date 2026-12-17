@@ -1,4 +1,6 @@
 {
-  "state": "unknown",
-  "_source": "RECONSTRUCTED from the lines quoted in docs/SPIKE-2.3.md (strictness: dialog signs together with a status line); not a real capture"
+  "state": "permission",
+  "mode": null,
+  "inputEmpty": false,
+  "_source": "RECONSTRUCTED (a permission dialog drawn above an input box and status line). Corrected after the pyra proof: real-permission-typed shows Claude Code draws exactly this when text is typed under a permission dialog, so it is a permission dialog, not a contradiction."
 }

@@ -78,7 +78,11 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
         setText('');
         setOpen(false);
       }, 2600);
-    } else setProblem(refusal(r.code, extraOf(s, r.json)));
+    } else {
+      const w = refusal(r.code, extraOf(s, r.json));
+      // Send anyway clears the terminal's box first; if the send then failed, say that the box was cleared.
+      setProblem(clear && r.json && r.json.cleared === true ? { ...w, text: w.text + ' The text that was in its terminal has been cleared; yours is still here.' } : w);
+    }
   };
 
   if (done) {
