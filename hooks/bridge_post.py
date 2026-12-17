@@ -91,8 +91,22 @@ def tmux_pair(env):
     return pane, sock
 
 
+_SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_/+-]{0,127}")
+
+
+def tmux_session(env):
+    """The session's name from PSMUX_SESSION, or None.
+
+    psmux (the tmux work-alike on Windows) gives every session its own server, so pane ids repeat:
+    three sessions all have a pane %1 (measured on fyre, 17 December 2026). The session's name is
+    what tells them apart. Real tmux does not set this variable and does not need it."""
+    name = env.get("PSMUX_SESSION")
+    return name if isinstance(name, str) and _SESSION_RE.fullmatch(name) else None
+
+
 def with_tmux(body: bytes, env) -> bytes:
-    """The event with "tmux_pane" and "tmux_socket" added at the end of the top-level object.
+    """The event with "tmux_pane" and "tmux_socket" (and "tmux_session" under psmux) added at the
+    end of the top-level object.
 
     Spliced into the original bytes, so everything Claude Code sent is unchanged; the body is
     returned as it was when there is no valid pair, it is not a JSON object, or it has the keys."""
@@ -103,14 +117,16 @@ def with_tmux(body: bytes, env) -> bytes:
         obj = json.loads(body.decode("utf-8"))
     except Exception:
         return body
-    if not isinstance(obj, dict) or "tmux_pane" in obj or "tmux_socket" in obj:
+    if not isinstance(obj, dict) or "tmux_pane" in obj or "tmux_socket" in obj or "tmux_session" in obj:
         return body
     head = body.rstrip()
     if not head.endswith(b"}"):
         return body
     head = head[:-1]
     sep = b"," if obj else b""
-    extra = '"tmux_pane":%s,"tmux_socket":%s}' % (json.dumps(pair[0]), json.dumps(pair[1]))
+    name = tmux_session(env)
+    session = ',"tmux_session":%s' % json.dumps(name) if name else ""
+    extra = '"tmux_pane":%s,"tmux_socket":%s%s}' % (json.dumps(pair[0]), json.dumps(pair[1]), session)
     return head + sep + extra.encode("utf-8")
 
 

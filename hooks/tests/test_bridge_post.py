@@ -176,6 +176,26 @@ class Post(unittest.TestCase):
         self.assertEqual(bp.tmux_pair({"TMUX_PANE": "%7", "TMUX": "/private/tmp/tmux-501/default,99,2"}),
                          ("%7", "/private/tmp/tmux-501/default"))
 
+    def test_psmux_session_name_is_added_beside_a_valid_pair(self):
+        # Measured on fyre: three psmux sessions, each with pane %1; only the name tells them apart.
+        sys.path.insert(0, str(bh.POSTER_SRC.parent))
+        import bridge_post as bp
+        psmux = {"TMUX_PANE": "%1", "TMUX": "/tmp/psmux-39272/default,62332,0", "PSMUX_SESSION": "tintean/lead",
+                 "PSMUX_TARGET_SESSION": "default__tintean/lead"}
+        self.assertEqual(json.loads(bp.with_tmux(b'{"a":1}', psmux)),
+                         {"a": 1, "tmux_pane": "%1", "tmux_socket": "/tmp/psmux-39272/default", "tmux_session": "tintean/lead"})
+        # real tmux sets no PSMUX_SESSION: exactly the two fields, as before
+        tmux = {"TMUX_PANE": "%1", "TMUX": "/tmp/tmux-1000/default,1,0"}
+        self.assertEqual(bp.with_tmux(b'{"a":1}', tmux), b'{"a":1,"tmux_pane":"%1","tmux_socket":"/tmp/tmux-1000/default"}')
+        # a name that could not be used safely in a target is left out; the pair is still sent
+        for bad in ("", "a:b", "a.b", "=a", "a;b", "a b", "a$(x)", "#(x)", "%1", "x" * 129, "a\nb", "-a"):
+            out = json.loads(bp.with_tmux(b'{"a":1}', dict(psmux, PSMUX_SESSION=bad)))
+            self.assertNotIn("tmux_session", out, bad)
+            self.assertEqual(out["tmux_pane"], "%1", bad)
+        # the name alone, without a valid pair, adds nothing; an event that already has the key is left alone
+        self.assertEqual(bp.with_tmux(b'{"a":1}', {"PSMUX_SESSION": "m-a"}), b'{"a":1}')
+        self.assertEqual(bp.with_tmux(b'{"tmux_session":"x"}', psmux), b'{"tmux_session":"x"}')
+
 
 if __name__ == "__main__":
     unittest.main()
