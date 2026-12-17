@@ -79,6 +79,37 @@ export function parseModes(v: unknown, where: string): SteerMode[] {
   return out;
 }
 
+/**
+ * One `launch.roots` entry, by the rules of `platform` (a pure function of
+ * its arguments; tests pass every platform). Windows: a drive path (`E:\src`,
+ * `c:/work`, `~\x`); UNC and device paths refused. Elsewhere: absolute
+ * (`/srv`, `~/x`). Returns the resolved path; throws ConfigError.
+ */
+export function checkRoot(r: unknown, i: number, platform: string): string {
+  if (typeof r !== "string" || r === "" || r.includes("\0")) throw new ConfigError(`launch.roots[${i}] must be a folder path`);
+  const p = expandHome(r, platform);
+  if (platform === "win32") {
+    // Drive paths only: UNC (\\server\share) and device paths (\\?\C:\) are refused (section 21.6).
+    if (!/^[A-Za-z]:[\\/]/.test(p) || /^[\\/]{2}/.test(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) must be a drive path such as E:\\src (UNC paths are not allowed)`);
+    return path.win32.resolve(p);
+  }
+  if (!path.posix.isAbsolute(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) is not absolute; write it starting with / (or ~/)`);
+  return path.posix.resolve(p);
+}
+
+/** `launch.claude` by the rules of `platform`: a name on PATH, or an absolute (Windows: drive) path. Throws ConfigError. */
+export function checkClaude(b: unknown, platform: string): string {
+  if (typeof b !== "string" || b === "" || /[\x00-\x1f;]/.test(b)) throw new ConfigError("launch.claude must be a command name or an absolute path (no control characters or ;)");
+  if (platform === "win32") {
+    const p = /[\\/]/.test(b) ? expandHome(b, platform) : b;
+    if (/[\\/]/.test(p) && !/^[A-Za-z]:[\\/]/.test(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or a drive path (e.g. C:\\Users\\me\\.local\\bin\\claude.exe)");
+    return p;
+  }
+  const p = b.includes("/") ? expandHome(b, platform) : b;
+  if (p.includes("/") && !path.posix.isAbsolute(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or an absolute path");
+  return p;
+}
+
 function parseLaunch(v: unknown, platform: string = process.platform): LaunchConfig {
   const c = defaultLaunchConfig();
   if (v === undefined) return c;
@@ -86,18 +117,7 @@ function parseLaunch(v: unknown, platform: string = process.platform): LaunchCon
   for (const k of Object.keys(v)) if (!LAUNCH_KEYS.has(k)) throw new ConfigError(`unknown launch key "${k}"`);
   if (v.roots !== undefined) {
     if (!Array.isArray(v.roots) || v.roots.length === 0) throw new ConfigError("launch.roots must be a non-empty list of absolute folders");
-    const P = platform === "win32" ? path.win32 : path.posix;
-    c.roots = v.roots.map((r, i) => {
-      if (typeof r !== "string" || r === "" || r.includes("\0")) throw new ConfigError(`launch.roots[${i}] must be a folder path`);
-      const p = expandHome(r, platform);
-      if (platform === "win32") {
-        // Drive paths only: UNC (\\server\share) and device paths (\\?\C:\) are refused (section 21.6).
-        if (!/^[A-Za-z]:[\\/]/.test(p) || /^[\\/]{2}/.test(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) must be a drive path such as E:\\src (UNC paths are not allowed)`);
-        return P.resolve(p);
-      }
-      if (!P.isAbsolute(p)) throw new ConfigError(`launch.roots[${i}] (${JSON.stringify(r)}) is not absolute; write it starting with / (or ~/)`);
-      return P.resolve(p);
-    });
+    c.roots = v.roots.map((r, i) => checkRoot(r, i, platform));
   }
   if (v.modes !== undefined) c.modes = parseModes(v.modes, "launch.modes");
   if (v.max !== undefined) {
@@ -105,17 +125,7 @@ function parseLaunch(v: unknown, platform: string = process.platform): LaunchCon
     c.max = v.max;
   }
   if (v.claude !== undefined) {
-    const b = v.claude;
-    if (typeof b !== "string" || b === "" || /[\x00-\x1f;]/.test(b)) throw new ConfigError("launch.claude must be a command name or an absolute path (no control characters or ;)");
-    if (platform === "win32") {
-      const p = /[\\/]/.test(b) ? expandHome(b, platform) : b;
-      if (/[\\/]/.test(p) && !/^[A-Za-z]:[\\/]/.test(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or a drive path (e.g. C:\\Users\\me\\.local\\bin\\claude.exe)");
-      c.claude = p;
-    } else {
-      const p = b.includes("/") ? expandHome(b) : b;
-      if (p.includes("/") && !path.isAbsolute(p)) throw new ConfigError("launch.claude must be a name looked up on PATH or an absolute path");
-      c.claude = p;
-    }
+    c.claude = checkClaude(v.claude, platform);
   }
   return c;
 }

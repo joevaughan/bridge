@@ -47,7 +47,7 @@ reach the session it was meant for?**
 ```
 cd E:\src\joev\bridge
 git fetch origin; git checkout fyre-psmux; git pull
-cd agent; npm ci; npm run build; npm run test:lib      # expect 62 passing
+cd agent; npm ci; npm run build; npm run test:lib      # expect 63 passing
 $P = Join-Path (Get-Item $env:LOCALAPPDATA).FullName 'bridge-proof24'; mkdir $P\work, $P\new1, $P\new2 -Force
 ```
 
