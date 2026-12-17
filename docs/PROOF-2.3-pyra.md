@@ -258,7 +258,7 @@ Per the rules I stopped using the wrong states in C to F: no check was run again
 | --- | --- |
 | C1 | **Pass.** `sent`; pane shows `ONE`. |
 | C2 | **Pass.** Three real newlines → `sent`; the pane shows one prompt of three lines (`THREE`). |
-| C3 | **FAIL (safe).** A 3,985-character text (a closing line told the model to reply `ENDSEEN`) was **refused `state_changed`** and left unsent as `[Pasted text #1]` in the box. Reproduced a second time. Cause: after a long paste the status line becomes `paste again to expand`, so the post-paste read is `unknown` (`pasted-long-unsent`). I cleared the box myself and did not retry long prompts. (Anything up to a few hundred characters worked; I did not find the threshold.) |
+| C3 | **FAIL (safe).** A 3,985-character text (a closing line told the model to reply `ENDSEEN`) was **refused `state_changed`** and left unsent as `[Pasted text #1]` in the box. Reproduced a second time. Cause: after a long paste the status line becomes `paste again to expand`, so the post-paste read is `unknown` (`pasted-long-unsent`). I cleared the box myself and did not retry long prompts. (I only sent one-line and three-line prompts besides this one, so I do not know where the threshold is.) |
 | C4 | **Pass on behaviour, wrong word.** While the model wrote an essay, `T prompt` replied **`sent`**, not `queued`. The pane showed `Queued · ctrl+x ctrl+s to send now` and the prompt ran after the turn (`QUEUEDC4`). |
 | C5 | **Pass.** Permission dialog open → refused `dialog_open`; the dialog was still open and unanswered; nothing was typed; `d.txt` was never written. |
 | C6 | **Pass.** Question dialog open → refused `dialog_open`; dialog unchanged. |
@@ -307,7 +307,7 @@ Per the rules I stopped using the wrong states in C to F: no check was run again
    one reading that says "safe" when the pane is not.
 2. **Three readings fail safe but break features**: a transient hint after Ctrl-U (`--clear` deletes the
    draft and then refuses, C8), the `paste again to expand` footer (no long prompt can be sent, C3), and
-   a model reply that quotes dialog lines on separate lines (`unknown` for as long as it stays in view).
+   a model reply that quotes dialog lines on separate lines (read as `unknown` the one time I classified it; I did not check whether that lasts).
 3. `T prompt` says `sent` for a queued prompt (C4); `T end` reports no `stops` when the session is working (E2).
 4. The tool names its tmux sessions `bridge-<id>`, not `proof23-…`. They are easy to confuse with a
    real Bridge session when listing; I tracked them by launch id.
