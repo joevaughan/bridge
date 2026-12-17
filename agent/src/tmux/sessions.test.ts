@@ -122,14 +122,14 @@ test("prompt: text rules and box rules refuse with zero bytes; clear sends Ctrl-
       assert.equal(err(await r.ops.request("session.prompt", { pane, socket: r.socket, text })), code, JSON.stringify(text).slice(0, 30));
     }
     nothing(r, "p3");
-    r.s.ctl("p3", { box: "half-typed" });
+    await r.s.ctl("p3", { box: "half-typed" });
     await waitFor(async () => (await r.ops.read(pane))?.cls.inputEmpty === false, 3000, "box text");
     assert.equal(err(await r.ops.request("session.prompt", { pane, socket: r.socket, text: "mine" })), "input_not_empty");
     nothing(r, "p3");
     assert.deepEqual(await r.ops.request("session.prompt", { pane, socket: r.socket, text: "mine", clear: true }), { ok: true, outcome: "sent" });
     assert.equal(r.s.received("p3").toString(), "\x15\x1b[200~mine\x1b[201~\r");
     // A greyed suggestion is an empty box.
-    r.s.ctl("p3", { box: "", suggestion: "save it to memory" });
+    await r.s.ctl("p3", { box: "", suggestion: "save it to memory" });
     await sleep(200);
     assert.deepEqual(await r.ops.request("session.prompt", { pane, socket: r.socket, text: "real text" }), { ok: true, outcome: "sent" });
   } finally {
@@ -141,7 +141,7 @@ test("prompt: a dialog that appears after the paste gets no Enter; Ctrl-U and st
   const r = await rig();
   try {
     const pane = await handSession(r.t, r.s, "p4", "idle");
-    r.s.ctl("p4", { afterPaste: "permission" });
+    await r.s.ctl("p4", { afterPaste: "permission" });
     await sleep(150);
     const res = await r.ops.request("session.prompt", { pane, socket: r.socket, text: "do it" });
     assert.equal(err(res), "state_changed");
@@ -198,7 +198,7 @@ test("interrupt: one Esc when working; never a second within 3 s; refused when i
     const pane = await handSession(r.t, r.s, "i1", "working");
     assert.deepEqual(await r.ops.request("session.interrupt", { pane, socket: r.socket }), { ok: true, outcome: "interrupted" });
     assert.equal(r.s.received("i1").toString(), "\x1b");
-    r.s.ctl("i1", { state: "working" });
+    await r.s.ctl("i1", { state: "working" });
     await paneState(r.t, pane, "working");
     const again = await r.ops.request("session.interrupt", { pane, socket: r.socket });
     assert.equal(err(again), "too_soon");
@@ -246,7 +246,7 @@ test("end: idle → /exit → ended; working without force → work_running; a h
     nothing(r, "e3");
     // A hand-made session that will not exit: still_running, not killed, even with force.
     const stubborn = await handSession(r.t, r.s, "e4", "idle", { name: "hand-e4" });
-    r.s.ctl("e4", { ignoreExit: true });
+    await r.s.ctl("e4", { ignoreExit: true });
     await sleep(100);
     assert.deepEqual(await r.ops.request("session.end", { pane: stubborn, socket: r.socket, force: true }), { ok: false, error: { code: "still_running" } });
     assert.notEqual(r.t.tryRun("has-session", "-t", "=hand-e4"), null, "still there");
@@ -264,12 +264,12 @@ test("end: the exit dialog: Esc and work_running with its list; with force, Ente
   const r = await rig();
   try {
     const a = await handSession(r.t, r.s, "x1", "idle");
-    r.s.ctl("x1", { exitDialog: true });
+    await r.s.ctl("x1", { exitDialog: true });
     await sleep(100);
     assert.deepEqual(await r.ops.request("session.end", { pane: a, socket: r.socket }), { ok: false, error: { code: "work_running", stops: ["shell · sleep 60"] } });
     assert.equal(r.s.received("x1").toString(), "\x1b[200~/exit\x1b[201~\r\x1b");
     const b = await handSession(r.t, r.s, "x2", "idle", { name: "hand-x2" });
-    r.s.ctl("x2", { exitDialog: true });
+    await r.s.ctl("x2", { exitDialog: true });
     await sleep(100);
     assert.deepEqual(await r.ops.request("session.end", { pane: b, socket: r.socket, force: true }), { ok: true, outcome: "ended" });
     assert.equal(r.s.received("x2").toString(), "\x1b[200~/exit\x1b[201~\r\r");
@@ -308,11 +308,32 @@ test("launch: a trusted folder; no shell; label and launch reach the environment
     assert.ok(!fs.readdirSync(evil).some((f) => f.startsWith("PWNED")));
     assert.ok(!fs.existsSync(path.join(process.cwd(), "PWNED2")) && !fs.existsSync(path.join(require("node:os").homedir(), "PWNED2")));
     // A launched session with a dialog open: force ends it by kill (it is ours).
-    r.s.ctl(key, { state: "permission" });
+    await r.s.ctl(key, { state: "permission" });
     await paneState(r.t, String(res.pane), "permission");
     assert.deepEqual(await r.ops.request("session.end", { pane: res.pane, socket: r.socket, force: true }), { ok: true, outcome: "ended", how: "killed" });
     assert.equal(r.t.tryRun("has-session", "-t", "=bridge-00000001"), null);
     assert.ok(!r.s.events(key).some((e) => e.ev === "approved"));
+  } finally {
+    await r.done();
+  }
+});
+
+test("launch: folders ending in ; or holding tmux formats start in exactly that folder", { skip }, async () => {
+  const r = await rig();
+  try {
+    let n = 30;
+    for (const name of ["ends with;", "#{session_name}", "a#(touch PWNED3)b", "##", "x;y;"]) {
+      const dir = path.join(r.root, name);
+      fs.mkdirSync(dir);
+      r.s.trust(dir);
+      const res = await r.ops.request("session.launch", { launch: LID(n++), cwd: dir, mode: "default" });
+      assert.equal(res.ok, true, `${name}: ${JSON.stringify(res)}`);
+      if (!res.ok) continue;
+      await waitFor(() => r.s.events(String(res.session_id)).some((e) => e.ev === "start"), 5000);
+      assert.equal(r.s.events(String(res.session_id)).find((e) => e.ev === "start")!.cwd, dir, name);
+      r.t.run("kill-session", "-t", `=${res.tmux}`);
+    }
+    assert.ok(!fs.existsSync(path.join(r.root, "PWNED3")) && !fs.existsSync(path.join(process.cwd(), "PWNED3")));
   } finally {
     await r.done();
   }

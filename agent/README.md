@@ -101,8 +101,9 @@ section 14). The rules this code holds:
   re-read.
 - **Exact tmux targets only** (`%N`, `$N`, `=name`): every tmux call goes
   through `runTmux`, which refuses anything else (tmux matches bare names
-  by prefix). No shell anywhere; `new-session` execs `claude` directly, and
-  the folder given to `-c` has `#` doubled (tmux expands formats there).
+  by prefix). No shell anywhere; `new-session` execs `claude` directly, and the
+  folder is given as tmux's working directory, not `-c` (tmux expands
+  formats in `-c`, so `#(…)` in a folder name would run).
 - **It kills only its own sessions**: those with the session option
   `@bridge-launch`.
 

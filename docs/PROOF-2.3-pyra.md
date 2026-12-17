@@ -41,7 +41,7 @@ captures as test fixtures, and runs each operation once for real.
 
 ```
 git fetch origin && git checkout phase2-3-agent && git pull
-cd agent && npm ci && npm run build && npm test        # expect 120 passing
+cd agent && npm ci && npm run build && npm test        # expect 121 passing
 cd ../hooks && python3 -m unittest discover -s tests    # expect 190 passing
 cd ../agent
 node scripts/steer-proof.mjs --i-am-testing list

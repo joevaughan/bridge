@@ -48,10 +48,12 @@ export class Standin {
     }
   }
 
-  ctl(key: string, o: Record<string, unknown>): void {
+  /** Tell the stand-in what to do; resolves once it has applied it (and redrawn). */
+  ctl(key: string, o: Record<string, unknown>): Promise<void> {
     const n = (this.ctlSeq.get(key) ?? 0) + 1;
     this.ctlSeq.set(key, n);
     fs.writeFileSync(path.join(this.dir, key, "ctl.json"), JSON.stringify({ seq: n, ...o }));
+    return waitFor(() => this.events(key).some((e) => e.ev === "ctl" && e.seq === n), 5000, `stand-in ${key} applied ctl ${n}`).then(() => new Promise((r) => setTimeout(r, 60)));
   }
 
   cleanup(): void {

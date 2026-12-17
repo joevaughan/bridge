@@ -101,11 +101,6 @@ function stateRefusal(s: PaneState): OpResult {
 
 const steerable = (r: Read) => r.cls.state === "idle" || r.cls.state === "working";
 
-/** `#` starts a tmux format in -c (it would run #(...) in a shell): doubled, it is a literal #. */
-export function escapeFormat(s: string): string {
-  return s.replace(/#/g, "##");
-}
-
 function realpathOr(p: string): string | null {
   try {
     return fs.realpathSync(p);
@@ -631,20 +626,22 @@ export class TmuxSessions implements SessionOps {
     const name = `bridge-${launch.slice(0, 8)}`;
     if (await this.sessionExists(`=${name}`)) return fail("tmux_failed", { message: "a tmux session with that name exists" });
     const sessionId = crypto.randomUUID();
-    const argv = ["new-session", "-d", "-s", name, "-x", "200", "-y", "50", "-c", escapeFormat(real) + (real.endsWith("/") ? "" : "/"), "-e", `BRIDGE_LAUNCH=${launch}`];
+    // No -c: tmux expands formats in -c (a folder named "#(cmd)" would run cmd). A detached
+    // new-session starts in the working directory of the tmux command itself, with no expansion,
+    // so the folder is given as that process's cwd (tested on tmux 3.2a, 3.4, 3.5a and 3.6).
+    const argv = ["new-session", "-d", "-s", name, "-x", "200", "-y", "50", "-e", `BRIDGE_LAUNCH=${launch}`];
     if (label) argv.push("-e", `BRIDGE_LABEL=${label}`);
     // More than one command argument: tmux execs them directly (execvp), no shell.
     argv.push("-P", "-F", "#{session_id}" + SEP + "#{pane_id}", claude, "--permission-mode", CLI_MODE[mode], "--session-id", sessionId);
-    const made = await runTmux(this.tmux, argv);
+    const made = await runTmux(this.tmux, argv, 10_000, undefined, real);
     if (made.code !== 0) return fail("tmux_failed");
     const [sid, pane] = made.stdout.trim().split(SEP);
     if (!SESSION_RE.test(sid ?? "") || !PANE_RE.test(pane ?? "")) return fail("tmux_failed");
     const marked = await runTmux(this.tmux, ["set-option", "-t", sid, "@bridge-launch", launch]);
-    // The process must have started in the folder asked for (tmux falls back to $HOME when -c fails).
-    const where = await runTmux(this.tmux, ["display-message", "-p", "-t", pane, "#{pane_id}" + SEP + "#{pane_current_path}"]);
-    // tmux prints control characters in formats as "_".
-    const inFolder = where.code === 0 && where.stdout === `${pane}${SEP}${real.replace(/[\x00-\x1f\x7f]/g, "_")}\n`;
-    if (marked.code !== 0 || !inFolder) {
+    // The process must be running in the folder asked for. Right after the fork the child may
+    // not have changed directory yet, so this is re-read for up to 2 s before giving up.
+    const inFolder = marked.code === 0 && (await this.startedIn(pane, real));
+    if (!inFolder) {
       // Created by this call a moment ago, so it is ours even without the mark.
       await runTmux(this.tmux, ["kill-session", "-t", sid]);
       return fail(marked.code !== 0 ? "tmux_failed" : "bad_cwd", { message: marked.code !== 0 ? "could not mark the session" : "Claude Code did not start in that folder" });
@@ -657,6 +654,21 @@ export class TmuxSessions implements SessionOps {
       this.watches.delete(launch);
     });
     return { ok: true, session_id: sessionId, tmux: name, pane };
+  }
+
+  /** #{pane_current_path} names `real` (compared as real paths; tmux prints control characters as "_"). */
+  private async startedIn(pane: string, real: string): Promise<boolean> {
+    const shown = real.replace(/[\x00-\x1f\x7f]/g, "_");
+    const end = Date.now() + 2000;
+    for (;;) {
+      const r = await runTmux(this.tmux, ["display-message", "-p", "-t", pane, "#{pane_id}" + SEP + "#{pane_current_path}"]);
+      if (r.code === 0 && r.stdout.startsWith(pane + SEP) && r.stdout.endsWith("\n")) {
+        const p = r.stdout.slice(pane.length + SEP.length, -1);
+        if (p === shown || realpathOr(p) === real) return true;
+      }
+      if (Date.now() > end) return false;
+      await sleep(50);
+    }
   }
 
   private trust(req: Record<string, unknown>): OpResult {

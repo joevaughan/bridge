@@ -82,7 +82,7 @@ export interface RunResult {
  * through here: argv only, no shell, exact targets checked first. `input`
  * is written to tmux's stdin (load-buffer -b <name> -).
  */
-export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000, input?: string): Promise<RunResult> {
+export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000, input?: string, cwd?: string): Promise<RunResult> {
   try {
     checkTargets(argv);
   } catch (e) {
@@ -92,7 +92,7 @@ export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000, input?: str
     const child = execFile(
       t.bin,
       [...t.args, ...argv],
-      { env: tmuxEnv(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+      { env: tmuxEnv(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", ...(cwd ? { cwd } : {}) },
       (err, stdout, stderr) => {
         if (err && typeof (err as NodeJS.ErrnoException).code === "string") {
           resolve({ code: null, stdout: "", stderr: String(stderr ?? ""), error: (err as NodeJS.ErrnoException).code as string });

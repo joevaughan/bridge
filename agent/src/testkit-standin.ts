@@ -85,6 +85,7 @@ function readCtl(): void {
     if (typeof c.mode === "string") mode = c.mode;
     if (typeof c.box === "string") box = c.box;
     draw();
+    ev({ ev: "ctl", seq: c.seq });
   } catch {
     /* none yet */
   }
