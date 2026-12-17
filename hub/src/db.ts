@@ -25,7 +25,21 @@ export interface TerminalLogRow {
   detail: string;
 }
 
-/** Terminal audit rows are kept longer than events. */
+/** 2.1: one audit row per decision (PHASE2.md section 4). Never answers or messages; summary at most 500 characters. */
+export interface DecisionLogRow {
+  ts: string;
+  username: string;
+  host: string;
+  session_id: string;
+  agent_id: string | null;
+  tool: string;
+  summary: string;
+  behavior: 'allow' | 'deny';
+  always_rule: string | null;
+  outcome: 'delivered' | 'not_delivered';
+}
+
+/** Terminal (and decision) audit rows are kept longer than events. */
 export const TERMINAL_LOG_RETAIN_MS = 90 * 24 * 60 * 60 * 1000;
 
 export interface AuthSessionRow {
@@ -109,6 +123,13 @@ export class Store {
         term TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS terminal_log_ts ON terminal_log (ts);
+      CREATE TABLE IF NOT EXISTS decision_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL, username TEXT NOT NULL, host TEXT NOT NULL, session_id TEXT NOT NULL,
+        agent_id TEXT, tool TEXT NOT NULL, summary TEXT NOT NULL, behavior TEXT NOT NULL,
+        always_rule TEXT, outcome TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS decision_log_ts ON decision_log (ts);
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
@@ -204,6 +225,23 @@ export class Store {
       .all(limit) as unknown as TerminalLogRow[];
   }
 
+  // ---- 2.1: decision audit ----
+
+  addDecisionLog(r: DecisionLogRow): void {
+    this.db
+      .prepare(
+        'INSERT INTO decision_log (ts, username, host, session_id, agent_id, tool, summary, behavior, always_rule, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(r.ts, r.username, r.host, r.session_id, r.agent_id, r.tool, r.summary, r.behavior, r.always_rule, r.outcome);
+  }
+
+  /** Newest first. */
+  listDecisionLog(limit: number): DecisionLogRow[] {
+    return this.db
+      .prepare('SELECT ts, username, host, session_id, agent_id, tool, summary, behavior, always_rule, outcome FROM decision_log ORDER BY id DESC LIMIT ?')
+      .all(limit) as unknown as DecisionLogRow[];
+  }
+
   loadSessions(): Session[] {
     const rows = this.db.prepare('SELECT * FROM sessions').all() as Array<Record<string, unknown>>;
     return rows.map(
@@ -263,6 +301,7 @@ export class Store {
       .prepare("DELETE FROM sessions WHERE status = 'ended' AND ended_at IS NOT NULL AND ended_at < ?")
       .run(new Date(nowMs - ENDED_DROP_MS).toISOString());
     this.db.prepare('DELETE FROM terminal_log WHERE ts < ?').run(new Date(nowMs - TERMINAL_LOG_RETAIN_MS).toISOString());
+    this.db.prepare('DELETE FROM decision_log WHERE ts < ?').run(new Date(nowMs - TERMINAL_LOG_RETAIN_MS).toISOString());
   }
 
   close(): void {

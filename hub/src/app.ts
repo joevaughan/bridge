@@ -34,6 +34,7 @@ import {
   excerpt,
 } from './state';
 import { Live, LiveTimings, Person } from './live';
+import { Decisions, DecideTimings, parseHookRequest, DECIDE_BODY_MAX, DECISION_BODY_MAX } from './decide';
 
 export interface AppOptions {
   port: number;
@@ -66,6 +67,8 @@ export interface AppOptions {
   sessionCheckMs?: number;
   /** Tests: the 1.3 agent and terminal time-outs (PHASE1.md sections 11.6 and 12). */
   liveTimings?: Partial<LiveTimings>;
+  /** Tests: the 2.1 long-poll and request time-outs (PHASE2.md section 4). */
+  decideTimings?: Partial<DecideTimings>;
 }
 
 export interface RunningApp {
@@ -73,6 +76,8 @@ export interface RunningApp {
   close(): Promise<void>;
   /** 1.3: agents and terminals (read by tests and diagnostics). */
   live: Live;
+  /** 2.1: pending tool requests (read by tests). */
+  decisions: Decisions;
 }
 
 const BODY_LIMIT = 1024 * 1024;
@@ -90,6 +95,8 @@ const SIGN_IN_REQUIRED = { error: 'sign_in_required' };
 const TRANSCRIPT_RE = /^\/api\/sessions\/([^/]{1,600})\/transcript$/;
 const TRANSCRIPT_DEFAULT = 100;
 const TRANSCRIPT_MAX = 200;
+const DECISION_RE = /^\/api\/requests\/([^/]{1,100})\/decision$/;
+const DECIDE_RE = /^\/hooks\/decide(?:\/([A-Za-z0-9_-]{1,64})(\/gone)?)?$/;
 const TERMINAL_LOG_DEFAULT = 50;
 const TERMINAL_LOG_MAX = 500;
 
@@ -292,10 +299,17 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
    * Section 1.2: resolved when a session leaves the hub, never stored.
    * 1.3: `terminal` and `transcript` are added only once an agent has connected, so 1.2 output is unchanged otherwise.
    */
-  function decorate(list: ApiSession[]): FullSession[] {
+  function decorate(list: ApiSession[], person = false): FullSession[] {
     const reg = registryState().registry;
-    if (!live.everConnected) return list.map((s) => ({ ...s, ...projectFields(reg, s) }));
-    return list.map((s) => ({ ...s, ...projectFields(reg, s), ...live.sessionLinks(s) }));
+    const base = !live.everConnected
+      ? list.map((s) => ({ ...s, ...projectFields(reg, s) }))
+      : list.map((s) => ({ ...s, ...projectFields(reg, s), ...live.sessionLinks(s) }));
+    // 2.1: `request` only while one is shown, and only ever for a signed-in person (never a host token).
+    if (!person || !decisions.any) return base;
+    return base.map((s) => {
+      const request = decisions.requestFor(s.id, s.host);
+      return request ? { ...s, request } : s;
+    });
   }
 
   function hostList(): HostSeen[] {
@@ -342,6 +356,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     timings: opts.liveTimings,
   });
 
+  // ---- 2.1: pending tool requests (PHASE2.md section 4) ----------------------------
+  const decisions = new Decisions({ store, log, now, changed: () => scheduleBroadcast(), timings: opts.decideTimings });
+
   const clients = new Set<http.ServerResponse>();
   /** Event streams opened with a person's session: the session hash, so logout and expiry can close them. */
   const streamOwner = new Map<http.ServerResponse, string>();
@@ -356,10 +373,17 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   }
   dropAndPrune();
 
-  function statePayload(): string {
+  function statePayload(person = false): string {
     const list = visibleSessions(sessions.values(), now());
     const c = countSessions(list);
-    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: decorate(list), hosts: hostList() });
+    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: decorate(list, person), hosts: hostList() });
+  }
+
+  /** 2.1: a person's streams get `request`; host-token streams (agent-shell's tray) never do. */
+  function payloads(): { person: string; other: string; key: string } {
+    const other = statePayload(false);
+    const person = decisions.any ? statePayload(true) : other;
+    return { person, other, key: person === other ? other : person + '\u0000' + other };
   }
 
   function sendState(res: http.ServerResponse, payload: string): void {
@@ -368,9 +392,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
 
   function broadcast(): void {
     broadcastTimer = undefined;
-    const payload = statePayload();
-    lastBroadcast = payload;
-    for (const c of clients) sendState(c, payload);
+    const p = payloads();
+    lastBroadcast = p.key;
+    for (const c of clients) sendState(c, streamOwner.has(c) ? p.person : p.other);
   }
 
   /** Stores a transition and tells the SSE clients. Call after the session map is updated. */
@@ -399,7 +423,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   // Time-based changes (stale, ended drop) happen without events.
   const tickTimer = setInterval(() => {
     for (const [id, s] of sessions) if (isDropped(s, now())) sessions.delete(id);
-    if (clients.size > 0 && statePayload() !== lastBroadcast) broadcast();
+    if (clients.size > 0 && payloads().key !== lastBroadcast) broadcast();
   }, TICK_MS);
   const pruneTimer = setInterval(dropAndPrune, PRUNE_MS);
   const heartbeatTimer = setInterval(() => {
@@ -536,6 +560,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         sessions.set(id, next);
         store.saveSession(next);
         store.saveEvent(ts, id, host, name, raw);
+        decisions.onEvent(host, id, name, typeof obj.agent_id === 'string' ? obj.agent_id.slice(0, 100) : '', typeof obj.tool_name === 'string' ? obj.tool_name : '');
         recordTransition(eventTransition(prev, next, ts));
         seen(host, ts, 'event', tokenKind);
         line = `${ts} ${logSafe(host)} ${logSafe(next.label || next.project || id.slice(0, 8))} ${logSafe(name)} -> ${next.status}`;
@@ -613,9 +638,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     res.write('retry: 3000\n\n');
     clients.add(res);
     if (ownerHash) streamOwner.set(res, ownerHash);
-    const payload = statePayload();
-    lastBroadcast = payload;
-    sendState(res, payload);
+    const p = payloads();
+    lastBroadcast = p.key;
+    sendState(res, ownerHash ? p.person : p.other);
     req.on('close', () => {
       clients.delete(res);
       streamOwner.delete(res);
@@ -693,15 +718,15 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   }
 
   /** The JSON read endpoints shared by both modes. Returns false when `p` is not one of them. */
-  function apiRead(req: http.IncomingMessage, res: http.ServerResponse, url: URL, p: string): boolean {
+  function apiRead(req: http.IncomingMessage, res: http.ServerResponse, url: URL, p: string, person = false): boolean {
     if (p === '/api/sessions') {
-      json(res, 200, { sessions: decorate(visibleSessions(sessions.values(), now())) });
+      json(res, 200, { sessions: decorate(visibleSessions(sessions.values(), now()), person) });
       return true;
     }
     if (p === '/api/waiting') {
       const list = waitingSessions(sessions.values(), now());
       const c = countSessions(list);
-      json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: decorate(list) });
+      json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: decorate(list, person) });
       return true;
     }
     if (p === '/api/hosts') {
@@ -746,7 +771,13 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
 
     if (p === '/hooks/claude') return handleIntake(req, res);
+    if (p === '/hooks/decide' || p.startsWith('/hooks/decide/')) return handleDecideHook(req, res, p);
     if (mode !== 'off') return signinHandler(req, res, url, p);
+    // 2.1: decisions exist only in sign-in mode.
+    if (DECISION_RE.test(p)) {
+      req.resume();
+      return json(res, 403, SIGN_IN_REQUIRED);
+    }
     const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
     if (dm) return handleDismiss(req, res, url, dm[1]);
 
@@ -770,7 +801,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (apiRead(req, res, url, p)) return;
     if (p === '/api/me') return json(res, 200, { auth: 'none' });
     // 1.3: transcripts, the inventory and the terminal log exist only in sign-in mode.
-    if (p === '/api/inventory' || p === '/api/terminal-log' || TRANSCRIPT_RE.test(p)) return json(res, 403, SIGN_IN_REQUIRED);
+    if (p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || TRANSCRIPT_RE.test(p)) return json(res, 403, SIGN_IN_REQUIRED);
     if (p === '/api/events') return handleEvents(req, res);
     if (p.startsWith('/api/')) return empty(res, 404);
     return pages(res, url, p);
@@ -832,6 +863,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
 
     const w = who(req);
+    const decm = DECISION_RE.exec(p);
+    if (decm) return handleDecision(req, res, w, decm[1]);
     const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
     if (dm) {
       req.resume();
@@ -858,11 +891,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         });
       }
       if (p === '/api/events') return handleEvents(req, res, w.kind === 'person' ? w.row.hash : undefined);
-      if (apiRead(req, res, url, p)) return;
+      if (apiRead(req, res, url, p, w.kind === 'person')) return;
       // 1.3, person only.
       const tm = TRANSCRIPT_RE.exec(p);
-      if (tm || p === '/api/inventory' || p === '/api/terminal-log') {
+      if (tm || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log') {
         if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
+        if (p === '/api/decision-log') return handleDecisionLog(res, url);
         if (p === '/api/inventory') return json(res, 200, live.inventory());
         if (p === '/api/terminal-log') return handleTerminalLog(res, url);
         return handleTranscript(req, res, url, tm![1], w.row.username || w.row.sub);
@@ -908,6 +942,132 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         if (!gone) json(res, 500, { error: 'internal' });
       },
     );
+  }
+
+  /** GET /api/decision-log?limit=<n>: newest first (PHASE2.md section 4). */
+  function handleDecisionLog(res: http.ServerResponse, url: URL): void {
+    const limit = intParam(url, 'limit');
+    if (limit === null || (limit !== undefined && (limit < 1 || limit > TERMINAL_LOG_MAX))) return empty(res, 400);
+    return json(res, 200, { items: store.listDecisionLog(limit ?? TERMINAL_LOG_DEFAULT) });
+  }
+
+  /**
+   * Reads a request body of at most `max` bytes, refusing (413, connection closed) as soon as
+   * it is known to be too large: from Content-Length, or while reading. Resolves null when refused.
+   */
+  function readBody(req: http.IncomingMessage, res: http.ServerResponse, max: number): Promise<Buffer | null> {
+    return new Promise((resolve) => {
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > max) {
+        req.resume();
+        empty(res, 413, { Connection: 'close' });
+        return resolve(null);
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let done = false;
+      req.on('data', (c: Buffer) => {
+        if (done) return;
+        size += c.length;
+        if (size > max) {
+          done = true;
+          chunks.length = 0;
+          empty(res, 413, { Connection: 'close' });
+          req.resume();
+          return resolve(null);
+        }
+        chunks.push(c);
+      });
+      req.on('error', () => {
+        if (!done) {
+          done = true;
+          resolve(null);
+        }
+      });
+      req.on('end', () => {
+        if (done) return;
+        done = true;
+        resolve(Buffer.concat(chunks));
+      });
+    });
+  }
+
+  /**
+   * 2.1 (PHASE2.md sections 3.2 and 4): `POST /hooks/decide`, `GET /hooks/decide/<id>`,
+   * `POST /hooks/decide/<id>/gone`. A host token of its own with a matching X-Bridge-Host;
+   * a request id is seen only by the host that made it. Served on any host name.
+   */
+  function handleDecideHook(req: http.IncomingMessage, res: http.ServerResponse, p: string): void {
+    const m = DECIDE_RE.exec(p);
+    const notFound = () => {
+      req.resume();
+      json(res, 404, { error: 'not_found' });
+    };
+    const tok = bearer(req);
+    const own = hostTokens ? hostTokens.match(tok) : null;
+    if (!own) {
+      req.resume();
+      if (opts.token && tok && safeEqual(tok, opts.token)) return json(res, 403, { error: 'host token required' });
+      return json(res, 401, { error: 'unauthorized' });
+    }
+    if (clean(req.headers['x-bridge-host'], 64).toLowerCase() !== own) {
+      req.resume();
+      return json(res, 403, { error: 'host mismatch' });
+    }
+    if (!m) return notFound();
+    const [, id, gone] = m;
+    const wantMethod = id && !gone ? 'GET' : 'POST';
+    if (req.method !== wantMethod) {
+      req.resume();
+      return empty(res, 405, { Allow: wantMethod });
+    }
+    // Section 4: all of this exists only in sign-in mode. The hook exits quietly on "off"; nothing is stored.
+    if (mode !== 'on' || !cfg) {
+      req.resume();
+      return json(res, 200, { state: 'off' });
+    }
+    if (id && !gone) return decisions.poll(own, id, res, notFound);
+    if (id && gone) {
+      req.resume();
+      return decisions.hookGone(own, id, res, notFound);
+    }
+    readBody(req, res, DECIDE_BODY_MAX).then((buf) => {
+      if (!buf) return;
+      const body = parseHookRequest(buf.toString('utf8'));
+      if (!body) return json(res, 400, { error: 'bad_request' });
+      decisions.create(own, body, res);
+    });
+  }
+
+  /** 2.1: `POST /api/requests/<id>/decision` (PHASE2.md section 4). */
+  function handleDecision(req: http.IncomingMessage, res: http.ServerResponse, w: Who, rawId: string): void {
+    if (req.method !== 'POST') {
+      req.resume();
+      return empty(res, 405, { Allow: 'POST' });
+    }
+    if (!w) {
+      req.resume();
+      return json(res, 401, UNAUTHORIZED);
+    }
+    if (w.kind !== 'person') {
+      req.resume();
+      return json(res, 403, { error: 'host tokens may not decide' });
+    }
+    if (clean(req.headers[ACTION_HEADER], 40) !== 'decide') {
+      req.resume();
+      return json(res, 403, { error: 'missing X-Bridge-Action: decide' });
+    }
+    // Unlike dismiss, a missing Origin is refused: a decision changes what happens on a host.
+    if (req.headers.origin !== cfg!.publicUrl) {
+      req.resume();
+      return json(res, 403, { error: 'bad origin' });
+    }
+    const username = w.row.username || w.row.sub;
+    readBody(req, res, DECISION_BODY_MAX).then((buf) => {
+      if (!buf) return;
+      const r = decisions.decide(rawId, buf.toString('utf8'), username);
+      json(res, r.status, r.body);
+    });
   }
 
   /** GET /api/terminal-log?limit=<n>: newest first. */
@@ -1037,6 +1197,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     clients.clear();
     streamOwner.clear();
+    decisions.close();
     await live.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -1059,7 +1220,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
       // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
       oidc?.start();
-      resolve({ port, close, live });
+      resolve({ port, close, live, decisions });
     });
   });
 }

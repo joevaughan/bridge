@@ -1,6 +1,7 @@
 // Shapes of the hub's read API, as promised by docs/CONTRACT.md (Phase 0,
 // sections 1.3 and 1.4) and docs/PHASE1.md (sections 1.2, 1.3 and 2).
 // The UI relies on nothing else.
+import type { DecisionRequest } from './decide';
 
 export type Status = 'ready' | 'working' | 'needs_permission' | 'needs_input' | 'done' | 'ended';
 
@@ -41,6 +42,8 @@ export interface Session {
   terminal?: TerminalRef | null;
   /** The hub can read this session's transcript through the host's agent. */
   transcript?: boolean;
+  /** Phase 2.1 (PHASE2.md 4): a pending permission request or question the hook is waiting on. */
+  request?: DecisionRequest | null;
 }
 
 export interface TerminalRef {

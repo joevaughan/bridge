@@ -36,6 +36,8 @@ src/
   termstate.ts    1.3: terminal state machine (pure, tested)
   transcript.ts   1.3: transcript items, merge and paging rules, error words (pure, tested)
   drawerkeys.ts   1.3: keyboard rules for cards and drawer (pure, tested)
+  RequestCard.tsx 2.1: a pending request on a card: what it wants, Allow / Deny / Always, questions
+  decide.ts       2.1: request parsing, exact display of untrusted text, decision body, answers map, A A / D D (pure, tested)
   hub.ts          GET /api/registry, /api/timeline, SSE /api/events, reconnect
   layout.ts       pure map geometry: mapLayout(projectCount), nodeLayout, tetherPath
   visual.ts       pure status-to-node mapping (PHASE1.md 3.2 table)
@@ -45,6 +47,7 @@ src/
 dev/              not bundled
   fixtures.mjs    scenarios shaped exactly as the API
   mock-hub.mjs    fake hub (stdlib + `ws` for the pretend terminal)
+  decide-fixtures.mjs  2.1: scenario "decide", one blocking session per kind of request
   term-fixtures.mjs  1.3: which sessions have terminals/transcripts, canned transcript, terminal screen
   shoot.py        headless Chromium screenshots + console/CSP check
 ```
@@ -69,6 +72,12 @@ hub. Switches: `curl -X POST 'localhost:8790/__dev/term?refuse=1'` (host refuses
 idle limit in ms), `?reset=1`. `GET /__dev/term-log` lists every frame the browser sent.
 `POST /__dev/transcript-add?sid=<id>&n=2` adds transcript items. `shoot.py` checks all of it
 and writes screenshots to `/tmp/bridge-ui-shots-13/`; `ONLY=13` runs just those checks.
+
+Decisions (PHASE2.md 5): `/?scenario=decide&auth=signedin`. Switches: `curl -X POST
+'localhost:8790/__dev/decide?answer=409'` (or `410`, `500`, `ok`), `?delay=1500`,
+`?vanish=<session id>` (the request ends; `&moveon=1` also sets the session working),
+`?reset=1`. `GET /__dev/decisions` lists every decision POST. Screenshots go to
+`/tmp/bridge-ui-shots-21/`; `ONLY=21` runs just those checks.
 
 `shoot.py` exits non-zero on any console error, page error, external request
 or CSP violation.
@@ -102,6 +111,9 @@ connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
 - xterm.js would add `<style>` elements, which the CSP blocks: `xtermView.ts` opens the
   terminal with those created as inert `<template>`s, and their rules live in `style.css`
   (`.tm-screen`). Keep the two in step when changing the terminal theme or font.
+- Decisions (2.1): nothing decides by default, by focus, or by one key press; a request is
+  sent at most once and never retried automatically; request text is shown exactly
+  (`segments()` in `decide.ts` makes control, bidi and invisible characters visible).
 - Nothing typed in a terminal leaves the browser unless the hub has confirmed keys mode
   (`canType` in `termstate.ts`). Transcript text is untrusted: text nodes only.
 - Map positions must stay a pure function of (slot, project count): change

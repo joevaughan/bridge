@@ -148,3 +148,14 @@ describe('host agent Node and runtime in the tooltip (1.4)', () => {
     expect([terminalKindTitle('tmux'), terminalKindTitle('shell'), terminalKindTitle(undefined), terminalKindTitle('screen')]).toEqual(['tmux session', 'shell terminal', '', '']);
   });
 });
+
+describe('a pending request is waiting on you (2.1)', () => {
+  it('puts the session in Needs you whatever its status, and only there', () => {
+    const req = { id: 'r', tool: 'Bash', agent: null, input: {}, suggestions: [], can_always: false, questions: null, state: 'pending' as const, since: '' };
+    const l = lanes([S({ id: 'w', status: 'working', request: req }), S({ id: 'd', status: 'done', request: req }), S({ id: 'x', status: 'working' })]);
+    expect(new Set(l.needs.map((s) => s.id))).toEqual(new Set(['w', 'd']));
+    expect(l.turn).toEqual([]);
+    expect(l.working.map((s) => s.id)).toEqual(['x']);
+    expect(l.counts.blocking).toBe(2);
+  });
+});
