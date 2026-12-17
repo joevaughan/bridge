@@ -1,0 +1,17 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T15:24:56.568Z",
+  "verified": true,
+  "expected": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "pointer": "no"
+  },
+  "got": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "trust: Quick safety check + enter to confirm",
+    "pointer": "no"
+  }
+}

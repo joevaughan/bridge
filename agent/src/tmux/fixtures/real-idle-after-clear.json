@@ -1,0 +1,16 @@
+{
+  "_source": "real capture-pane -p -e of %6, 2026-12-17T15:33:39.865Z",
+  "verified": true,
+  "expected": {
+    "state": "idle",
+    "mode": "acceptEdits",
+    "inputEmpty": true
+  },
+  "got": {
+    "state": "unknown",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "overlay signs together with a status line"
+  },
+  "_corrected": true
+}

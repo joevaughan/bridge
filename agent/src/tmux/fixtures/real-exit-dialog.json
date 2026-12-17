@@ -1,0 +1,23 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T15:29:13.562Z",
+  "verified": true,
+  "expected": {
+    "state": "exit_dialog",
+    "mode": null,
+    "inputEmpty": false,
+    "pointer": "other",
+    "stops": [
+      "shell \u00b7 Sleep for 60 seconds"
+    ]
+  },
+  "got": {
+    "state": "exit_dialog",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "exit_dialog: Background work is running",
+    "pointer": "other",
+    "stops": [
+      "shell \u00b7 Sleep for 60 seconds"
+    ]
+  }
+}

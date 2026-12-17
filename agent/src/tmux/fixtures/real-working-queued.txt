@@ -1,0 +1,50 @@
+
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.351[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mSonnet 5.5 with medium effort · Claude Max[39m
+[38;5;248m [38;5;174m▝▝   ▝▝   [38;5;248m/tmp/bridge-proof23/work[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mList the files in the current folder using the Bash tool, then tell me how many there are.[39m
+
+[49m  [38;5;248mListed [1m1 [0m[38;5;248mdirectory[39m
+
+[38;5;231m● [39mThe current folder, [38;5;153m/tmp/bridge-proof23/work[39m, is empty. It has 0 files and 0 subdirectories. The only entries are [38;5;153m. [39mand [38;5;153m..[39m.
+
+[38;5;248m✻ Cogitated for 3s · done 15:25[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun this exact command: sleep 60[39m
+
+[49m  [38;5;248mRan [1m1 [0m[38;5;248mshell command[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with the single word BG[39m
+
+[38;5;231m[49m● [39mBG
+
+[38;5;248m✻ Sautéed for 13s · done 15:26[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mWrite a 500 word essay about harbours. No tools.[39m
+
+[38;5;231m[49m●[39m [1;3;4mThe Quiet Architecture of Harbours[0m
+
+  A harbour is a negotiation between land and sea. The coast offers little shelter by nature. Open water brings swell, wind and surge, and any vessel at anchor there is at risk. A harbour is a place
+  where people have bargained with that violence and won a small, calm patch of water. Sometimes the geography did most of the work, with a sheltered bay or a river mouth tucked behind a headland.
+  Often the shelter was built, stone by stone, in the form of breakwaters, moles and sea walls that bend the waves away.
+
+  The oldest harbours grew up because trade needed them. Before roads were reliable, water was the highway. Goods moved cheaply and in bulk by ship, so settlements clustered where ships could safely
+  stop. Tyre, Alexandria, Venice and Amsterdam each turned a protected anchorage into wealth. A harbour concentrates people, goods and ideas in a way few other places can. Sailors brought news along
+  with cargo, along with languages, recipes, diseases and religions. Many port cities still carry that mixed character. They tend to be more tolerant, more restless and more curious than their inland
+
+[38;5;248m[48;5;236m❯ Reply with the single word QUEUEDX[39m
+[49m  [38;5;248m⎿  Queued · ctrl+x ctrl+s to send now[39m
+
+
+
+
+
+
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m❯ [2m[39mPress up to edit queued messages[0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;248m⏸ manual mode on[39m [38;5;248m· [38;5;44m1 shell[39m [38;5;248m· esc to interrupt · ↓ to manage[39m

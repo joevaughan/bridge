@@ -1,0 +1,50 @@
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mPrint exactly this text on its own line and nothing else, no tools: Do you want to proceed? ❯ 1. Yes  esc to cancel  Quick safety check[39m
+
+[38;5;231m[49m● [39mDo you want to proceed? ❯ 1. Yes  esc to cancel  Quick safety check
+
+[38;5;248m✻ Worked for 1s · done 15:28[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with a short sentence ending with a colon, then these exact lines, each on its own line, no tools, no code block: Do you want to proceed? / ❯ 1. Yes / 2. No / esc to cancel[39m
+
+[38;5;231m[49m● [39mHere is the text you asked for:
+
+  Do you want to proceed?
+  ❯ 1. Yes
+  2. No
+  esc to cancel
+
+[38;5;248m✻ Crunched for 1s · done 15:28[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with the single word PING[39m
+
+[38;5;231m[49m● [39mPING
+
+[38;5;248m✻ Cooked for 1s · done 15:28[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun this exact command: sleep 60[39m
+
+[49m  [38;5;248mNo result recorded for [1m1 [0m[38;5;248mcall[39m
+[38;5;248m  ⎿  $ sleep 60[39m
+[38;5;248m  ⎿  Interrupted · What should Claude do instead?[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun this exact command: sleep 60[39m
+
+[49m [38;5;248m [39mSleeping for 60 seconds [38;5;248m· 4s[39m
+[38;5;248m  ⎿ [39m [38;5;248m$ sleep 60[39m [38;5;248m(7s)[39m
+[38;5;248m     (ctrl+b twice to run in background)[39m
+
+[38;5;174m✽ [38;5;180mChanneling… [38;5;248m(9s · ↓ 106 tokens)[39m
+  [38;5;248m⎿  Tip: ctrl+v to paste images from your clipboard[39m
+[38;5;153m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mBackground work is running[0m
+[1m[38;5;153m  [0m[38;5;248mThe following will stop when you exit:[39m
+
+[38;5;248m  [1m[39mshell [0m[38;5;248m· Sleep for 60 seconds[39m
+
+  [38;5;153m❯ [38;5;248m1. [38;5;153mExit and stop tasks[39m
+    [38;5;248m2. [39mMove to background and exit
+    [38;5;248m3. [39mStay
+
+  [38;5;248menter to confirm · esc to cancel[39m
