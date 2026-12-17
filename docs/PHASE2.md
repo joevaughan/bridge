@@ -586,3 +586,23 @@ Two pull requests, as in 2.1.
    - the tools raise no permission dialog; `"tools": false` removes them from
      a new session.
 
+
+**2.2 is done (17 December 2026):** proven on pyra
+(`docs/PROOF-2.2-pyra.md`); tools on for all four hosts.
+
+---
+
+# Increment 2.3: start and steer sessions
+
+## Decisions (Joe, 17 December 2026)
+
+| Question | Decision |
+| --- | --- |
+| How a session started from the Bridge runs | Ordinary Claude Code in tmux, the same as one started by hand |
+| Steering in the first cut | Send it a prompt; interrupt it; end it; change its permission mode |
+| The launch form | Registry projects (folder filled in), plus any folder on the host |
+| Permission mode at launch | Chosen on the form, preset to the host's default |
+
+The contract is written after the spike in `docs/SPIKE-2.3.md`, which
+measures what the keys the host agent would send do in every state of a
+session (idle, working, a dialog open).
