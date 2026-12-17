@@ -606,3 +606,270 @@ Two pull requests, as in 2.1.
 The contract is written after the spike in `docs/SPIKE-2.3.md`, which
 measures what the keys the host agent would send do in every state of a
 session (idle, working, a dialog open).
+
+## 12. What Claude Code does (measured on pyra, 17 December 2026)
+
+From `docs/SPIKE-2.3.md` (Claude Code 2.1.351, tmux 3.5a). The design below
+follows from these; each rule names the experiment.
+
+- **Raw keys are not safe; a bracketed paste is.** With a permission dialog
+  open, Enter alone approves the default "Yes" (B9) and a lone digit `1`-`4`
+  is a live choice (B8). A bracketed paste goes to the input box, and the
+  Enter after it only queues the text; the dialog stays unanswered (B10).
+- **`!` at the start of a prompt runs a shell command with no permission
+  dialog and no hook event** (B5). **`/` at the start is always a command**,
+  with or without a leading space (B5, B6).
+- A new folder shows a **trust dialog whose default is "No, exit"**; any
+  Enter ends the session; no hook event fires until it is answered (A2, B12).
+  A command-line first prompt runs by itself once trust is given.
+- `--session-id <uuid>` fixes the session id; an id can never be reused (A3).
+  `tmux new-session -e NAME=value` reaches the hooks (A4).
+- **Esc produces no hook event** (C1, C2, C5). One Esc interrupts work, and
+  denies an open dialog; two quick Escs on an idle session open Rewind (C3).
+  Esc does not stop a background subagent (C6).
+- `/exit` ends an idle session and its tmux session (`SessionEnd`,
+  `prompt_input_exit`); with work running it raises a dialog first (D2).
+  `tmux kill-session` also gives `SessionEnd` (`other`) and leaves nothing
+  behind (D4).
+- **The permission mode cannot be set by name in a running session** (E3).
+  Shift+Tab steps a ring: manual → accept edits → plan → auto → manual (E1);
+  `dontAsk` and bypass are outside it. No hook fires on a change; the next
+  event's `permission_mode` is right (`default` = manual), and the pane's
+  last line names the mode (E5). `bypassPermissions` asks for confirmation
+  at start (A5).
+- The pane text tells the states apart (B13); hooks alone cannot.
+- **tmux matches `-t <name>` by prefix** when no session has that exact
+  name. Every command must use exact targets (surprise 10).
+
+## 13. Scope of 2.3
+
+- Hosts with the tmux agent: **pyra, feng, fawkes**. fyre (agent-shell, no
+  tmux) keeps what it has; the same operations through its own terminals are
+  a later increment.
+- A host takes part only when its own agent config says so (13.1). Nothing
+  changes for a host that has not opted in.
+- **Steering works on any Claude Code session in a tmux pane on such a
+  host**, started from the Bridge or by hand, once the reporting hook has
+  told the hub which pane it is in (section 15).
+- Not in 2.3: slash commands from the Bridge (other than the agent's own
+  `/exit`), `!` commands, resuming old sessions, moving a session between
+  hosts.
+
+### 13.1 Agent configuration (`bridge-agent` 0.3.0)
+
+```json
+{
+  "allow": { "transcripts": true, "terminals": true, "keys": true,
+             "launch": false, "steer": false },
+  "launch": { "roots": ["/"], "modes": ["default", "acceptEdits", "plan", "auto"],
+              "max": 8, "claude": "claude" },
+  "steer":  { "modes": ["default", "acceptEdits", "plan", "auto"] }
+}
+```
+
+- `allow.launch` and `allow.steer` default to **false**. With them off the
+  agent does not advertise the caps and refuses the ops, whatever the hub
+  asks.
+- `launch.roots`: a launch folder's real path must be inside one of these.
+  `launch.modes` / `steer.modes`: the only modes the Bridge may start or
+  set. `bypassPermissions` and `dontAsk` are refused even if listed.
+  `launch.max`: sessions started by the Bridge and still alive.
+- `hello` gains caps `launch`, `steer` and
+  `"launch":{"modes":[…],"default_mode":<from ~/.claude/settings.json permissions.defaultMode, or "default">,"roots":[…]}`.
+
+## 14. The host agent's operations
+
+All are `{"t":"req","id","op":…}` → `{"t":"res","id","ok":…}` on the existing
+channel. Every tmux command uses exact targets: a pane id (`%N`), a session
+id (`$N`), or `=name`. The agent never kills a tmux session it did not
+create (it marks its own with the tmux user option `@bridge-launch`).
+
+### 14.1 Reading the pane
+
+`capture-pane -p -e` of the target pane, classified by the lines measured in
+B13 and E5:
+
+| State | Told by |
+| --- | --- |
+| `trust` | `Quick safety check: Is this a project you created or one you trust?` |
+| `bypass` | `WARNING: Claude Code running in Bypass Permissions mode` |
+| `permission` | `Do you want to proceed?` / `Do you want to … ?` with `❯ 1. Yes`-style options and the footer `esc to cancel` |
+| `question` | `enter to select · esc to cancel` with a numbered list |
+| `exit_dialog` | `Background work is running` |
+| `overlay` | `esc to close`, the Rewind text, or any other `enter to …` / `esc to cancel` footer not listed above |
+| `working` | the last line contains `esc to interrupt` |
+| `idle` | an input line `❯ ` between two rules, the last line names a mode, none of the above (background work shown as `· 1 shell` etc. is still idle) |
+| `unknown` | anything else, including a pane that is not Claude Code |
+
+The mode is read from the last line (`manual mode on`, `accept edits on`,
+`plan mode on`, `auto mode on`, `don't ask on`); null when a dialog covers it.
+The input box is **empty** when the input line holds nothing, or only dimmed
+text (Claude Code's own suggestion). The classifier is a pure function with
+fixtures; real captures are added to the fixtures during the proof on pyra.
+**`unknown` refuses everything.**
+
+### 14.2 `session.launch`
+
+`{"op":"session.launch","launch":<uuid>,"cwd","mode","label","prompt":<string or null>}`
+
+1. Refuse unless: `allow.launch`; fewer than `launch.max` alive; `cwd` is
+   absolute, exists, is a directory, real path inside a root; `mode` allowed;
+   `label` matches `[a-z0-9][a-z0-9-]{0,39}(/[a-z0-9][a-z0-9-]{0,39})?` or is
+   empty; `prompt` passes 14.3's text rules.
+2. New session id (uuid). tmux session name `bridge-<first 8 of the launch id>`
+   (refuse if `=name` exists). Start, with no shell:
+   `tmux new-session -d -s <name> -x 200 -y 50 -c <cwd> -e BRIDGE_LABEL=<label> -e BRIDGE_LAUNCH=<launch> <claude> --permission-mode <mode> --session-id <uuid>`
+   then set `@bridge-launch` on it. **The prompt is never put on the command
+   line.** Reply `{"ok":true,"session_id","tmux":<name>,"pane"}` at once.
+3. Then watch the pane (every 500 ms, up to 60 s) and send
+   `{"t":"launch","launch","state"}` frames:
+   - `trust` → `needs_trust` (with the folder). It waits, up to 10 minutes,
+     for `{"op":"launch.trust","launch","trust":bool}`. Yes: re-read the
+     pane; press Down until `❯` is on `Yes, I trust this folder` (at most
+     twice), then Enter, then confirm the dialog has gone. No, or time out:
+     kill the session (it is ours) → `declined`.
+   - `idle` → if there is a prompt, send it by 14.3 → `running`.
+   - the session ends, `bypass`, or 60 s of `unknown` → `failed` with a code
+     (`exited`, `timeout`, `claude_not_found`), and the session is killed if
+     still there.
+4. Errors: `not_allowed`, `too_many`, `bad_cwd`, `outside_roots`,
+   `bad_mode`, `bad_label`, `bad_text`, `tmux_failed`.
+
+### 14.3 `session.prompt`
+
+`{"op":"session.prompt","pane":"%N","socket":<path>,"text","clear":bool}`
+
+Checks, in order; any failure changes nothing:
+
+1. `allow.steer`. `socket` is the agent's own tmux server. The pane exists
+   and the agent's own process inventory has a `claude` process in it
+   (`not_claude` otherwise).
+2. Text: 2 to 8,000 characters after trimming; line ends become `\n`; no
+   other control characters, no ESC (`bad_text`). **First character `!` or
+   `/` → `refused_prefix`.**
+3. Pane state `idle` or `working` (`dialog_open` with the state's name,
+   or `unknown_state`).
+4. Input box empty, else `input_not_empty`; with `"clear":true` send Ctrl-U
+   first and re-check.
+
+Then: `load-buffer` the text from stdin into a uniquely named buffer;
+`paste-buffer -p -d` into the pane; after 300 ms re-read: state unchanged and
+the box no longer empty, else Ctrl-U and `state_changed`. Then Enter as its
+own call; re-read: reply `{"ok":true,"outcome":"sent"|"queued"}`. One prompt
+per pane at a time (`busy`).
+
+### 14.4 `session.interrupt`
+
+`{"op":"session.interrupt","pane","socket"}`. Check 1 of 14.3. State must be
+`working` (`not_working`; a dialog → `dialog_open`: deny it on the card
+instead). **One** Esc, never a second within 3 s for that pane. Re-read:
+`{"ok":true,"outcome":"interrupted"|"no_effect"}`.
+
+### 14.5 `session.end`
+
+`{"op":"session.end","pane","socket","force":bool}`. Check 1 of 14.3.
+
+- `idle`, box empty: paste `/exit`, Enter (the one slash command the agent
+  itself sends). If the session goes: `ended`. If `exit_dialog` appears:
+  without `force`, Esc and reply `{"ok":false,"error":{"code":"work_running","stops":[<the lines the dialog lists>]}}`;
+  with `force`, confirm `❯` is on `1. Exit and stop tasks`, Enter.
+- `working`: without `force` → `work_running`. With `force`: one Esc, wait
+  for `idle`, then as above.
+- A dialog or `unknown`: refuse, unless `force` and the tmux session carries
+  `@bridge-launch`: then `kill-session` on its id.
+- After 5 s, if it is still there and it is one the agent launched:
+  `kill-session`. A session started by hand is never killed:
+  `{"ok":false,"error":{"code":"still_running"}}`.
+
+### 14.6 `session.mode`
+
+`{"op":"session.mode","pane","socket","mode"}`. Check 1 of 14.3; `mode` in
+`steer.modes`. State `idle` or `working`; current mode read from the pane
+and in the ring (`mode_fixed` otherwise). One Shift+Tab at a time, re-reading
+after each, at most three, stopping when the last line names the target.
+Reply `{"ok":true,"mode":<what the pane now says>}`; if it is not the target,
+`{"ok":false,"error":{"code":"mode_not_set","mode":<actual>}}`.
+
+### 14.7 `fs.dirs`
+
+`{"op":"fs.dirs","path"}` → `{"ok":true,"path":<real path>,"dirs":[names],"truncated":bool}`:
+the names of sub-folders only (no files, no dot-folders unless the path
+names one), at most 500, sorted; only with `allow.launch` and inside a root.
+
+## 15. The reporting hook
+
+`bridge_post.py` adds to every event, when set in its environment:
+`"tmux_pane"` (`TMUX_PANE`, must match `%[0-9]+`) and `"tmux_socket"` (the
+path part of `TMUX`). Nothing else changes. The hub stores the latest pair
+per session; `SessionEnd` clears it.
+
+## 16. The hub
+
+All person-only, with `X-Bridge-Action` and the `Origin` rule, sign-in mode
+only; host tokens get 403.
+
+- Hosts (wherever the screen reads host state) gain
+  `"can":{"launch":bool,"steer":bool}`, `"launch":{"modes","default_mode","roots"}`.
+  A session gains text-free `"steer":true` when its host can steer and the
+  hub holds its pane.
+- `POST /api/launches` (`X-Bridge-Action: launch`):
+  `{"host","cwd","mode","project":<id or null>,"role":<string or null>,"prompt":<string or null>}`
+  → label = `project/role`, `project`, or empty →
+  `201 {"launch":{"id","host","cwd","mode","label","state":"starting","session_id"}}`.
+  Errors carry the agent's code: `409 host_offline`, `403 not_allowed`,
+  `400` for the rest.
+  `GET /api/launches` (last 50). `POST /api/launches/<id>/trust`
+  (`X-Bridge-Action: trust`) `{"trust":bool}`.
+  SSE `launch` events `{id, host, state, cwd, code?}` to persons.
+- `GET /api/hosts/<host>/dirs?path=` → the agent's `fs.dirs`.
+  `GET /api/hosts/<host>/folders` → folders of that host's registry
+  projects, and the folders of sessions seen there in the last 30 days
+  (newest first, at most 30).
+- `POST /api/sessions/<id>/prompt` `{"text","clear":bool}` (`steer`),
+  `/interrupt`, `/end` `{"force":bool}`, `/mode` `{"mode"}`: relayed with the
+  session's pane and socket; `200 {"ok":true,…}` or
+  `409 {"error":<the agent's code>,…}`; `404` unknown session;
+  `409 not_steerable`; `504` when the agent does not answer in 20 s.
+- Because Esc and Shift+Tab raise no hook event: after `interrupted` the hub
+  sets the session's status to `interrupted` (shown as ready for you, with
+  "Interrupted from the Bridge"); after a mode change it stores the mode the
+  agent read. The next real hook event overrides both.
+- Tables `launches` and `steer_log` (who, when, host, session, action,
+  outcome, the prompt's length; **never its text**), kept 30 days. Prompt
+  text is not logged.
+
+## 17. The screen
+
+- **New session** button in the header → a form in the drawer: host (only
+  hosts that can launch); project (registry projects with a folder on that
+  host; picking one fills the folder) or a folder typed with completion from
+  `folders` and `dirs`; role (optional, shown as `project/role`); mode,
+  preset to the host's default, with one line on what each means; first
+  prompt (optional). **Start**. Then the steps as they happen: starting →
+  "Claude Code asks whether to trust `<folder>`" with **Trust it** / **Do
+  not** → running, with a button to open its terminal. Failures in words.
+- **On a card** of a session with `steer`: a prompt box (**Send**;
+  Ctrl+Enter sends); **Interrupt** while it is working; a mode chip that
+  opens the list of modes the host allows; **End…** in the card's menu, with
+  a confirmation, and a second one naming the running work when the agent
+  answers `work_running`.
+- Every refusal is shown in words beside the control, with what to do:
+  `dialog_open` ("Answer its dialog first"), `input_not_empty` ("There is
+  unsent text in its terminal" + **Send anyway**), `refused_prefix`
+  ("Prompts that start with ! or / are not sent from the Bridge"),
+  `unknown_state` ("The Bridge cannot tell what this terminal is showing" +
+  open terminal), and so on. Typed text is never lost on a refusal.
+- A prompt box never appears on a card whose session has an open permission
+  request or question.
+
+## 18. Delivery for 2.3
+
+1. **Hub and screen**: inert until a host sets `allow.launch` / `allow.steer`.
+   Tests with a fake agent; the screen against the mock hub.
+2. **Agent 0.3.0 and the hook's two fields**: tests against real tmux with a
+   stand-in program that draws each state's pane text. **Not merged until
+   proven on pyra** with real Claude Code: each pane state classified from a
+   real capture (saved as fixtures); launch into a trusted and a new folder;
+   a prompt when idle, working, and with a dialog open (refused); interrupt;
+   end with and without running work; each mode reached and read back; a
+   dimmed suggestion read as an empty box.
