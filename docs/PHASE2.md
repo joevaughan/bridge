@@ -164,8 +164,10 @@ Claude Code closes its dialog and carries on
      and true only if that list is not empty.
 3. Polls: each answer is JSON with a `state`:
    - `{"state":"pending","id":"<request id>"}`: call
-     `GET <decide_url>/hooks/decide/<id>` (same headers) and repeat. The hub
-     holds each call up to 50 s; the hook's own HTTP time-out is 65 s.
+     `GET <decide_url>/hooks/decide/<id>` (same headers) and repeat. **The
+     `POST` is answered at once**, so the hook knows the id before it waits
+     and can always say "gone" if it is stopped. The hub holds each `GET` up
+     to 50 s; the hook's own HTTP time-out is 65 s.
    - `{"state":"decided","id":…,"decision":{…}}`: go to step 4.
    - `{"state":"gone","id":…,"reason":…}` or `{"state":"off"}`: exit 0, no output.
    - Any HTTP error, network error or malformed answer: for `POST`, exit 0 at
@@ -219,10 +221,10 @@ All of this exists only in sign-in mode. Otherwise `/hooks/decide` answers
 - `POST /hooks/decide` and `GET /hooks/decide/<id>`: a host token of its own
   (the shared token is refused) with a matching `X-Bridge-Host`. Served on
   any host name. Body at most 256 KB, validated field by field; `v` must be 1.
-  The first call creates a **pending request** `{id, host, session_id,
-  agent_id, tool_name, tool_input, suggestions, can_always, since}` and holds
-  the connection up to 50 s. A `GET` for an id that belongs to another host
-  is `404`.
+  The `POST` creates a **pending request** `{id, host, session_id,
+  agent_id, tool_name, tool_input, suggestions, can_always, since}` and
+  answers at once with `{"state":"pending","id":…}`. Each `GET` is held up to
+  50 s. A `GET` for an id that belongs to another host is `404`.
 - **One pending request per (host, session, agent).** A new one for the same
   three ends the old one (`gone: superseded`).
 - **A pending request ends as `gone`** when: the reporting hook delivers a

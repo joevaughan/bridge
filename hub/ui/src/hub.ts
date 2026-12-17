@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { HostAgent, HostSeen, Registry, Session, StateEvent, TimelineItem } from './types';
 import { mergeTimeline } from './model';
 import { fetchMe, unauthorized } from './auth';
+import { parseRequest } from './decide';
 
 export interface HubState {
   /** A state event has arrived at least once. */
@@ -76,6 +77,7 @@ function normalise(s: Session): Session {
     subagents: typeof s.subagents === 'number' ? s.subagents : 0,
     stale: !!s.stale,
     terminal: asTerminal(s.terminal),
+    request: parseRequest(s.request),
     transcript: s.transcript === true,
   };
 }

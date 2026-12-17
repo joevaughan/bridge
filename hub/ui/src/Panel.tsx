@@ -4,6 +4,36 @@ import { projectColour } from './colour';
 import { attachCommand, cardDomId, elapsedSince, headline, rowWhat, who } from './model';
 import { CopyHint, DismissButton } from './controls';
 import type { DrawerKind } from './drawerkeys';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { Decide, inFlight, RequestView } from './RequestCard';
+import type { DecisionRequest } from './decide';
+
+/** How long "Already answered at the terminal." stays when a request vanishes mid-decision. */
+const GONE_NOTE_MS = 2500;
+
+/**
+ * The request to show: the session's, or, for a moment after it vanished while a decision was
+ * on its way, the one that vanished (flagged gone). Otherwise nothing: no stale buttons.
+ */
+function useShownRequest(req: DecisionRequest | null | undefined): { req: DecisionRequest | null; gone: boolean } {
+  const last = useRef<DecisionRequest | null>(null);
+  const [linger, setLinger] = useState<DecisionRequest | null>(null);
+  const cur = req ?? null;
+  // Decided during render so a vanished request never renders its buttons, not even once.
+  const vanished = !cur && last.current && inFlight.has(last.current.id) ? last.current : null;
+  useEffect(() => {
+    if (vanished) setLinger(vanished);
+    last.current = cur;
+  });
+  useEffect(() => {
+    if (!linger) return;
+    const t = setTimeout(() => setLinger(null), GONE_NOTE_MS);
+    return () => clearTimeout(t);
+  }, [linger]);
+  if (cur) return { req: cur, gone: false };
+  const g = vanished ?? linger;
+  return g ? { req: g, gone: true } : { req: null, gone: false };
+}
 
 /** Terminal / Transcript (1.3). `compact` for Working rows: icon buttons with a tooltip. */
 function OpenButton({ kind, s, onOpen, compact }: { kind: DrawerKind; s: Session; onOpen: OpenDrawer; compact?: boolean }) {
@@ -84,15 +114,29 @@ function Meta({ s, pill, pillClass, extra }: { s: Session; pill: string; pillCla
 export function NeedsCard({ s, ...c }: { s: Session } & Common) {
   const cmd = attachCommand(s);
   const permission = s.status === 'needs_permission';
-  const options = s.need_options ?? [];
+  const shown = useShownRequest(s.request);
+  const req = shown.req;
+  const options = req ? [] : (s.need_options ?? []);
+  const head = req ? (req.questions ? (req.questions.length > 1 ? `Asked you ${req.questions.length} questions` : 'Asked you a question') : `Permission: ${req.tool}`) : headline(s);
   const sub = [s.title && s.title !== s.detail ? s.title : '', s.subagents > 0 ? `${s.subagents} subagent${s.subagents > 1 ? 's' : ''} running` : '']
     .filter(Boolean)
     .join(' · ');
   return (
-    <article class={'card blocking' + (c.hoverId === s.id ? ' linked' : '')} aria-label={`Blocking: ${who(s)} on ${s.host}`} {...linkProps(s, c)}>
+    <article
+      class={'card blocking' + (req ? ' has-request' : '') + (c.hoverId === s.id ? ' linked' : '')}
+      aria-label={`Blocking: ${who(s)} on ${s.host}` + (req && !shown.gone ? (req.questions ? ', question you can answer here' : `, ${req.tool} request you can decide here`) : '')}
+      {...linkProps(s, c)}
+    >
       <Meta s={s} pill={'blocking · ' + elapsedSince(s.status_since, c.now)} pillClass="amber" />
-      <h3 class="headline">{headline(s)}</h3>
-      {s.detail && s.detail !== headline(s) && <p class={'detail' + (permission ? ' code' : '')}>{s.detail}</p>}
+      <h3 class="headline">{head}</h3>
+      {req ? (
+        <>
+          {!req.questions && <RequestView req={req} />}
+          <Decide key={req.id} req={req} host={s.host} gone={shown.gone} />
+        </>
+      ) : (
+        s.detail && s.detail !== headline(s) && <p class={'detail' + (permission ? ' code' : '')}>{s.detail}</p>
+      )}
       {options.length > 0 && (
         <div class="options">
           <p class="options-note">Answer in the terminal</p>

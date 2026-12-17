@@ -59,7 +59,7 @@ export function registryFor(scenario, now) {
 let seq = 0;
 const uid = (s) => `${s}-${(++seq).toString(16).padStart(4, '0')}-4c1e-9b2a-${(0x5f3a00 + seq).toString(16)}`;
 
-function session(reg, now, o) {
+export function session(reg, now, o) {
   const ago = (m) => new Date(now - m * MIN).toISOString();
   const pi = reg.projects.findIndex((p) => p.id === o.pid);
   const p = pi >= 0 ? reg.projects[pi] : null;

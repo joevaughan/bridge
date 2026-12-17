@@ -32,6 +32,14 @@
 //   POST /__dev/term?reset=1        all of the above back to defaults, logs cleared
 //   GET  /__dev/term-log            every frame the browser sent ({frames:[{ts,term,mode,t,…}]})
 //   POST /__dev/transcript-add?sid=<id>&n=<n>  append n transcript items
+//
+// Phase 2.1 (scenario "decide", signed in): sessions carry `request`; POST
+// /api/requests/<id>/decision is recorded.
+//   POST /__dev/decide?answer=ok|409|410|500  how the decision endpoint answers
+//   POST /__dev/decide?delay=<ms>             hold each decision answer that long
+//   POST /__dev/decide?vanish=<session id>    the request ends (answered at the terminal); &moveon=1 also sets it working
+//   POST /__dev/decide?reset=1                defaults, log cleared, scenario rebuilt
+//   GET  /__dev/decisions                     every decision POST: {decisions:[{id,status,body,…}]}
 //   HUB_LIKE=1 (environment): transcripts answer only found/items/next and ignore `before`,
 //   as the 1.3 hub does today (the agent itself sends more/first and honours before).
 import { createServer } from 'node:http';
@@ -40,6 +48,7 @@ import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
+import { decideScenario } from './decide-fixtures.mjs';
 import { agentFor, nextItem, page, snapshotFor, termFields, tickLine, transcriptFor } from './term-fixtures.mjs';
 
 const PORT = Number(process.env.PORT || 8790);
@@ -48,7 +57,7 @@ const DIST = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const PUBLIC = resolve(fileURLToPath(new URL('../../public/', import.meta.url)));
 const AUTH_MODES = new Set(['off', 'signedin', 'signedout', 'nohold']);
 export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror']);
+const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror', 'decide']);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.json': 'application/json' };
 
 // ---- one world per scenario ---------------------------------------------------
@@ -65,9 +74,12 @@ function world(name) {
   if (!worlds.has(name)) {
     const now = Date.now();
     const registry = registryFor(name, now);
-    const sessions = sessionsFor(name, registry, now);
+    const decide = name === 'decide' ? decideScenario(registry, now) : null;
+    const sessions = decide ? decide.sessions : sessionsFor(name, registry, now);
     const timeline = timelineFor(name, sessions, now);
-    worlds.set(name, { name, registry, sessions, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
+    // 2.1: pending requests by session id (scenario "decide" only).
+    const requests = decide ? decide.requests : new Map();
+    worlds.set(name, { name, registry, sessions, requests, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
   }
   return worlds.get(name);
 }
@@ -80,7 +92,18 @@ const withAgents = (hosts, mode) => (mode !== 'signedin' ? hosts : hosts.map((h)
   const agent = agentFor(h.host, dev.agentUp, agentSince);
   return agent ? { ...h, agent } : h;
 }));
-const sessionsOut = (w, mode) => (mode !== 'signedin' ? w.sessions : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp) })));
+// 2.1: `request` only for a signed-in person, never for a host token or with sign-in off.
+const sessionsOut = (w, mode) =>
+  mode !== 'signedin' ? w.sessions : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)) }));
+function publicRequest(r) {
+  if (!r) return null;
+  const { decided, ...pub } = r;
+  return pub;
+}
+// ---- 2.1 decisions: what the browser sent, and how the mock answers --------------------
+const DECIDE_DEFAULT = { answer: 'ok', delayMs: 0 };
+const decideDev = { ...DECIDE_DEFAULT };
+let decisionLog = [];
 function stateJson(w, mode = 'off') {
   const open = w.sessions.filter((s) => s.status !== 'ended');
   return JSON.stringify({
@@ -258,6 +281,29 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { ...dev });
   }
   if (p === '/__dev/term-log' && req.method === 'GET') return json(res, 200, { frames: termLog });
+  if (p === '/__dev/decide' && req.method === 'POST') {
+    const q = url.searchParams;
+    if (q.get('reset') === '1') {
+      Object.assign(decideDev, DECIDE_DEFAULT);
+      decisionLog = [];
+      worlds.delete('decide');
+    }
+    if (q.has('answer')) decideDev.answer = ['ok', '409', '410', '500'].includes(q.get('answer')) ? q.get('answer') : 'ok';
+    if (q.has('delay')) decideDev.delayMs = Math.max(0, Number(q.get('delay')) || 0);
+    if (q.has('vanish')) {
+      // The request ends (answered at the terminal): the session carries on working.
+      const w = world('decide');
+      const sid = q.get('vanish');
+      const s = w.sessions.find((x) => x.id === sid);
+      if (w.requests.delete(sid) && s) {
+        // &moveon=1: the session also carries on working (otherwise only the request ends).
+        if (q.get('moveon') === '1') Object.assign(s, { status: 'working', status_since: new Date().toISOString(), last_prompt: s.last_prompt || 'Carrying on' });
+        sendState(w);
+      }
+    }
+    return json(res, 200, { ...decideDev });
+  }
+  if (p === '/__dev/decisions' && req.method === 'GET') return json(res, 200, { decisions: decisionLog });
   if (p === '/__dev/transcript-add' && req.method === 'POST') {
     const w = world(scenarioOf(req));
     const t = transcriptOf(w, url.searchParams.get('sid') || '');
@@ -280,6 +326,8 @@ const server = createServer(async (req, res) => {
     if (p === '/api/registry' && req.method === 'GET') return json(res, 200, w.registry);
     if (p === '/api/sessions' && req.method === 'GET') return json(res, 200, { sessions: sessionsOut(w, mode) });
     if (p === '/api/hosts' && req.method === 'GET') return json(res, 200, { hosts: withAgents(withTokens(w.hosts, mode), mode) });
+    const dm = /^\/api\/requests\/([^/]+)\/decision$/.exec(p);
+    if (dm && req.method === 'POST') return decide(req, res, w, mode, decodeURIComponent(dm[1]));
     const tx = /^\/api\/sessions\/([^/]+)\/transcript$/.exec(p);
     if (tx && req.method === 'GET') {
       if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
@@ -341,6 +389,34 @@ const server = createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
   return serveStatic(req, res, p);
 });
+
+/** POST /api/requests/<id>/decision (PHASE2.md section 4), recorded for shoot.py. */
+async function decide(req, res, w, mode, id) {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  let body = null;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    body = raw;
+  }
+  const entry = (status) => decisionLog.push({ ts: new Date().toISOString(), id, status, action: req.headers['x-bridge-action'] || null, origin: req.headers.origin || null, body });
+  if (mode !== 'signedin') return entry(403), json(res, 403, { error: 'sign_in_required' });
+  if (req.headers['x-bridge-action'] !== 'decide') return entry(403), json(res, 403, { error: 'missing X-Bridge-Action' });
+  if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return entry(403), json(res, 403, { error: 'origin' });
+  if (decideDev.delayMs) await new Promise((r) => setTimeout(r, decideDev.delayMs));
+  const sid = [...w.requests.entries()].find(([, r]) => r.id === id)?.[0];
+  const r = sid ? w.requests.get(sid) : null;
+  if (decideDev.answer === '500') return entry(500), json(res, 500, { error: 'internal' });
+  // An ended request (vanished, or switched to 410) answers as the hub does for one that ended first.
+  if (decideDev.answer === '410' || !r) return entry(410), json(res, 410, { error: 'gone', reason: 'answered_elsewhere' });
+  if (decideDev.answer === '409' || r.decided) return entry(409), json(res, 409, { error: 'already_decided' });
+  r.decided = true;
+  r.state = 'delivered';
+  sendState(w);
+  entry(200);
+  return json(res, 200, { ok: true, state: 'delivered' });
+}
 
 function transcriptOf(w, sid) {
   w.transcripts ??= new Map();

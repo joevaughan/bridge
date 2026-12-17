@@ -35,6 +35,7 @@ OUT = Path(sys.argv[1] if len(sys.argv) > 1 else '/tmp/bridge-ui-shots')
 OUT_AUTH = Path(os.environ.get('SHOTS_AUTH', '/tmp/bridge-ui-shots-12'))
 OUT_13 = Path(os.environ.get('SHOTS_13', '/tmp/bridge-ui-shots-13'))
 OUT_14 = Path(os.environ.get('SHOTS_14', '/tmp/bridge-ui-shots-14'))
+OUT_21 = Path(os.environ.get('SHOTS_21', '/tmp/bridge-ui-shots-21'))
 SCENARIOS = ['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror']
 SIZES = [(1600, 1000), (1280, 800), (400, 900)]
 
@@ -53,6 +54,8 @@ def watch(page, tag, auth=False, allow=()):
         if auth and '401' in msg.text:
             return
         if 'GL Driver Message' in msg.text:  # software WebGL in headless Chromium
+            return
+        if 'task queue exceeded allotted deadline' in msg.text:  # Chromium's own scheduler, under load
             return
         if any(a in msg.text for a in allow):
             return
@@ -583,11 +586,228 @@ def host_checks_14(browser):
     ctx.close()
 
 
+# ---- increment 2.1: approve, deny and answer on cards ---------------------------------
+
+KINDS = ['d-bash', 'd-odd', 'd-write', 'd-sub', 'd-two', 'd-edit', 'd-q1', 'd-q2']
+Q1 = 'Should a realm transfer keep the player\u2019s attendance history?'
+
+
+def decisions():
+    return get_json('/__dev/decisions')['decisions']
+
+
+def decide_page(browser, tag, w=1600, h=1000, allow=()):
+    ctx = browser.new_context(viewport={'width': w, 'height': h}, device_scale_factor=1)
+    page = ctx.new_page()
+    watch(page, tag, allow=allow)
+    page.goto(f'{BASE}/?scenario=decide&freeze=1&auth=signedin')
+    settle(page)
+    page.wait_for_selector('#s-d-bash .dz', timeout=8000)
+    return ctx, page
+
+
+def card_shot(page, sid, name):
+    el = page.locator('#s-' + sid)
+    el.scroll_into_view_if_needed()
+    page.wait_for_timeout(150)
+    el.screenshot(path=str(OUT_21 / name))
+
+
+def one_more(n0, timeout=5000):
+    """Exactly one new decision POST arrives (and, after a pause, no second one)."""
+    def got():
+        assert len(decisions()) >= n0 + 1, 'no decision POST'
+    eventually(got, timeout)
+    time.sleep(0.6)
+    d = decisions()
+    assert len(d) == n0 + 1, f'{len(d) - n0} decision POSTs, expected one: {d[n0:]}'
+    assert d[-1]['action'] == 'decide', f'missing X-Bridge-Action: {d[-1]}'
+    return d[-1]
+
+
+def decide_checks(browser):
+    OUT_21.mkdir(parents=True, exist_ok=True)
+    post('/__dev/decide?reset=1')
+    post('/__dev/term?reset=1')
+
+    # Sign-in off: no requests, no decision controls (as in Phase 1).
+    ctx = browser.new_context(viewport={'width': 1600, 'height': 1000})
+    page = ctx.new_page()
+    watch(page, 'decide-off')
+    page.goto(f'{BASE}/?scenario=decide&freeze=1&auth=off')
+    settle(page)
+    assert page.locator('.dz, .rq').count() == 0, 'decision controls without sign-in'
+    check_csp(page, 'decide-off')
+    ctx.close()
+
+    # 1. Every card kind at 1600, the main ones at 1280 and 400.
+    for (w, h) in [(1600, 1000), (1280, 800), (400, 900)]:
+        ctx, page = decide_page(browser, f'kinds-{w}', w, h)
+        for sid in (KINDS if w == 1600 else ['d-bash', 'd-odd', 'd-two', 'd-q2']):
+            card_shot(page, sid, f'card-{sid[2:]}-{w}.png')
+        if w == 400:
+            over = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+            assert over <= 0, f'horizontal overflow {over}px at 400'
+        else:
+            page.screenshot(path=str(OUT_21 / f'screen-{w}.png'))
+        check_csp(page, f'kinds-{w}')
+        ctx.close()
+
+    # Chromium logs every 4xx response; the 410 and 409 below are deliberate.
+    ctx, page = decide_page(browser, 'decide', allow=('status of 410', 'status of 409'))
+    # What is shown is what runs: hidden characters are visible tokens.
+    odd = page.inner_text('#s-d-odd .rq-block.cmd')
+    for tok in ['\\x1B', '\\x0D', '\\u202E', '\\u200B', '\\u200D']:
+        assert tok in odd, f'{tok} not shown in the command'
+    assert page.locator('#s-d-odd .rq-hidden').count() == 1
+    assert page.locator('#s-d-odd .rq-more').count() == 1, 'long command clipped without saying so'
+    assert page.locator('#s-d-odd .dz-btn.always').count() == 0
+    assert page.locator('#s-d-edit .dz-btn.always').count() == 0, 'always shown with can_always false'
+    assert page.locator('#s-d-sub .rq-agent').inner_text() == 'from a subagent (test-runner)'
+    texts = page.eval_on_selector_all('#s-d-two .dz-btn.always', 'els => els.map(e => e.textContent)')
+    assert texts[0] == 'Always allow Bash(curl -s https://api.github.com/repos/joevaughan/songs/releases/latest:*) for this session', texts
+    assert '/home/joe/src/shared' in texts[1]
+    assert page.locator('.tr-list img, .rq img, .rq b').count() == 0
+
+    # 2. Focus: the card, never Allow; one A does nothing; A A allows; the hint times out.
+    page.focus('#s-d-bash')
+    assert page.evaluate('document.activeElement.id') == 's-d-bash', 'card did not take focus'
+    assert not page.evaluate('document.activeElement.matches("[data-decide]")')
+    page.keyboard.press('j')
+    page.keyboard.press('k')
+    assert page.evaluate('document.activeElement.id') == 's-d-bash', 'J K moved focus onto a control'
+    page.keyboard.press('Enter')
+    page.keyboard.press(' ')
+    n0 = len(decisions())
+    page.keyboard.press('a')
+    page.wait_for_selector('#s-d-bash .dz-keys.armed', timeout=2000)
+    assert page.inner_text('#s-d-bash .dz-keys.armed') == 'Press A again to allow'
+    card_shot(page, 'd-bash', 'press-a-again-1600.png')
+    time.sleep(0.5)
+    assert len(decisions()) == n0, 'a single A, Enter or Space decided'
+    page.wait_for_selector('#s-d-bash .dz-keys.armed', state='detached', timeout=4000)  # 3 s time-out
+    page.keyboard.press('a')
+    page.keyboard.press('a')
+    d = one_more(n0)
+    assert d['id'] == 'rq-bash' and d['body'] == {'behavior': 'allow', 'always': None, 'answers': None, 'message': None}, d
+    page.wait_for_selector('#s-d-bash .dz-status.sent', timeout=3000)
+    assert page.inner_text('#s-d-bash .dz-status') == 'Sent to pyra…'
+    assert page.locator('#s-d-bash [data-decide]').count() == 0
+    card_shot(page, 'd-bash', 'sent-1600.png')
+    page.keyboard.press('a')
+    page.keyboard.press('a')
+    time.sleep(0.4)
+    assert len(decisions()) == n0 + 1, 'decided twice by keyboard'
+
+    # 3. Double click on Allow: exactly one POST.
+    n0 = len(decisions())
+    page.locator('#s-d-sub [data-decide="allow"]').dblclick()
+    d = one_more(n0)
+    assert d['id'] == 'rq-sub' and d['body']['behavior'] == 'allow'
+
+    # 4. Always for the second suggestion (a folder).
+    n0 = len(decisions())
+    page.locator('#s-d-two [data-decide="always"][data-index="1"]').click()
+    d = one_more(n0)
+    assert d['body'] == {'behavior': 'allow', 'always': 1, 'answers': None, 'message': None}, d
+
+    # 5. Deny with a reason; A and D typed into the reason do nothing; Enter does not send.
+    n0 = len(decisions())
+    page.locator('#s-d-write [data-decide="deny"]').click()
+    page.wait_for_selector('#s-d-write .dz-input', timeout=2000)
+    assert page.evaluate('document.activeElement.classList.contains("dz-input")'), 'reason field not focused'
+    page.keyboard.type('Use the staging branch ')
+    page.keyboard.press('d')
+    page.keyboard.press('d')
+    page.keyboard.press('a')
+    page.keyboard.press('a')
+    page.keyboard.press('Enter')
+    time.sleep(0.5)
+    assert len(decisions()) == n0, 'keys or Enter in the reason field decided'
+    card_shot(page, 'd-write', 'deny-reason-1600.png')
+    page.click('#s-d-write .dz-btn.deny.solid')
+    d = one_more(n0)
+    assert d['body'] == {'behavior': 'deny', 'always': None, 'answers': None, 'message': 'Use the staging branch ddaa'}, d
+
+    # 6. A single question: one click answers.
+    n0 = len(decisions())
+    page.locator('#s-d-q1 .q-opt[data-option="Fresh record"]').click()
+    d = one_more(n0)
+    assert d['body'] == {'behavior': 'allow', 'always': None, 'answers': {Q1: 'Fresh record'}, 'message': None}, d
+    # A on a question card does nothing (a question is answered by choosing).
+
+    # 7. Two questions, one multiSelect: selection, then Send answers.
+    n0 = len(decisions())
+    page.locator('#s-d-q2 .q-opt[data-option="Sprint 14"]').click()
+    page.locator('#s-d-q2 .q-opt[data-option="Mixer"]').click()
+    page.locator('#s-d-q2 .q-opt[data-option="Save slots"]').click()
+    time.sleep(0.3)
+    assert len(decisions()) == n0, 'selecting an option sent the answers'
+    card_shot(page, 'd-q2', 'questions-selected-1600.png')
+    page.locator('#s-d-q2 .dz-btn.answer').click()
+    d = one_more(n0)
+    assert d['body']['answers'] == {'Which build goes to the playtest?': 'Sprint 14', 'Which areas should testers focus on?': 'Save slots, Mixer'}, d
+
+    # 8. 410 and 409 in plain words; 500 restores the buttons and is not retried.
+    post('/__dev/decide?answer=410')
+    n0 = len(decisions())
+    page.locator('#s-d-edit [data-decide="allow"]').click()
+    one_more(n0)
+    page.wait_for_selector('#s-d-edit .dz-status.final', timeout=3000)
+    assert page.inner_text('#s-d-edit .dz-status') == 'Already answered at the terminal.'
+    card_shot(page, 'd-edit', 'gone-410-1600.png')
+    post('/__dev/decide?answer=409')
+    n0 = len(decisions())
+    page.locator('#s-d-odd [data-decide="allow"]').click()
+    one_more(n0)
+    page.wait_for_selector('#s-d-odd .dz-status.final', timeout=3000)
+    assert page.inner_text('#s-d-odd .dz-status') == 'Already decided.'
+    card_shot(page, 'd-odd', 'decided-409-1600.png')
+    check_csp(page, 'decide')
+    ctx.close()
+
+    post('/__dev/decide?reset=1&answer=500')
+    ctx, page = decide_page(browser, 'decide-500', allow=('500', 'Failed to load resource'))
+    n0 = len(decisions())
+    page.locator('#s-d-bash [data-decide="allow"]').click()
+    one_more(n0)
+    page.wait_for_selector('#s-d-bash .dz-error', timeout=3000)
+    assert page.inner_text('#s-d-bash .dz-error') == 'The hub answered 500 (internal).'
+    assert page.locator('#s-d-bash [data-decide="allow"]').count() == 1, 'buttons not restored after a failure'
+    time.sleep(1)
+    assert len(decisions()) == n0 + 1, 'a failed decision was retried'
+    card_shot(page, 'd-bash', 'error-500-1600.png')
+    check_csp(page, 'decide-500')
+    ctx.close()
+
+    # 9. The request vanishes: no stale buttons; in flight: the 410 words for a moment.
+    post('/__dev/decide?reset=1')
+    ctx, page = decide_page(browser, 'vanish', allow=('410', 'Failed to load resource'))
+    post('/__dev/decide?vanish=d-edit')
+    page.wait_for_selector('#s-d-edit .dz', state='detached', timeout=4000)
+    assert page.locator('#s-d-edit [data-decide]').count() == 0
+    post('/__dev/decide?delay=1500')
+    page.locator('#s-d-odd [data-decide="allow"]').click()
+    page.wait_for_selector('#s-d-odd .dz-status.sent', timeout=2000)
+    post('/__dev/decide?vanish=d-odd')
+    page.wait_for_selector('#s-d-odd .dz-status.final', timeout=4000)
+    assert page.inner_text('#s-d-odd .dz-status') == 'Already answered at the terminal.'
+    assert page.locator('#s-d-odd [data-decide]').count() == 0
+    page.wait_for_selector('#s-d-odd .dz', state='detached', timeout=8000)
+    check_csp(page, 'vanish')
+    ctx.close()
+    post('/__dev/decide?reset=1')
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     post('/__dev/offline?on=0')
     with sync_playwright() as p:
         browser = p.chromium.launch()
+        if os.environ.get('ONLY') == '21':  # just the 2.1 decision checks
+            decide_checks(browser)
+            browser.close()
+            return finish()
         if os.environ.get('ONLY') == '14':  # just the 1.4 header checks
             host_checks_14(browser)
             browser.close()
@@ -681,6 +901,7 @@ def main():
         auth_checks(browser)
         term_checks(browser)
         host_checks_14(browser)
+        decide_checks(browser)
         browser.close()
     finish()
 
@@ -690,7 +911,7 @@ def finish():
     # 503 on /api/events while offline is expected to log a console error in Chromium.
     real = [x for x in problems if not ('[offline]' in x and ('503' in x or 'EventSource' in x or 'event-stream' in x or 'ERR_INCOMPLETE_CHUNKED_ENCODING' in x))]
     print(json.dumps({'shots': sorted(f.name for f in OUT.glob('*.png')), 'auth_shots': sorted(f.name for f in OUT_AUTH.glob('*.png')),
-                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'shots_14': sorted(f.name for f in OUT_14.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
+                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'shots_14': sorted(f.name for f in OUT_14.glob('*.png')), 'shots_21': sorted(f.name for f in OUT_21.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
     if real:
         sys.exit(1)
 
