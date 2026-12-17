@@ -53,142 +53,269 @@ change what happens on a host.
 
 # Increment 2.1: approve and answer on cards
 
-## 1. What Claude Code offers (from its hooks reference, read 16 December 2026)
+## 1. What Claude Code does (measured on pyra, 17 December 2026)
 
-- A `PermissionRequest` hook runs when Claude Code is about to ask for
-  permission. Its input has `session_id`, `cwd`, `permission_mode`,
-  `tool_name`, `tool_input` and, optionally, `permission_suggestions`: the
-  permission updates Claude Code itself proposes ("always allow …").
-  There is no `tool_use_id`.
-- It answers with
-  `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{…}}}`.
-  `decision.behavior` is `"allow"` or `"deny"`. With allow: `updatedInput`
-  (replaces the whole input) and `updatedPermissions` (entries such as
-  `{"type":"addRules","rules":[{"toolName","ruleContent"}],"behavior":"allow","destination":"session"}`;
-  destinations `session`, `localSettings`, `projectSettings`, `userSettings`).
-  With deny: `message` (told to Claude) and `interrupt`.
-  Exit codes are not read as a decision on this event.
-- `AskUserQuestion` is answered by allowing with `updatedInput` holding the
-  original `questions` plus an `answers` map (`{"<question text>":"<label>"}`).
-- Command hooks default to a 600 s time-out, set per hook with `timeout`.
+From its hooks reference and the spike in `docs/SPIKE-2.1.md` (Claude Code
+2.1.351, one run per case):
 
-**What the reference does not say, and the design depends on:**
+- A `PermissionRequest` hook's input has `session_id`, `cwd`,
+  `permission_mode`, `tool_name`, `tool_input`, optionally
+  `permission_suggestions`, and for a subagent's request `agent_id` and
+  `agent_type`. There is no `tool_use_id`.
+- **The terminal's dialog is on screen within about a second and stays up
+  while the hook is still running.** A waiting hook does not lock the
+  terminal.
+- **If the hook answers, the dialog closes by itself** and the session
+  carries on (allow), or Claude is told the reason (deny).
+- **If the person approves at the terminal, the hook is not told.** It keeps
+  running. If the person denies at the terminal, the hook gets SIGTERM.
+- **At its time-out the hook gets SIGTERM; the dialog stays and works.**
+- `AskUserQuestion` raises `PermissionRequest` too (`permission_suggestions`
+  is null). Allowing with `updatedInput` = the original input plus
+  `"answers":{"<question text>":"<option label>"}` answers it, and the
+  question stays visible at the terminal meanwhile. The `PreToolUse` route
+  hides the question while the hook runs, so it is not used.
+- `permission_suggestions` entries seen: `addRules` (for example
+  `Bash(curl …)`), `addDirectories`, and `setMode` (`acceptEdits`), all with
+  `"destination":"localSettings"`. Returning an `addRules` entry rewritten to
+  `"destination":"session"` allowed the identical request afterwards with no
+  dialog and wrote no settings file.
+- A plain `echo` never prompts. With `defaultMode: auto` (pyra's setting)
+  few requests prompt at all; those that do behave as above.
 
-- (a) Does the terminal's own dialog appear while a `PermissionRequest` hook
-  is still running, or only after the hook ends?
-- (b) If the dialog is showing and the person answers there, what happens to
-  the hook: is it killed, and how?
-- (c) If the hook answers while the dialog is showing, does the dialog go away?
-- (d) Does `PermissionRequest` fire for `AskUserQuestion`, and with what input?
-- (e) What happens when the hook times out?
-
-These are settled by a spike on pyra before anything else is built:
-`docs/SPIKE-2.1.md`. The design below assumes the good case, "the hook runs
-alongside the dialog and whoever answers first wins"; section 5 says what
-changes if the spike shows otherwise.
+Not yet tried, and part of the proof before merge (section 6): answering a
+question at the terminal while the hook waits; pressing Esc.
 
 ## 2. How a decision travels
 
 ```
-Claude Code ──PermissionRequest──▶ decide hook (on the host, waits)
-                                      │  long-poll, host token
+Claude Code ──PermissionRequest──▶ decide hook (on the host, waits beside the dialog)
+                                      │  HTTPS long-poll, the host's own token
                                       ▼
                                     hub ──▶ card on the screen ──▶ a person clicks
                                       │◀── decision (signed-in person)
 decide hook ◀── decision ─────────────┘
    │ checks it against the host's own rules, prints the hook answer
    ▼
-Claude Code carries on
+Claude Code closes its dialog and carries on
 ```
 
-- The existing reporting hook is unchanged: it still posts every event and
-  returns at once.
+- The existing reporting hook is unchanged: it posts every event and returns
+  at once.
 - A second command hook, **the decide hook** (`bridge_decide.py`), is
   registered on `PermissionRequest` only when the host opted in. It sends the
   request to the hub and waits. It prints a decision only when a person made
-  one. In every other case (hub unreachable, refused, time-out, anything
-  unexpected) it prints nothing and exits 0, which leaves the terminal dialog
-  in charge.
-- If the person answers at the terminal, the request is over. The hub must
-  learn that at once so the card clears (how depends on spike answer (b)).
+  one. In every other case (hub unreachable or refusing, request gone,
+  time-out, a signal, anything unexpected) it prints nothing and exits 0,
+  which leaves the terminal dialog in charge.
+- Because an approval at the terminal does not stop the hook, **the hub
+  tells the hook when the request is over**: the reporting hook's later
+  events for that session (section 4) end the pending request, and the
+  decide hook's next poll says so.
 
 ## 3. The host's side (hooks)
 
-- Opt-in at install: `install.sh install --decisions on` (and
-  `install.ps1 -Decisions on`). Default off. `--session-rules on` separately
-  allows "always for that session". Both are recorded in
-  `~/.config/bridge/hooks.json` (mode 600), which the decide hook reads on
-  every run, so switching off needs no reinstall. `status` shows both.
-- The decide hook enforces, whatever the hub says:
-  - `behavior` must be `allow` or `deny`.
-  - **No `updatedInput`**, except for `AskUserQuestion`, where the hook
-    builds it itself: its own `tool_input` plus `answers`. Each answer must be
-    one of that question's option labels, or free text of at most 2000
-    characters when the person chose to type one. The hub supplies only the
-    answers, never the questions.
-  - `updatedPermissions` only when `--session-rules on`, only entries equal
-    to one of this request's own `permission_suggestions` (same type, rules
-    and behaviour), only of type `addRules` with behaviour `allow`, and
-    always rewritten to `"destination":"session"`.
-  - `message` on deny: at most 1000 characters, control characters removed.
-  - Anything else in the hub's answer is dropped. A malformed answer is
-    treated as no decision.
-- The decide hook never logs tool input, answers or the token. Its log has
-  one line per request: time, tool name, outcome (`bridge-allowed`,
-  `bridge-denied`, `no-decision`, `refused: <why>`).
+### 3.1 Opting in
 
-## 4. The hub and the screen
+- `install.sh install … --decisions on --decide-url https://bridge.8ty20.net`
+  (and `install.ps1 … -Decisions on -DecideUrl …`). Default off.
+  `--session-rules on` separately allows "always for that session".
+- Recorded in `~/.config/bridge/hooks.json` (mode 600; on Windows
+  `%USERPROFILE%\.config\bridge\hooks.json`):
 
-- `POST /hooks/decide` (host token of its own, `X-Bridge-Host` must match):
-  body is the hook's input. The hub registers a **pending request** for that
-  session and holds the connection for up to 50 s, then answers
-  `{"wait":"<request id>"}`; the hook polls `GET /hooks/decide/<request id>`
-  the same way until a decision, or until it is killed or times out.
-  A request with no poll for 20 s is closed as `gone` (answered elsewhere or
-  the session died) and its card clears.
-- Pending requests live in memory only. They are never written to the
-  database; a hub restart forgets them, and the hook's next poll gets `404`,
-  which it treats as no decision.
-- Sessions gain `"request":{"id","tool","input_summary","suggestions":[…],"questions":[…],"can_always":bool,"since"}`
-  while one is pending, for a signed-in person only. `input_summary` is the
-  tool input as text, at most 4000 characters, exactly as received.
-- `POST /api/requests/<id>/decision` (a person's session, `X-Bridge-Action:
-  decide`, `Origin` equal to `PUBLIC_URL`): body
-  `{"behavior":"allow"|"deny","always":<index into suggestions>|null,"answers":{…}|null,"message":<string>|null}`.
-  One decision per request; a second is `409`. Refused `403` for host tokens
-  and when sign-in mode is off.
-- **Audit:** table `decision_log` (ts, username, host, session id, tool,
-  input summary truncated to 500 characters, behaviour, always-rule text or
-  null). `GET /api/decision-log?limit=<n>` for a person.
-- **Screen:** a card with a pending request shows the request text and
-  **Allow**, **Deny**, and, when the host allows it and Claude Code proposed
-  a rule, **Always allow `<rule>` for this session** with the rule spelled
-  out on the button. A question shows its options as buttons (and a text box
-  when the question allows a typed answer). Deny offers an optional reason.
-  After a click the card shows "sent" until the session moves on, and
-  "answered at the terminal" if it was answered there first. Keyboard: `A`
-  allow, `D` deny on the focused card, each asking for a second key press to
-  confirm.
-- Cards for hosts that have not opted in look as in Phase 1 (Terminal
-  button, no decision buttons).
+  ```json
+  { "decisions": true, "session_rules": true,
+    "decide_url": "https://bridge.8ty20.net", "decide_timeout_s": 43200 }
+  ```
 
-## 5. If the spike shows the dialog waits for the hook
+  The decide hook reads it on every run, so `"decisions": false` switches it
+  off with no reinstall. Unknown keys and wrong types make the file invalid,
+  and an invalid or missing file means off.
+- `decide_url` must be `https://`, or `http://` for `localhost` / `127.0.0.1`
+  only. Decisions never cross the network in the clear, unlike the reporting
+  hook's events.
+- The hook is registered with `"timeout": <decide_timeout_s>` (default 12
+  hours, range 60 to 86400) and matcher `""`. `status` reports whether
+  decisions and session rules are on, and `uninstall` removes the hook.
+- The host name, token file and Python are the reporting hook's.
 
-Then a hook that waits would stop the person answering at the terminal, which
-rule 3 forbids. In that case the decide hook waits only a short, per-host
-time (default 0 = off), and remote answering goes through the terminal
-instead: the card's buttons take the keys on that session's terminal and send
-the keystroke for the chosen answer, using what 1.3 built. This section is
-rewritten after the spike either way.
+### 3.2 What the decide hook does
+
+1. Reads its input. Not `PermissionRequest`, or decisions off, or no valid
+   config: exit 0, no output.
+2. `POST <decide_url>/hooks/decide` with the reporting hook's headers
+   (`Authorization: Bearer`, `X-Bridge-Host`, `X-Bridge-Label`) and body:
+
+   ```json
+   { "v": 1, "session_id": "…", "cwd": "…", "permission_mode": "default",
+     "agent_id": "…or null", "agent_type": "…or null",
+     "tool_name": "Bash", "tool_input": { … },
+     "suggestions": [ { "kind": "rule"|"directory", "text": "Bash(curl -s …)" } ],
+     "can_always": true }
+   ```
+
+   - `tool_input` is sent for display only. Any string in it longer than 8000
+     characters is cut to that length with `…[+N characters]` appended, and
+     the body is refused locally if it still exceeds 256 KB (then: no
+     decision).
+   - `suggestions` lists, in order, only the entries of this request's
+     `permission_suggestions` that the hook would be willing to apply
+     (3.3), as display text. `can_always` is `session_rules` from the config
+     and true only if that list is not empty.
+3. Polls: each answer is JSON with a `state`:
+   - `{"state":"pending","id":"<request id>"}`: call
+     `GET <decide_url>/hooks/decide/<id>` (same headers) and repeat. The hub
+     holds each call up to 50 s; the hook's own HTTP time-out is 65 s.
+   - `{"state":"decided","id":…,"decision":{…}}`: go to step 4.
+   - `{"state":"gone","id":…,"reason":…}` or `{"state":"off"}`: exit 0, no output.
+   - Any HTTP error, network error or malformed answer: for `POST`, exit 0 at
+     once; for a poll, retry after 2 s up to 3 times in a row, then exit 0.
+4. Validates the decision (3.3), prints the hook answer, exits 0.
+5. On SIGTERM, SIGINT or SIGHUP (a denial at the terminal, or the time-out):
+   tell the hub with `POST <decide_url>/hooks/decide/<id>/gone` (1 s
+   time-out, errors ignored), then exit 0 with no output.
+
+### 3.3 The host's rules for a decision
+
+The hub's `decision` is
+`{"behavior":"allow"|"deny","always":<index>|null,"answers":{…}|null,"message":<string>|null}`.
+Whatever the hub sends, the hook only ever prints one of:
+
+- **Deny:** `{"behavior":"deny","message":…}`. The message is at most 1000
+  characters with control characters removed; absent or empty becomes
+  "Denied from the Bridge."
+- **Allow:** `{"behavior":"allow"}`.
+- **Allow, always for this session:** only when `session_rules` is on and
+  `always` is a valid index into the `suggestions` list the hook itself sent.
+  The hook then adds `updatedPermissions` with exactly that one entry of its
+  **own input's** `permission_suggestions`, with `"destination":"session"`.
+  Only two kinds of entry are ever eligible: `addRules` with behaviour
+  `allow`, and `addDirectories`. `setMode`, `replaceRules`, `removeRules`,
+  `removeDirectories`, and any `deny` or `ask` rule are never eligible.
+  An `always` the hook cannot honour makes the whole decision invalid.
+- **An answer to `AskUserQuestion`:** only when `tool_name` is
+  `AskUserQuestion`. `answers` must have exactly one entry per question,
+  keyed by the question text. Each value is one option's label; or, for a
+  `multiSelect` question, several labels joined with `", "`; or free text of
+  at most 2000 characters, control characters removed (the person typed an
+  answer of their own). The hook prints allow with `updatedInput` = its
+  **own** `tool_input` plus `answers`. For any other tool `answers` must be
+  null, and an `AskUserQuestion` allow without valid `answers` is invalid.
+- `updatedInput` is never printed for any other tool. `interrupt` is never
+  printed.
+- An invalid decision is treated as no decision: no output, and the reason
+  goes to the log.
+
+The decide hook logs one line per request to `decide.log` beside the script
+(time, tool name, outcome: `bridge-allowed`, `bridge-allowed-always`,
+`bridge-answered`, `bridge-denied`, `gone: <reason>`, `no-decision: <why>`,
+`refused: <why>`). It never logs tool input, answers, messages or the token.
+
+## 4. The hub
+
+All of this exists only in sign-in mode. Otherwise `/hooks/decide` answers
+`{"state":"off"}` and the decision API is `403`.
+
+- `POST /hooks/decide` and `GET /hooks/decide/<id>`: a host token of its own
+  (the shared token is refused) with a matching `X-Bridge-Host`. Served on
+  any host name. Body at most 256 KB, validated field by field; `v` must be 1.
+  The first call creates a **pending request** `{id, host, session_id,
+  agent_id, tool_name, tool_input, suggestions, can_always, since}` and holds
+  the connection up to 50 s. A `GET` for an id that belongs to another host
+  is `404`.
+- **One pending request per (host, session, agent).** A new one for the same
+  three ends the old one (`gone: superseded`).
+- **A pending request ends as `gone`** when: the reporting hook delivers a
+  later event for that session and agent that shows it is over
+  (`PostToolUse` or `PostToolUseFailure` for the same tool,
+  `PermissionDenied`, `Stop`, `SubagentStop` for that agent,
+  `UserPromptSubmit`, `SessionEnd`), reason `answered_elsewhere` or
+  `session_ended`; the hook says so (`…/gone`), reason `answered_elsewhere`;
+  no poll arrives for 20 s, reason `hook_gone`; or the hub shuts down.
+- **A decision** is stored on the request and handed to the next poll (or
+  the one being held). Once handed over the request is `delivered` and is
+  dropped when the session's next event arrives, or after 30 s.
+  A decision made for a request that ended before it could be handed over is
+  not delivered; the person is told (section 5) and the audit row says
+  `not_delivered`.
+- Pending requests live in memory only: never in the database, and a hub
+  restart forgets them (the hook's next poll gets `404` and gives up).
+- **Sessions gain `"request"`** while one is pending, **for a signed-in
+  person only** (never in what a host token reads, including the event
+  stream that agent-shell follows):
+
+  ```json
+  { "id": "…", "tool": "Bash", "agent": {"id":"…","type":"…"} | null,
+    "input": { … as received … }, "suggestions": [ {"index":0,"kind":"rule","text":"Bash(curl -s …)"} ],
+    "can_always": true, "questions": [ … for AskUserQuestion … ] | null,
+    "state": "pending" | "delivered", "since": "…" }
+  ```
+
+- `POST /api/requests/<id>/decision`: a person's session cookie,
+  `X-Bridge-Action: decide`, and `Origin` equal to `PUBLIC_URL`. Body is the
+  decision object of 3.3. The hub checks its shape (behaviour; `always` an
+  index the hook offered and `can_always` true; `answers` only for
+  `AskUserQuestion`, one per question; `message` only with deny, at most 1000
+  characters). `200 {"ok":true,"state":"delivered"|"waiting"}`; `404`
+  unknown; `409 {"error":"already_decided"}`; `410 {"error":"gone","reason":…}`
+  when it ended first; `403` for host tokens and when sign-in mode is off.
+- **Audit:** table `decision_log` (ts, username, host, session id, agent id,
+  tool, input summary of at most 500 characters, behaviour, always-rule text
+  or null, outcome `delivered`|`not_delivered`). For `AskUserQuestion` the
+  summary is the question texts, and the answers are **not** stored.
+  `GET /api/decision-log?limit=<n>` for a person. One log line per decision,
+  with the same fields except the input summary.
+- Limits: 4 pending requests per session, 64 per host; beyond that the
+  oldest ends as `gone: superseded`.
+
+## 5. The screen
+
+- A card whose session has a `request` shows it in place of the plain
+  "needs permission" text:
+  - the tool and what it wants to do (for `Bash`: the command in full, in
+    mono, scrollable, never clipped silently; for file tools: the path and a
+    short preview; otherwise the input as indented JSON), and "from a
+    subagent (`<type>`)" when `agent` is set;
+  - **Allow** and **Deny**;
+  - for each suggestion when `can_always`: **Always allow `<text>` for this
+    session**, the rule or folder spelled out on the button;
+  - Deny opens a one-line optional reason, then **Send denial**.
+- A question (`questions` set) shows each question with its options as
+  buttons (one click answers a single question with single choice; several
+  questions or `multiSelect` use selection plus **Send answers**), and
+  always a "type an answer" field per question.
+- After a click the buttons are replaced by "Sent to `<host>`…" until the
+  session moves on. `410` shows "Already answered at the terminal." `409`
+  shows "Already decided." Any other failure shows the error and restores
+  the buttons.
+- The **Terminal** button stays on the card. Cards for sessions with no
+  `request` (host not opted in, or the hook is not waiting) look as in
+  Phase 1.
+- Keyboard on the focused card: `A` then `A` allows, `D` then `D` denies
+  (a single key press never decides). Nothing else decides from the
+  keyboard.
+- The amber "needs you" language is unchanged. The decision buttons must be
+  unmistakable and hard to hit by accident: Allow is not the default-focused
+  control when a card gains focus.
 
 ## 6. Delivery for 2.1
 
-- The spike report (`docs/SPIKE-2.1.md`, "Results") decides section 5.
-- Bridge repo, one pull request: hooks (decide hook, installer flags, tests
-  against a fake hub), hub (pending requests, decision API, audit; tests),
-  screen (cards; tests and screenshots).
-- **Before merge**, on pyra: the decide hook installed from the branch with
-  the hub from the pull request's image run locally, and the by-hand checks
-  in the pull request passed against real Claude Code: allow, deny with a
-  reason, always-for-session, a question answered, answered at the terminal
-  first, hub stopped mid-request.
+Two pull requests, because only one of them can be proven off-host:
+
+1. **Hub and screen** (`hub/`): inert until a host opts in. Tests with a
+   fake decide hook and a fake browser; the screen against the mock hub with
+   screenshots. Merged and deployed first.
+2. **Hooks** (`hooks/`): the decide hook, installer flags, tests against a
+   fake hub. **Not merged until proven on pyra** from the branch, against the
+   live hub, with real Claude Code:
+   - allow from the card; deny with a reason (Claude quotes it);
+   - always-for-session with an `addRules` suggestion: the identical request
+     then runs with no dialog and no card, and no `settings*.json` changed;
+   - a question answered from the card; a question answered **at the
+     terminal** while the card is up (the card clears);
+   - approved at the terminal first (the card clears within a few seconds,
+     and the decide hook exits); denied at the terminal first; **Esc**;
+   - the hub stopped mid-request (the dialog still works; the hook exits);
+   - `"decisions": false` in `hooks.json` (no card buttons, nothing waits);
+   - a subagent's request.
+   The brief for that proof is written with the hooks pull request.
