@@ -37,6 +37,10 @@ src/
   transcript.ts   1.3: transcript items, merge and paging rules, error words (pure, tested)
   drawerkeys.ts   1.3: keyboard rules for cards and drawer (pure, tested)
   RequestCard.tsx 2.1: a pending request on a card: what it wants, Allow / Deny / Always, questions
+  Ask.tsx         2.2: a question an agent waits on: options, a text box, Send answer
+  Reports.tsx     2.2: kind glyphs, the report line on cards, the reports panel, the report drawer
+  useReports.ts   2.2: the reports list: first page, Load older, live arrivals, reads
+  reports.ts      2.2: report and ask parsing, merging, counts, answer body, Ctrl+Enter (pure, tested)
   decide.ts       2.1: request parsing, exact display of untrusted text, decision body, answers map, A A / D D (pure, tested)
   hub.ts          GET /api/registry, /api/timeline, SSE /api/events, reconnect
   layout.ts       pure map geometry: mapLayout(projectCount), nodeLayout, tetherPath
@@ -47,6 +51,7 @@ src/
 dev/              not bundled
   fixtures.mjs    scenarios shaped exactly as the API
   mock-hub.mjs    fake hub (stdlib + `ws` for the pretend terminal)
+  ask-fixtures.mjs  2.2: questions and a day of reports for scenario "rich" (signed in)
   decide-fixtures.mjs  2.1: scenario "decide", one blocking session per kind of request
   term-fixtures.mjs  1.3: which sessions have terminals/transcripts, canned transcript, terminal screen
   shoot.py        headless Chromium screenshots + console/CSP check
@@ -78,6 +83,12 @@ Decisions (PHASE2.md 5): `/?scenario=decide&auth=signedin`. Switches: `curl -X P
 `?vanish=<session id>` (the request ends; `&moveon=1` also sets the session working),
 `?reset=1`. `GET /__dev/decisions` lists every decision POST. Screenshots go to
 `/tmp/bridge-ui-shots-21/`; `ONLY=21` runs just those checks.
+
+Questions and reports (PHASE2.md 10): `/?scenario=rich&auth=signedin`. Switches:
+`curl -X POST 'localhost:8790/__dev/asks?answer=409'` (or `410`, `500`, `ok`), `?vanish=<session id>`,
+`?reset=1`; `POST /__dev/report?sid=<id>&kind=review&title=…` pushes a report live.
+`GET /__dev/answers` and `GET /__dev/reads` list what the browser sent. Screenshots go to
+`/tmp/bridge-ui-shots-22/`; `ONLY=22` runs just those checks.
 
 `shoot.py` exits non-zero on any console error, page error, external request
 or CSP violation.

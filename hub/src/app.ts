@@ -35,6 +35,8 @@ import {
 } from './state';
 import { Live, LiveTimings, Person } from './live';
 import { Decisions, DecideTimings, parseHookRequest, DECIDE_BODY_MAX, DECISION_BODY_MAX } from './decide';
+import { AgentTools, ToolTimings, parseReport, parseAsk, reportItem, KINDS, TOOL_BODY_MAX, ANSWER_BODY_MAX } from './tools';
+import { isBlocking, isStale, toApi } from './state';
 
 export interface AppOptions {
   port: number;
@@ -69,6 +71,8 @@ export interface AppOptions {
   liveTimings?: Partial<LiveTimings>;
   /** Tests: the 2.1 long-poll and request time-outs (PHASE2.md section 4). */
   decideTimings?: Partial<DecideTimings>;
+  /** Tests: the 2.2 long-poll and question time-outs (PHASE2.md section 9). */
+  toolTimings?: Partial<ToolTimings>;
 }
 
 export interface RunningApp {
@@ -78,6 +82,8 @@ export interface RunningApp {
   live: Live;
   /** 2.1: pending tool requests (read by tests). */
   decisions: Decisions;
+  /** 2.2: questions and reports (read by tests). */
+  tools: AgentTools;
 }
 
 const BODY_LIMIT = 1024 * 1024;
@@ -97,6 +103,11 @@ const TRANSCRIPT_DEFAULT = 100;
 const TRANSCRIPT_MAX = 200;
 const DECISION_RE = /^\/api\/requests\/([^/]{1,100})\/decision$/;
 const DECIDE_RE = /^\/hooks\/decide(?:\/([A-Za-z0-9_-]{1,64})(\/gone)?)?$/;
+const ASK_HOOK_RE = /^\/hooks\/ask(?:\/([A-Za-z0-9-]{1,64})(\/gone)?)?$/;
+const ANSWER_RE = /^\/api\/asks\/([^/]{1,100})\/answer$/;
+const READ_RE = /^\/api\/reports\/([^/]{1,100})\/read$/;
+const REPORTS_DEFAULT = 50;
+const REPORTS_MAX = 200;
 const TERMINAL_LOG_DEFAULT = 50;
 const TERMINAL_LOG_MAX = 500;
 
@@ -304,11 +315,24 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const base = !live.everConnected
       ? list.map((s) => ({ ...s, ...projectFields(reg, s) }))
       : list.map((s) => ({ ...s, ...projectFields(reg, s), ...live.sessionLinks(s) }));
+    // 2.2: a session needing you (a pending question, or an unread blocked report) carries the
+    // text-free `needs_you: true` for every reader. A host token (agent-shell counts by status) also
+    // sees its status as `needs_input`; the stored hook status, and `detail`, are untouched.
+    const needs = (s: ApiSession) => tools.anyNeeds && tools.needsYou(s.id, s.host);
+    if (!person) {
+      if (!tools.anyNeeds) return base;
+      return base.map((s) => (needs(s) ? { ...s, status: 'needs_input' as const, needs_you: true } : s));
+    }
     // 2.1: `request` only while one is shown, and only ever for a signed-in person (never a host token).
-    if (!person || !decisions.any) return base;
+    // 2.2: likewise `ask` (a pending question) and `report` (the latest report).
+    if (!decisions.any && !tools.anyFields && !tools.anyNeeds) return base;
     return base.map((s) => {
-      const request = decisions.requestFor(s.id, s.host);
-      return request ? { ...s, request } : s;
+      const request = decisions.any ? decisions.requestFor(s.id, s.host) : undefined;
+      const f = tools.anyFields ? tools.fieldsFor(s.id, s.host) : {};
+      const n = needs(s);
+      return n || request || f.ask || f.report
+        ? { ...s, ...(n ? { needs_you: true } : {}), ...(request ? { request } : {}), ...(f.ask ? { ask: f.ask } : {}), ...(f.report ? { report: f.report } : {}) }
+        : s;
     });
   }
 
@@ -359,6 +383,68 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   // ---- 2.1: pending tool requests (PHASE2.md section 4) ----------------------------
   const decisions = new Decisions({ store, log, now, changed: () => scheduleBroadcast(), timings: opts.decideTimings });
 
+  // ---- 2.2: the agents' ask and report tools (PHASE2.md section 9) -------------------
+  const tools = new AgentTools({
+    store,
+    log,
+    now,
+    changed: () => scheduleBroadcast(),
+    // Persons only: the text of a report never goes to a host-token stream.
+    reported: (ev) => {
+      const data = JSON.stringify(ev);
+      for (const c of clients) if (streamOwner.has(c)) c.write(`event: report\ndata: ${data}\n\n`);
+    },
+    timings: opts.toolTimings,
+  });
+
+  /**
+   * 2.2: "needing you": blocked by its hook status, or a pending question, or an unread blocked
+   * report. The same for every reader (only the count and the order; the text is for persons).
+   */
+  function needing(s: ApiSession): boolean {
+    return isBlocking(s) || (tools.anyNeeds && tools.needsYou(s.id, s.host));
+  }
+
+  /** A pending question no session shows (no session id, or no session of its host with that id yet). */
+  function orphanQuestions(): number {
+    const t = now();
+    return tools.orphans((host, sid) => {
+      const s = sessions.get(sid);
+      return !!s && !isDropped(s, t) && s.host.toLowerCase() === host;
+    });
+  }
+
+  function counts(list: ApiSession[]): { blocking: number; yourTurn: number; working: number } {
+    if (!tools.anyNeeds) return countSessions(list);
+    // Questions nobody could see on a card still count: "wait for my answer" must not wait unseen.
+    const c = { blocking: orphanQuestions(), yourTurn: 0, working: 0 };
+    for (const s of list) {
+      const n = tools.needsYou(s.id, s.host);
+      if (s.stale && !n) continue;
+      if (isBlocking(s) || n) c.blocking++;
+      else if (s.status === 'done') c.yourTurn++;
+      else if (s.status === 'working') c.working++;
+    }
+    return c;
+  }
+
+  function waitingList(): ApiSession[] {
+    const t = now();
+    const base = waitingSessions(sessions.values(), t);
+    if (!tools.anyNeeds) return base;
+    const have = new Set(base.map((s) => s.id));
+    for (const s of sessions.values()) {
+      if (have.has(s.id) || isDropped(s, t) || !tools.needsYou(s.id, s.host)) continue;
+      base.push(toApi(s, t));
+    }
+    return base.sort((a, b) => {
+      const ba = needing(a) ? 0 : 1;
+      const bb = needing(b) ? 0 : 1;
+      if (ba !== bb) return ba - bb;
+      return Date.parse(a.status_since) - Date.parse(b.status_since);
+    });
+  }
+
   const clients = new Set<http.ServerResponse>();
   /** Event streams opened with a person's session: the session hash, so logout and expiry can close them. */
   const streamOwner = new Map<http.ServerResponse, string>();
@@ -370,19 +456,22 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     for (const [id, s] of sessions) if (isDropped(s, t)) sessions.delete(id);
     store.prune(t);
     if (mode !== 'off') authSessions.prune();
+    // 2.2: reports and questions older than 30 days.
+    store.pruneAsksReports(t);
+    tools.reload();
   }
   dropAndPrune();
 
   function statePayload(person = false): string {
     const list = visibleSessions(sessions.values(), now());
-    const c = countSessions(list);
+    const c = counts(list);
     return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: decorate(list, person), hosts: hostList() });
   }
 
   /** 2.1: a person's streams get `request`; host-token streams (agent-shell's tray) never do. */
   function payloads(): { person: string; other: string; key: string } {
     const other = statePayload(false);
-    const person = decisions.any ? statePayload(true) : other;
+    const person = decisions.any || tools.anyFields ? statePayload(true) : other;
     return { person, other, key: person === other ? other : person + '\u0000' + other };
   }
 
@@ -561,6 +650,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         store.saveSession(next);
         store.saveEvent(ts, id, host, name, raw);
         decisions.onEvent(host, id, name, typeof obj.agent_id === 'string' ? obj.agent_id.slice(0, 100) : '', typeof obj.tool_name === 'string' ? obj.tool_name : '');
+        tools.onEvent(host, id, name, obj);
         recordTransition(eventTransition(prev, next, ts));
         seen(host, ts, 'event', tokenKind);
         line = `${ts} ${logSafe(host)} ${logSafe(next.label || next.project || id.slice(0, 8))} ${logSafe(name)} -> ${next.status}`;
@@ -724,8 +814,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return true;
     }
     if (p === '/api/waiting') {
-      const list = waitingSessions(sessions.values(), now());
-      const c = countSessions(list);
+      const list = waitingList();
+      const c = counts(list);
       json(res, 200, { blocking: c.blocking, yourTurn: c.yourTurn, sessions: decorate(list, person) });
       return true;
     }
@@ -772,9 +862,10 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
 
     if (p === '/hooks/claude') return handleIntake(req, res);
     if (p === '/hooks/decide' || p.startsWith('/hooks/decide/')) return handleDecideHook(req, res, p);
+    if (p === '/hooks/report' || p === '/hooks/ask' || p.startsWith('/hooks/ask/')) return handleToolHook(req, res, p);
     if (mode !== 'off') return signinHandler(req, res, url, p);
     // 2.1: decisions exist only in sign-in mode.
-    if (DECISION_RE.test(p)) {
+    if (DECISION_RE.test(p) || ANSWER_RE.test(p) || READ_RE.test(p) || p === '/api/reports/read-all' || p === '/api/reports' || p === '/api/asks') {
       req.resume();
       return json(res, 403, SIGN_IN_REQUIRED);
     }
@@ -865,6 +956,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const w = who(req);
     const decm = DECISION_RE.exec(p);
     if (decm) return handleDecision(req, res, w, decm[1]);
+    // 2.2: a person's actions on questions and reports.
+    const am = ANSWER_RE.exec(p);
+    if (am) return personAction(req, res, w, 'answer', ANSWER_BODY_MAX, (raw, user) => tools.answerAsk(am[1], raw, user));
+    const rm = READ_RE.exec(p);
+    if (rm && rm[1] !== 'read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.read(rm[1], user));
+    if (p === '/api/reports/read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.readAll(user));
     const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
     if (dm) {
       req.resume();
@@ -894,9 +991,11 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       if (apiRead(req, res, url, p, w.kind === 'person')) return;
       // 1.3, person only.
       const tm = TRANSCRIPT_RE.exec(p);
-      if (tm || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log') {
+      if (tm || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || p === '/api/reports' || p === '/api/asks') {
         if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
         if (p === '/api/decision-log') return handleDecisionLog(res, url);
+        if (p === '/api/reports') return handleReports(res, url);
+        if (p === '/api/asks') return json(res, 200, { asks: tools.pendingList(), undelivered: tools.lostList() });
         if (p === '/api/inventory') return json(res, 200, live.inventory());
         if (p === '/api/terminal-log') return handleTerminalLog(res, url);
         return handleTranscript(req, res, url, tm![1], w.row.username || w.row.sub);
@@ -997,6 +1096,133 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
    * `POST /hooks/decide/<id>/gone`. A host token of its own with a matching X-Bridge-Host;
    * a request id is seen only by the host that made it. Served on any host name.
    */
+  /**
+   * The machine side of Phase 2 endpoints: a host token of its own (the shared token is refused)
+   * with a matching X-Bridge-Host. Answers and returns null when refused.
+   */
+  function hookHost(req: http.IncomingMessage, res: http.ServerResponse): string | null {
+    const tok = bearer(req);
+    const own = hostTokens ? hostTokens.match(tok) : null;
+    if (!own) {
+      req.resume();
+      if (opts.token && tok && safeEqual(tok, opts.token)) json(res, 403, { error: 'host token required' });
+      else json(res, 401, { error: 'unauthorized' });
+      return null;
+    }
+    if (clean(req.headers['x-bridge-host'], 64).toLowerCase() !== own) {
+      req.resume();
+      json(res, 403, { error: 'host mismatch' });
+      return null;
+    }
+    return own;
+  }
+
+  /**
+   * 2.2 (PHASE2.md section 9): `POST /hooks/report`, `POST /hooks/ask`, `GET /hooks/ask/<id>`,
+   * `POST /hooks/ask/<id>/gone`. As /hooks/decide: own host token, ids seen only by their host,
+   * `{"state":"off"}` outside sign-in mode, body at most 64 KB while reading.
+   */
+  function handleToolHook(req: http.IncomingMessage, res: http.ServerResponse, p: string): void {
+    const notFound = () => {
+      req.resume();
+      json(res, 404, { error: 'not_found' });
+    };
+    const own = hookHost(req, res);
+    if (!own) return;
+    const m = p === '/hooks/report' ? null : ASK_HOOK_RE.exec(p);
+    if (p !== '/hooks/report' && !m) return notFound();
+    const id = m?.[1];
+    const gone = m?.[2];
+    const wantMethod = id && !gone ? 'GET' : 'POST';
+    if (req.method !== wantMethod) {
+      req.resume();
+      return empty(res, 405, { Allow: wantMethod });
+    }
+    if (mode !== 'on' || !cfg) {
+      req.resume();
+      return json(res, 200, { state: 'off' });
+    }
+    if (id && !gone) return tools.poll(own, id, res, notFound);
+    if (id && gone) {
+      req.resume();
+      return tools.gone(own, id, res, notFound);
+    }
+    readBody(req, res, TOOL_BODY_MAX).then((buf) => {
+      if (!buf) return;
+      const raw = buf.toString('utf8');
+      if (p === '/hooks/report') {
+        const b = parseReport(raw);
+        if (!b) return json(res, 400, { error: 'bad_request' });
+        const r = tools.report(own, b);
+        return json(res, r.status, r.body);
+      }
+      const b = parseAsk(raw);
+      if (!b) return json(res, 400, { error: 'bad_request' });
+      tools.ask(own, b, res, notFound);
+    });
+  }
+
+  /** A person's POST action on 2.2 data: session cookie, `X-Bridge-Action: <action>`, Origin exactly PUBLIC_URL (missing refused). */
+  function personAction(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    w: Who,
+    action: string,
+    max: number,
+    run: (raw: string, username: string) => { status: number; body: unknown },
+  ): void {
+    if (req.method !== 'POST') {
+      req.resume();
+      return empty(res, 405, { Allow: 'POST' });
+    }
+    if (!w) {
+      req.resume();
+      return json(res, 401, UNAUTHORIZED);
+    }
+    if (w.kind !== 'person') {
+      req.resume();
+      return json(res, 403, { error: 'host tokens may not do this' });
+    }
+    if (clean(req.headers[ACTION_HEADER], 40) !== action) {
+      req.resume();
+      return json(res, 403, { error: `missing X-Bridge-Action: ${action}` });
+    }
+    if (req.headers.origin !== cfg!.publicUrl) {
+      req.resume();
+      return json(res, 403, { error: 'bad origin' });
+    }
+    const username = w.row.username || w.row.sub;
+    readBody(req, res, max).then((buf) => {
+      if (!buf) return;
+      const r = run(buf.toString('utf8'), username);
+      json(res, r.status, r.body);
+    });
+  }
+
+  /** `GET /api/reports?limit=&before=<id>&session_id=&kind=`: newest first, full text (a person only). */
+  function handleReports(res: http.ServerResponse, url: URL): void {
+    const one = (k: string): string | undefined | null => {
+      const all = url.searchParams.getAll(k);
+      if (all.length === 0) return undefined;
+      return all.length > 1 ? null : all[0];
+    };
+    const limit = intParam(url, 'limit');
+    const before = one('before');
+    const sessionId = one('session_id');
+    const kind = one('kind');
+    if (limit === null || before === null || sessionId === null || kind === null) return empty(res, 400);
+    if (limit !== undefined && (limit < 1 || limit > REPORTS_MAX)) return empty(res, 400);
+    if (kind !== undefined && !(KINDS as readonly string[]).includes(kind)) return empty(res, 400);
+    let beforeSeq: number | undefined;
+    if (before !== undefined) {
+      const r = store.getReport(before);
+      if (!r) return empty(res, 400);
+      beforeSeq = r.seq;
+    }
+    const rows = store.listReports({ limit: limit ?? REPORTS_DEFAULT, beforeSeq, sessionId, kind });
+    return json(res, 200, { items: rows.map(reportItem) });
+  }
+
   function handleDecideHook(req: http.IncomingMessage, res: http.ServerResponse, p: string): void {
     const m = DECIDE_RE.exec(p);
     const notFound = () => {
@@ -1198,6 +1424,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     clients.clear();
     streamOwner.clear();
     decisions.close();
+    tools.close();
     await live.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -1220,7 +1447,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
       // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
       oidc?.start();
-      resolve({ port, close, live, decisions });
+      resolve({ port, close, live, decisions, tools });
     });
   });
 }

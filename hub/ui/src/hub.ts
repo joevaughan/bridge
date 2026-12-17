@@ -6,6 +6,7 @@ import type { HostAgent, HostSeen, Registry, Session, StateEvent, TimelineItem }
 import { mergeTimeline } from './model';
 import { fetchMe, unauthorized } from './auth';
 import { parseRequest } from './decide';
+import { parseAsk, parseReportEvent, parseSessionReport, type Report } from './reports';
 
 export interface HubState {
   /** A state event has arrived at least once. */
@@ -26,6 +27,11 @@ export interface HubState {
    * (an older hub, or no agent ever connected): the screen then says nothing about agents.
    */
   hostAgents: Record<string, HostAgent> | null;
+  /** The hub's own counts from the last state event (2.2: they include questions and blocked reports). */
+  counts: { blocking: number; yourTurn: number; working: number } | null;
+  /** The latest `report` event (2.2) and a counter that changes with each one. */
+  liveReport: Report | null;
+  liveSeq: number;
   /** The hub answered 401 and sign-in is not in use: the page needs ?token= once (older hubs). */
   authNeeded: boolean;
 }
@@ -41,6 +47,9 @@ const INITIAL: HubState = {
   timeline: [],
   hostTokens: {},
   hostAgents: null,
+  counts: null,
+  liveReport: null,
+  liveSeq: 0,
   authNeeded: false,
 };
 
@@ -78,6 +87,9 @@ function normalise(s: Session): Session {
     stale: !!s.stale,
     terminal: asTerminal(s.terminal),
     request: parseRequest(s.request),
+    ask: parseAsk(s.ask),
+    report: parseSessionReport(s.report),
+    needs_you: typeof s.needs_you === 'boolean' ? s.needs_you : undefined,
     transcript: s.transcript === true,
   };
 }
@@ -86,6 +98,14 @@ function asTerminal(v: unknown): Session['terminal'] {
   if (!v || typeof v !== 'object') return null;
   const o = v as Record<string, unknown>;
   return typeof o.host === 'string' && o.host && typeof o.tmux === 'string' && o.tmux ? { host: o.host, tmux: o.tmux } : null;
+}
+
+function countsOf(d: StateEvent): HubState['counts'] {
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+  const b = n(d.blocking);
+  const t = n(d.yourTurn);
+  const w = n(d.working);
+  return b === null || t === null || w === null ? null : { blocking: b, yourTurn: t, working: w };
 }
 
 export function asAgent(v: unknown): HostAgent | null {
@@ -219,6 +239,7 @@ export function useHub(): HubState {
         patch((s) => ({
           sessions: data.sessions.filter((x) => x && typeof x.id === 'string').map(normalise),
           hosts: isArr<HostSeen>(data.hosts) ? data.hosts : s.hosts,
+          counts: countsOf(data),
           got: true,
           connected: true,
           authNeeded: false,
@@ -234,6 +255,16 @@ export function useHub(): HubState {
         }
       });
       es.addEventListener('registry', () => void loadRegistry());
+      // 2.2: a report arrives (persons only). Title only; the panel fetches the full text.
+      es.addEventListener('report', (ev) => {
+        let r: Report | null = null;
+        try {
+          r = parseReportEvent(JSON.parse((ev as MessageEvent<string>).data));
+        } catch {
+          r = null;
+        }
+        if (r) patch((s) => ({ liveReport: r, liveSeq: s.liveSeq + 1 }));
+      });
       es.addEventListener('error', () => {
         onDown();
         if (es && es.readyState === EventSource.CLOSED) {

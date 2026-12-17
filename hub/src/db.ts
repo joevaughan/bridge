@@ -39,6 +39,59 @@ export interface DecisionLogRow {
   outcome: 'delivered' | 'not_delivered';
 }
 
+/** 2.2 (PHASE2.md section 9): what an agent reported. Text is stored (decided), never logged. */
+export interface ReportRow {
+  seq: number;
+  id: string;
+  host: string;
+  session_id: string | null;
+  label: string;
+  cwd: string;
+  tool_use_id: string | null;
+  agent_id: string | null;
+  agent_type: string | null;
+  kind: 'done' | 'review' | 'blocked' | 'progress';
+  title: string;
+  summary: string;
+  /** JSON array of {path, what}. */
+  artifacts: string;
+  next: string | null;
+  created_at: string;
+  read_at: string | null;
+  read_by: string | null;
+  /** A blocked report no longer keeps its session in "needing you" (a new prompt arrived). */
+  cleared: number;
+}
+
+/** 2.2: a question an agent asked. */
+export interface AskRow {
+  id: string;
+  host: string;
+  session_id: string | null;
+  label: string;
+  cwd: string;
+  tool_use_id: string | null;
+  agent_id: string | null;
+  agent_type: string | null;
+  question: string;
+  context: string;
+  /** JSON array of {label, description}, or null. */
+  options: string | null;
+  state: 'pending' | 'answered' | 'gone';
+  reason: string | null;
+  created_at: string;
+  ended_at: string | null;
+  answer_text: string | null;
+  answer_option: number | null;
+  answered_by: string | null;
+  answered_at: string | null;
+  delivered: number;
+  delivered_at: string | null;
+}
+
+/** Reports and questions are kept 30 days (PHASE2.md 2.2 decisions). */
+export const ASK_REPORT_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
+
 /** Terminal (and decision) audit rows are kept longer than events. */
 export const TERMINAL_LOG_RETAIN_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -130,6 +183,25 @@ export class Store {
         always_rule TEXT, outcome TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS decision_log_ts ON decision_log (ts);
+      CREATE TABLE IF NOT EXISTS reports (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE, host TEXT NOT NULL, session_id TEXT, label TEXT NOT NULL, cwd TEXT NOT NULL,
+        tool_use_id TEXT, agent_id TEXT, agent_type TEXT,
+        kind TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, artifacts TEXT NOT NULL, next TEXT,
+        created_at TEXT NOT NULL, read_at TEXT, read_by TEXT, cleared INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS reports_session ON reports (host, session_id, seq);
+      CREATE INDEX IF NOT EXISTS reports_created ON reports (created_at);
+      CREATE TABLE IF NOT EXISTS asks (
+        id TEXT PRIMARY KEY, host TEXT NOT NULL, session_id TEXT, label TEXT NOT NULL, cwd TEXT NOT NULL,
+        tool_use_id TEXT, agent_id TEXT, agent_type TEXT,
+        question TEXT NOT NULL, context TEXT NOT NULL, options TEXT,
+        state TEXT NOT NULL, reason TEXT, created_at TEXT NOT NULL, ended_at TEXT,
+        answer_text TEXT, answer_option INTEGER, answered_by TEXT, answered_at TEXT,
+        delivered INTEGER NOT NULL DEFAULT 0, delivered_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS asks_state ON asks (state);
+      CREATE INDEX IF NOT EXISTS asks_created ON asks (created_at);
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
@@ -240,6 +312,146 @@ export class Store {
     return this.db
       .prepare('SELECT ts, username, host, session_id, agent_id, tool, summary, behavior, always_rule, outcome FROM decision_log ORDER BY id DESC LIMIT ?')
       .all(limit) as unknown as DecisionLogRow[];
+  }
+
+  // ---- 2.2: reports ----
+
+  addReport(r: Omit<ReportRow, 'seq' | 'read_at' | 'read_by' | 'cleared'>): void {
+    this.db
+      .prepare(
+        'INSERT INTO reports (id, host, session_id, label, cwd, tool_use_id, agent_id, agent_type, kind, title, summary, artifacts, next, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(r.id, r.host, r.session_id, r.label, r.cwd, r.tool_use_id, r.agent_id, r.agent_type, r.kind, r.title, r.summary, r.artifacts, r.next, r.created_at);
+  }
+
+  getReport(id: string): ReportRow | null {
+    return (this.db.prepare('SELECT * FROM reports WHERE id = ?').get(id) as unknown as ReportRow | undefined) ?? null;
+  }
+
+  /** Newest first. `beforeSeq` exclusive. */
+  listReports(o: { limit: number; beforeSeq?: number; sessionId?: string; kind?: string }): ReportRow[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (o.beforeSeq !== undefined) {
+      where.push('seq < ?');
+      args.push(o.beforeSeq);
+    }
+    if (o.sessionId !== undefined) {
+      where.push('session_id = ?');
+      args.push(o.sessionId);
+    }
+    if (o.kind !== undefined) {
+      where.push('kind = ?');
+      args.push(o.kind);
+    }
+    args.push(o.limit);
+    return this.db
+      .prepare(`SELECT * FROM reports ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY seq DESC LIMIT ?`)
+      .all(...args) as unknown as ReportRow[];
+  }
+
+  countReportsSince(host: string, sessionId: string | null, sinceIso: string): number {
+    const r = this.db
+      .prepare('SELECT COUNT(*) AS n FROM reports WHERE host = ? AND session_id IS ? AND created_at > ?')
+      .get(host, sessionId, sinceIso) as { n: number | bigint };
+    return Number(r.n);
+  }
+
+  /** Marks one report read. Returns whether it changed. */
+  readReport(id: string, at: string, by: string): boolean {
+    return Number(this.db.prepare('UPDATE reports SET read_at = ?, read_by = ? WHERE id = ? AND read_at IS NULL').run(at, by, id).changes) > 0;
+  }
+
+  readAllReports(at: string, by: string): number {
+    return Number(this.db.prepare('UPDATE reports SET read_at = ?, read_by = ? WHERE read_at IS NULL').run(at, by).changes);
+  }
+
+  /** A new prompt in the session: its blocked reports stop keeping it in "needing you". */
+  clearBlocked(host: string, sessionId: string): number {
+    return Number(
+      this.db.prepare("UPDATE reports SET cleared = 1 WHERE host = ? AND session_id = ? AND kind = 'blocked' AND cleared = 0").run(host, sessionId).changes,
+    );
+  }
+
+  setReportAgent(id: string, agentId: string, agentType: string | null): void {
+    this.db.prepare('UPDATE reports SET agent_id = ?, agent_type = ? WHERE id = ?').run(agentId, agentType, id);
+  }
+
+  /** The latest report of every session, and every unread, uncleared blocked report. */
+  reportState(): { latest: ReportRow[]; blocked: ReportRow[] } {
+    const latest = this.db
+      .prepare('SELECT r.* FROM reports r JOIN (SELECT MAX(seq) AS seq FROM reports WHERE session_id IS NOT NULL GROUP BY host, session_id) m ON r.seq = m.seq')
+      .all() as unknown as ReportRow[];
+    const blocked = this.db
+      .prepare("SELECT * FROM reports WHERE kind = 'blocked' AND read_at IS NULL AND cleared = 0 AND session_id IS NOT NULL")
+      .all() as unknown as ReportRow[];
+    return { latest, blocked };
+  }
+
+  // ---- 2.2: asks ----
+
+  addAsk(a: AskRow): void {
+    this.db
+      .prepare(
+        'INSERT INTO asks (id, host, session_id, label, cwd, tool_use_id, agent_id, agent_type, question, context, options, state, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(a.id, a.host, a.session_id, a.label, a.cwd, a.tool_use_id, a.agent_id, a.agent_type, a.question, a.context, a.options, a.state, a.reason, a.created_at);
+  }
+
+  getAsk(id: string): AskRow | null {
+    return (this.db.prepare('SELECT * FROM asks WHERE id = ?').get(id) as unknown as AskRow | undefined) ?? null;
+  }
+
+  pendingAsks(): AskRow[] {
+    return this.db.prepare("SELECT * FROM asks WHERE state = 'pending' ORDER BY created_at").all() as unknown as AskRow[];
+  }
+
+  /** Ends a pending ask. Returns whether it was pending. */
+  endAsk(id: string, reason: string, at: string): boolean {
+    return Number(this.db.prepare("UPDATE asks SET state = 'gone', reason = ?, ended_at = ? WHERE id = ? AND state = 'pending'").run(reason, at, id).changes) > 0;
+  }
+
+  /** Stores the answer of a pending ask. Returns false when it was not pending (answered or gone meanwhile). */
+  answerAsk(id: string, text: string | null, option: number | null, by: string, at: string): boolean {
+    return (
+      Number(
+        this.db
+          .prepare("UPDATE asks SET state = 'answered', answer_text = ?, answer_option = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'pending'")
+          .run(text, option, by, at, id).changes,
+      ) > 0
+    );
+  }
+
+  /** Answered, not yet handed to the server. */
+  undeliveredAsks(): AskRow[] {
+    return this.db.prepare("SELECT * FROM asks WHERE state = 'answered' AND delivered = 0 ORDER BY answered_at").all() as unknown as AskRow[];
+  }
+
+  /** An answered question whose server never came back for the answer: gone, the answer kept, still undelivered. */
+  goneUndelivered(id: string, reason: string, at: string): boolean {
+    return Number(this.db.prepare("UPDATE asks SET state = 'gone', reason = ?, ended_at = ? WHERE id = ? AND state = 'answered' AND delivered = 0").run(reason, at, id).changes) > 0;
+  }
+
+  /** Answers that were never delivered (the question went away first), newest first. */
+  lostAnswers(limit: number): AskRow[] {
+    return this.db
+      .prepare("SELECT * FROM asks WHERE state = 'gone' AND answered_at IS NOT NULL AND delivered = 0 ORDER BY ended_at DESC LIMIT ?")
+      .all(limit) as unknown as AskRow[];
+  }
+
+  markAskDelivered(id: string, at: string): void {
+    this.db.prepare('UPDATE asks SET delivered = 1, delivered_at = ? WHERE id = ? AND delivered = 0').run(at, id);
+  }
+
+  setAskAgent(id: string, agentId: string, agentType: string | null): void {
+    this.db.prepare('UPDATE asks SET agent_id = ?, agent_type = ? WHERE id = ?').run(agentId, agentType, id);
+  }
+
+  /** 30 days (ASK_REPORT_RETAIN_MS). */
+  pruneAsksReports(nowMs: number): void {
+    const cutoff = new Date(nowMs - ASK_REPORT_RETAIN_MS).toISOString();
+    this.db.prepare('DELETE FROM reports WHERE created_at < ?').run(cutoff);
+    this.db.prepare('DELETE FROM asks WHERE created_at < ?').run(cutoff);
   }
 
   loadSessions(): Session[] {

@@ -6,7 +6,10 @@ import { CopyHint, DismissButton } from './controls';
 import type { DrawerKind } from './drawerkeys';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Decide, inFlight, RequestView } from './RequestCard';
-import type { DecisionRequest } from './decide';
+import { AskPanel, asksInFlight, UndeliveredLine } from './Ask';
+import type { Undelivered } from './reports';
+import { ReportLine } from './Reports';
+import { waitsOnYou } from './reports';
 
 /** How long "Already answered at the terminal." stays when a request vanishes mid-decision. */
 const GONE_NOTE_MS = 2500;
@@ -15,12 +18,12 @@ const GONE_NOTE_MS = 2500;
  * The request to show: the session's, or, for a moment after it vanished while a decision was
  * on its way, the one that vanished (flagged gone). Otherwise nothing: no stale buttons.
  */
-function useShownRequest(req: DecisionRequest | null | undefined): { req: DecisionRequest | null; gone: boolean } {
-  const last = useRef<DecisionRequest | null>(null);
-  const [linger, setLinger] = useState<DecisionRequest | null>(null);
+function useShown<T extends { id: string }>(req: T | null | undefined, flying: Set<string>): { req: T | null; gone: boolean } {
+  const last = useRef<T | null>(null);
+  const [linger, setLinger] = useState<T | null>(null);
   const cur = req ?? null;
   // Decided during render so a vanished request never renders its buttons, not even once.
-  const vanished = !cur && last.current && inFlight.has(last.current.id) ? last.current : null;
+  const vanished = !cur && last.current && flying.has(last.current.id) ? last.current : null;
   useEffect(() => {
     if (vanished) setLinger(vanished);
     last.current = cur;
@@ -75,6 +78,23 @@ interface Common {
   onHover: (id: string | null) => void;
   /** Open the terminal or transcript drawer (1.3). */
   onOpen: OpenDrawer;
+  /** Open a report in the drawer (2.2). */
+  onReport: (id: string, s: Session, from: HTMLElement) => void;
+  /** 2.2: answers that were never delivered, by session id, and how to hide one for this visit. */
+  undelivered: Map<string, Undelivered[]>;
+  onDismissUndelivered: (id: string) => void;
+}
+
+function Undelivereds({ s, c }: { s: Session; c: Common }) {
+  const list = c.undelivered.get(s.id);
+  if (!list || !list.length) return null;
+  return (
+    <>
+      {list.map((u) => (
+        <UndeliveredLine key={u.id} u={u} onDismiss={c.onDismissUndelivered} />
+      ))}
+    </>
+  );
 }
 
 function linkProps(s: Session, c: Common) {
@@ -114,29 +134,50 @@ function Meta({ s, pill, pillClass, extra }: { s: Session; pill: string; pillCla
 export function NeedsCard({ s, ...c }: { s: Session } & Common) {
   const cmd = attachCommand(s);
   const permission = s.status === 'needs_permission';
-  const shown = useShownRequest(s.request);
+  const shown = useShown(s.request, inFlight);
   const req = shown.req;
-  const options = req ? [] : (s.need_options ?? []);
-  const head = req ? (req.questions ? (req.questions.length > 1 ? `Asked you ${req.questions.length} questions` : 'Asked you a question') : `Permission: ${req.tool}`) : headline(s);
+  const asked = useShown(s.ask, asksInFlight);
+  const ask = asked.req;
+  const options = req || ask ? [] : (s.need_options ?? []);
+  // Waiting on you only because of a blocked report (no request, no question, not a blocking status).
+  const blockedReport = s.report?.kind === 'blocked' && waitsOnYou(s) && !req && !ask && s.status !== 'needs_permission' && s.status !== 'needs_input';
+  const head = req
+    ? req.questions
+      ? req.questions.length > 1
+        ? `Asked you ${req.questions.length} questions`
+        : 'Asked you a question'
+      : `Permission: ${req.tool}`
+    : ask
+      ? 'Asked you a question'
+      : blockedReport
+        ? 'Reported blocked'
+        : headline(s);
   const sub = [s.title && s.title !== s.detail ? s.title : '', s.subagents > 0 ? `${s.subagents} subagent${s.subagents > 1 ? 's' : ''} running` : '']
     .filter(Boolean)
     .join(' · ');
   return (
     <article
-      class={'card blocking' + (req ? ' has-request' : '') + (c.hoverId === s.id ? ' linked' : '')}
-      aria-label={`Blocking: ${who(s)} on ${s.host}` + (req && !shown.gone ? (req.questions ? ', question you can answer here' : `, ${req.tool} request you can decide here`) : '')}
+      class={'card blocking' + (req ? ' has-request' : '') + (ask ? ' has-ask' : '') + (c.hoverId === s.id ? ' linked' : '')}
+      aria-label={
+        `Blocking: ${who(s)} on ${s.host}` +
+        (req && !shown.gone ? (req.questions ? ', question you can answer here' : `, ${req.tool} request you can decide here`) : '') +
+        (ask && !asked.gone ? ', question you can answer here' : '')
+      }
       {...linkProps(s, c)}
     >
       <Meta s={s} pill={'blocking · ' + elapsedSince(s.status_since, c.now)} pillClass="amber" />
       <h3 class="headline">{head}</h3>
+      {s.report && <ReportLine r={s.report} onOpen={(id, el) => c.onReport(id, s, el)} />}
       {req ? (
         <>
           {!req.questions && <RequestView req={req} />}
           <Decide key={req.id} req={req} host={s.host} gone={shown.gone} />
         </>
       ) : (
-        s.detail && s.detail !== headline(s) && <p class={'detail' + (permission ? ' code' : '')}>{s.detail}</p>
+        !ask && !blockedReport && s.detail && s.detail !== headline(s) && <p class={'detail' + (permission ? ' code' : '')}>{s.detail}</p>
       )}
+      {ask && <AskPanel key={ask.id} ask={ask} host={s.host} gone={asked.gone} withRequest={!!req} />}
+      <Undelivereds s={s} c={c} />
       {options.length > 0 && (
         <div class="options">
           <p class="options-note">Answer in the terminal</p>
@@ -155,6 +196,9 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
           <OpenButton kind="terminal" s={s} onOpen={c.onOpen} />
         ) : cmd ? (
           <CopyHint cmd={cmd} />
+        ) : ask && !req ? (
+          // A question asked through the Bridge can only be answered here, not at the terminal.
+          <span class="foot-note">{`Session on ${s.host}`}</span>
         ) : (
           <span class="foot-note">{`Answer in its terminal on ${s.host}`}</span>
         )}
@@ -176,6 +220,8 @@ export function TurnCard({ s, ...c }: { s: Session } & Common) {
         pillClass="calm"
         extra={s.idle ? <span class="idle-tag">idle</span> : undefined}
       />
+      {s.report && <ReportLine r={s.report} onOpen={(id, el) => c.onReport(id, s, el)} />}
+      <Undelivereds s={s} c={c} />
       <div class="turn-body">
         <p class="detail turn-detail">{s.detail || s.last_prompt || 'Finished.'}</p>
         {!foot && <DismissButton id={s.id} who={who(s)} host={s.host} />}
@@ -219,6 +265,11 @@ export function WorkRow({ s, ...c }: { s: Session } & Common) {
       ) : (
         <DismissButton id={s.id} who={who(s)} host={s.host} />
       )}
+      {c.undelivered.get(s.id)?.length ? (
+        <div class="row-undl">
+          <Undelivereds s={s} c={c} />
+        </div>
+      ) : null}
     </li>
   );
 }

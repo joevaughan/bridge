@@ -36,6 +36,7 @@ OUT_AUTH = Path(os.environ.get('SHOTS_AUTH', '/tmp/bridge-ui-shots-12'))
 OUT_13 = Path(os.environ.get('SHOTS_13', '/tmp/bridge-ui-shots-13'))
 OUT_14 = Path(os.environ.get('SHOTS_14', '/tmp/bridge-ui-shots-14'))
 OUT_21 = Path(os.environ.get('SHOTS_21', '/tmp/bridge-ui-shots-21'))
+OUT_22 = Path(os.environ.get('SHOTS_22', '/tmp/bridge-ui-shots-22'))
 SCENARIOS = ['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror']
 SIZES = [(1600, 1000), (1280, 800), (400, 900)]
 
@@ -305,7 +306,8 @@ def term_checks(browser):
     # Esc while watching closes, and focus returns to the card's Terminal button.
     page.keyboard.press('Escape')
     page.wait_for_selector('.drawer', state='detached', timeout=3000)
-    assert page.evaluate('document.activeElement.matches("#s-tintean-lead button[data-open=terminal]")'), 'focus did not return to the button'
+    # Focus comes back on the next animation frame: wait for it rather than race it.
+    until(page, 'document.activeElement.matches("#s-tintean-lead button[data-open=terminal]")', 2000)
     def closed():
         assert any(f['t'] == 'close' for f in term_frames()), 'closing the drawer did not send close'
     eventually(closed)
@@ -452,7 +454,7 @@ def term_checks(browser):
     # Esc closes; focus returns to the Transcript button.
     page.keyboard.press('Escape')
     page.wait_for_selector('.drawer', state='detached', timeout=3000)
-    assert page.evaluate('document.activeElement.matches("#s-tintean-lead button[data-open=transcript]")'), 'focus did not return to Transcript'
+    until(page, 'document.activeElement.matches("#s-tintean-lead button[data-open=transcript]")', 2000)
     # Only one drawer at a time, and J/K do nothing while one is open.
     page.click('#s-tintean-lead button[data-open="transcript"]')
     page.wait_for_selector('.tr-item', timeout=8000)
@@ -799,11 +801,292 @@ def decide_checks(browser):
     post('/__dev/decide?reset=1')
 
 
+# ---- increment 2.2: agents ask and report ----------------------------------------------
+
+def answers():
+    return get_json('/__dev/answers')['answers']
+
+
+def reads():
+    return get_json('/__dev/reads')['reads']
+
+
+def ask_page(browser, tag, w=1600, h=1000, allow=()):
+    ctx = browser.new_context(viewport={'width': w, 'height': h}, device_scale_factor=1)
+    page = ctx.new_page()
+    watch(page, tag, allow=allow)
+    page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=signedin')
+    settle(page)
+    page.wait_for_selector('#s-ask-songs .ask', timeout=8000)
+    page.wait_for_selector('.reports .rp-row', timeout=8000)
+    return ctx, page
+
+
+def shot22(page, name, sel=None):
+    page.wait_for_timeout(300)
+    if sel:
+        el = page.locator(sel)
+        el.scroll_into_view_if_needed()
+        page.wait_for_timeout(150)
+        el.screenshot(path=str(OUT_22 / name))
+    else:
+        page.screenshot(path=str(OUT_22 / name))
+
+
+def one_answer(n0, timeout=5000):
+    def got():
+        assert len(answers()) >= n0 + 1, 'no answer POST'
+    eventually(got, timeout)
+    time.sleep(0.6)
+    a = answers()
+    assert len(a) == n0 + 1, f'{len(a) - n0} answer POSTs, expected one: {a[n0:]}'
+    assert a[-1]['action'] == 'answer', f'missing X-Bridge-Action: {a[-1]}'
+    return a[-1]
+
+
+def rows(page):
+    return page.locator('.rp-row').count()
+
+
+TOP_ROW_JS = ('() => { const l = document.querySelector(".rp-list").getBoundingClientRect();'
+              ' const r = [...document.querySelectorAll(".rp-row")].find(e => e.getBoundingClientRect().bottom > l.top + 1);'
+              ' return [r.dataset.rid, Math.round(r.getBoundingClientRect().top - l.top)]; }')
+ROW_TOP_JS = ('rid => { const l = document.querySelector(".rp-list").getBoundingClientRect();'
+              ' const r = document.querySelector("[data-rid=\\"" + rid + "\\"]"); return Math.round(r.getBoundingClientRect().top - l.top); }')
+VISIBLE_ROWS_JS = ('els => { const l = document.querySelector(".rp-list").getBoundingClientRect();'
+                   ' return els.filter(e => e.getBoundingClientRect().bottom <= l.bottom + 1).length; }')
+
+
+def ask_checks(browser):
+    OUT_22.mkdir(parents=True, exist_ok=True)
+    post('/__dev/asks?reset=1')
+    post('/__dev/decide?reset=1')
+    post('/__dev/term?reset=1')
+
+    # Sign-in off: no questions, no reports panel (as in Phase 1).
+    ctx = browser.new_context(viewport={'width': 1600, 'height': 1000})
+    page = ctx.new_page()
+    watch(page, 'ask-off')
+    page.goto(f'{BASE}/?scenario=rich&freeze=1&auth=off')
+    settle(page)
+    page.wait_for_timeout(500)
+    assert page.locator('.ask, .reports, .rline').count() == 0, '2.2 parts shown without sign-in'
+    check_csp(page, 'ask-off')
+    ctx.close()
+
+    # 1. The whole screen at three sizes: how the map, ribbon and panel share the height.
+    for (w, h) in [(1600, 1000), (1280, 800), (400, 900)]:
+        ctx, page = ask_page(browser, f'screen22-{w}', w, h)
+        if w >= 1100:
+            m = page.eval_on_selector('.map-svg', 'e => e.getBoundingClientRect().height')
+            pnl = page.eval_on_selector('.reports', 'e => e.getBoundingClientRect().height')
+            vis = page.eval_on_selector_all('.rp-row', VISIBLE_ROWS_JS)
+            print(f'{w}x{h}: map {m:.0f}px, reports panel {pnl:.0f}px, {vis} rows visible')
+            assert m >= 300, f'map squeezed to {m}px at {w}x{h}'
+            over = page.evaluate('document.documentElement.scrollHeight - window.innerHeight')
+            assert over <= 0, f'page scrolls by {over}px at {w}x{h}'
+            shot22(page, f'screen-{w}.png')
+        else:
+            over = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+            assert over <= 0, f'horizontal overflow {over}px at 400'
+            page.screenshot(path=str(OUT_22 / 'screen-400.png'), full_page=True)
+            shot22(page, 'reports-400.png', '.reports')
+            shot22(page, 'card-ask-songs-400.png', '#s-ask-songs')
+        check_csp(page, f'screen22-{w}')
+        ctx.close()
+
+    ctx, page = ask_page(browser, 'ask', allow=('status of 409', 'status of 410', 'status of 500'))
+    for sid in ['ask-songs', 'ask-aether', 'ask-back', 'ask-quills', 'lattice-test']:
+        shot22(page, f'card-{sid}.png', '#s-' + sid)
+    assert page.locator('#s-ask-back .ask-agent').inner_text() == 'from a subagent (researcher)'
+    assert page.locator('#s-ask-aether .ask-ctx.clamped').count() == 1, 'long context not collapsed'
+    page.locator('#s-ask-aether .ask-more').click()
+    assert page.locator('#s-ask-aether .ask-ctx.clamped').count() == 0
+    shot22(page, 'card-ask-aether-expanded.png', '#s-ask-aether')
+    order = page.eval_on_selector('#s-ask-quills', 'e => [...e.querySelectorAll(".rq, .dz, .ask")].map(x => x.className.split(" ")[0])')
+    assert order.index('rq') < order.index('ask') and order.index('dz') < order.index('ask'), order
+    assert page.locator('#needs #s-lattice-test .rline.k-blocked').count() == 1, 'blocked report card not in Needs you'
+    toks = page.eval_on_selector_all('.rp-title .esc', 'els => els.map(e => e.textContent)')
+    assert '\\u202E' in toks, f'RLO in a title not shown as a token: {toks}'
+
+    # 2. Option only, under a double click: one POST.
+    n0 = len(answers())
+    page.locator('#s-ask-songs [data-ask-option="1"]').dblclick()
+    a = one_answer(n0)
+    assert a['id'] == 'ak-songs' and a['body'] == {'option': 1, 'text': None}, a
+    page.wait_for_selector('#s-ask-songs .ask-status.sent', timeout=3000)
+    assert page.inner_text('#s-ask-songs .ask-status') == 'Sent to pyra…'
+    shot22(page, 'sent.png', '#s-ask-songs')
+
+    # 3. Text only: Enter is a new line, Ctrl+Enter sends.
+    n0 = len(answers())
+    page.locator('#s-ask-aether textarea').click()
+    page.keyboard.type('Batch per frame.')
+    page.keyboard.press('Enter')
+    page.keyboard.type('Leave private auras in their own row.')
+    page.keyboard.press('Enter')
+    time.sleep(0.5)
+    assert len(answers()) == n0, 'Enter sent the answer'
+    page.keyboard.press('Control+Enter')
+    a = one_answer(n0)
+    assert a['body'] == {'option': None, 'text': 'Batch per frame.\nLeave private auras in their own row.\n'}, a
+
+    # 4. Both: text typed, then an option.
+    n0 = len(answers())
+    page.locator('#s-ask-back textarea').fill('Only if the streamer is not named anywhere.')
+    page.locator('#s-ask-back [data-ask-option="0"]').click()
+    a = one_answer(n0)
+    assert a['body'] == {'option': 0, 'text': 'Only if the streamer is not named anywhere.'}, a
+
+    # 5. A failure keeps the typed text and restores the form, with no retry. Then 410.
+    post('/__dev/asks?answer=500')
+    n0 = len(answers())
+    page.locator('#s-ask-quills textarea').fill('Staging only for now; preview after I read it.')
+    page.locator('#s-ask-quills [data-ask-send]').click()
+    one_answer(n0)
+    page.wait_for_selector('#s-ask-quills .ask .dz-error', timeout=3000)
+    assert page.input_value('#s-ask-quills textarea') == 'Staging only for now; preview after I read it.', 'typed text lost after a failure'
+    assert 'Your answer is still here' in page.inner_text('#s-ask-quills .ask .dz-error')
+    time.sleep(1)
+    assert len(answers()) == n0 + 1, 'a failed answer was retried'
+    shot22(page, 'error-500.png', '#s-ask-quills')
+    post('/__dev/asks?answer=410')
+    n0 = len(answers())
+    page.locator('#s-ask-quills [data-ask-send]').click()
+    one_answer(n0)
+    page.wait_for_selector('#s-ask-quills .ask-status.final', timeout=3000)
+    assert page.inner_text('#s-ask-quills .ask-status') == 'No longer waiting for an answer: the session ended.'
+    shot22(page, 'gone-410.png', '#s-ask-quills')
+    check_csp(page, 'ask')
+    ctx.close()
+
+    post('/__dev/asks?reset=1&answer=409')
+    ctx, page = ask_page(browser, 'ask-409', allow=('status of 409',))
+    n0 = len(answers())
+    page.locator('#s-ask-songs [data-ask-option="0"]').click()
+    one_answer(n0)
+    page.wait_for_selector('#s-ask-songs .ask-status.final', timeout=3000)
+    assert page.inner_text('#s-ask-songs .ask-status') == 'Already answered.'
+    shot22(page, 'answered-409.png', '#s-ask-songs')
+    ctx.close()
+
+    # 5b. Questions without a session: their own group at the top of Needs you, same form.
+    post('/__dev/asks?reset=1')
+    ctx, page = ask_page(browser, 'orphans')
+    page.wait_for_selector('.orphans .card.orphan', timeout=8000)
+    assert page.locator('.orphans .card.orphan').count() == 2
+    assert page.evaluate('document.querySelector("#needs .orphans") === document.querySelector("#needs").children[1]'), 'orphans not at the top of Needs you'
+    shot22(page, 'orphans.png', '.orphans')
+    n0 = len(answers())
+    page.locator('#ask-ak-orphan-2 textarea').fill('First trading day.')
+    page.locator('#ask-ak-orphan-2 [data-ask-send]').click()
+    a = one_answer(n0)
+    assert a['id'] == 'ak-orphan-2' and a['body'] == {'option': None, 'text': 'First trading day.'}, a
+    # Undelivered answers: under the session's card when it exists, else in the group; quiet.
+    page.wait_for_selector('#s-songs-arranger [data-undelivered="ak-old-1"]', timeout=5000)
+    assert 'was not delivered: the session stopped waiting.' in page.inner_text('#s-songs-arranger [data-undelivered="ak-old-1"]')
+    page.locator('#s-songs-arranger [data-undelivered="ak-old-1"] button', has_text='show your answer').click()
+    assert 'Whole band for the last two bars' in page.inner_text('#s-songs-arranger [data-undelivered="ak-old-1"]')
+    shot22(page, 'undelivered-row.png', '#s-songs-arranger')
+    assert page.locator('.orphans [data-undelivered="ak-old-2"]').count() == 1, 'undelivered answer without a session not in the group'
+    shot22(page, 'orphans-with-undelivered.png', '.orphans')
+    page.locator('#s-songs-arranger [data-undelivered="ak-old-1"] button', has_text='dismiss').click()
+    assert page.locator('[data-undelivered="ak-old-1"]').count() == 0
+    # The normal case: hook status "done", needs_you true, a question: Needs you, never Your turn.
+    assert page.locator('#needs #s-ask-songs').count() == 1 and page.locator('.lane-turn #s-ask-songs').count() == 0
+    node = page.eval_on_selector('a.node[data-sid="ask-songs"]', 'e => e.getAttribute("aria-label")')
+    assert node.endswith('blocking: asked a question'), f'map node for a waiting question: {node}'
+    shot22(page, 'done-but-asking.png', '#s-ask-songs')
+    # A new prompt clears "needs you" for the blocked report; the report stays unread.
+    assert page.locator('#needs #s-lattice-test').count() == 1
+    post('/__dev/prompt?sid=lattice-test')
+    page.wait_for_selector('#needs #s-lattice-test', state='detached', timeout=5000)
+    assert page.locator('.rp-row.unread.k-blocked').count() == 1, 'the blocked report was marked read by a new prompt'
+    check_csp(page, 'orphans')
+    ctx.close()
+
+    # 6. Reports: filter, open (marks read), the drawer, live arrival, mark all read.
+    post('/__dev/asks?reset=1')
+    ctx, page = ask_page(browser, 'reports')
+    page.click('.rp-chip[data-filter="review"]')
+    kinds = page.eval_on_selector_all('.rp-row', 'els => els.map(e => [...e.classList].find(c => c.startsWith("k-")))')
+    assert kinds and all(k == 'k-review' for k in kinds), kinds
+    shot22(page, 'filter-review.png', '.reports')
+    r0 = len(reads())
+    page.locator('.rp-row.unread', has_text='The Waiting Room').locator('.rp-open').click()
+    page.wait_for_selector('.drawer-report .rd-arts', timeout=5000)
+    assert page.locator('.drawer-report .rd-art').count() == 2
+    assert 'the-waiting-room.md' in page.inner_text('.drawer-report .rd-arts')
+    def was_read():
+        r = reads()
+        assert len(r) == r0 + 1 and r[-1]['action'] == 'read' and r[-1]['id'] != '*', r[r0:]
+    eventually(was_read)
+    shot22(page, 'report-drawer-review.png')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    assert page.locator('.rp-row.unread', has_text='The Waiting Room').count() == 0, 'opened report still unread'
+    page.click('.rp-chip[data-filter="blocked"]')
+    shot22(page, 'filter-blocked.png', '.reports')
+    page.locator('#s-lattice-test .rline').click()
+    page.wait_for_selector('.drawer-report .rd-next.blocked', timeout=5000)
+    shot22(page, 'report-drawer-blocked.png')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('.drawer', state='detached', timeout=3000)
+    page.click('.rp-chip[data-filter="all"]')
+    # Live arrival while scrolled down and focused on a row: neither moves.
+    page.eval_on_selector('.rp-list', 'e => e.scrollTop = 70')
+    page.wait_for_timeout(200)
+    page.locator('.rp-row:nth-child(5) .rp-open').focus()
+    rid, top = page.evaluate(TOP_ROW_JS)
+    focused = page.evaluate('document.activeElement.dataset.report')
+    n_rows = rows(page)
+    post('/__dev/report?sid=lattice-lead&kind=review&title=Raid%20frames%20on%20the%20pooled%20renderer%3A%20ready%20to%20try')
+    def arrived():
+        assert rows(page) == n_rows + 1, 'live report did not arrive'
+    eventually(arrived, 5000)
+    page.wait_for_timeout(300)
+    top2 = page.evaluate(ROW_TOP_JS, rid)
+    assert abs(top2 - top) <= 2, f'the list jumped: {top} -> {top2}'
+    assert page.evaluate('document.activeElement.dataset.report') == focused, 'focus moved on arrival'
+    page.eval_on_selector('.rp-list', 'e => e.scrollTop = 0')
+    page.wait_for_timeout(200)
+    assert 'Raid frames on the pooled renderer' in page.inner_text('.rp-row:first-child')
+    shot22(page, 'live-arrival.png', '.reports')
+    shot22(page, 'live-arrival-screen.png')
+    r0 = len(reads())
+    page.click('.rp-readall')
+    def all_read():
+        assert any(x['id'] == '*' for x in reads()[r0:]), 'read-all not sent'
+    eventually(all_read)
+    page.wait_for_timeout(300)
+    assert page.locator('.rp-row.unread').count() == 0
+    check_csp(page, 'reports')
+    ctx.close()
+
+    # 7. Paging: more than a page of reports, then Load older.
+    for i in range(30):
+        post(f'/__dev/report?sid=songs-arranger&kind=progress&title=Bulk%20progress%20{i}')
+    ctx, page = ask_page(browser, 'older')
+    n = rows(page)
+    assert n == 50, f'first page has {n} rows'
+    page.locator('.rp-older button').click()
+    def older():
+        assert rows(page) == 56, f'{rows(page)} rows after Load older'
+    eventually(older, 5000)
+    check_csp(page, 'older')
+    ctx.close()
+    post('/__dev/asks?reset=1')
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     post('/__dev/offline?on=0')
     with sync_playwright() as p:
         browser = p.chromium.launch()
+        if os.environ.get('ONLY') == '22':  # just the 2.2 ask and report checks
+            ask_checks(browser)
+            browser.close()
+            return finish()
         if os.environ.get('ONLY') == '21':  # just the 2.1 decision checks
             decide_checks(browser)
             browser.close()
@@ -902,6 +1185,7 @@ def main():
         term_checks(browser)
         host_checks_14(browser)
         decide_checks(browser)
+        ask_checks(browser)
         browser.close()
     finish()
 
@@ -911,7 +1195,7 @@ def finish():
     # 503 on /api/events while offline is expected to log a console error in Chromium.
     real = [x for x in problems if not ('[offline]' in x and ('503' in x or 'EventSource' in x or 'event-stream' in x or 'ERR_INCOMPLETE_CHUNKED_ENCODING' in x))]
     print(json.dumps({'shots': sorted(f.name for f in OUT.glob('*.png')), 'auth_shots': sorted(f.name for f in OUT_AUTH.glob('*.png')),
-                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'shots_14': sorted(f.name for f in OUT_14.glob('*.png')), 'shots_21': sorted(f.name for f in OUT_21.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
+                      'shots_13': sorted(f.name for f in OUT_13.glob('*.png')), 'shots_14': sorted(f.name for f in OUT_14.glob('*.png')), 'shots_21': sorted(f.name for f in OUT_21.glob('*.png')), 'shots_22': sorted(f.name for f in OUT_22.glob('*.png')), 'problems': real, 'ignored_offline': len(problems) - len(real)}, indent=1))
     if real:
         sys.exit(1)
 
