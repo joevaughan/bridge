@@ -1,0 +1,50 @@
+[0m
+[0m
+[0;38;5;240;48;5;235m❯ [0;38;5;243;48;5;235mReply with the single word CLEARED[0m
+[0m
+[0;38;5;243m● [0;38;5;242mCLEARED[0m
+[0m
+[0;38;5;240m✻[0m [0;38;5;240mSautéed for 1s · done 21:35[0m
+[0m
+[0;38;5;240;48;5;235m❯ [0;38;5;243;48;5;235mRun this exact command: echo "TMUX=$env:TMUX BL=$env:BRIDGE_LABEL"[0m
+[0m
+[0m  [0;38;5;240mRan [0;1;38;5;240m1[0;38;5;248m [0;38;5;240mshell command[0m
+[0m
+[0;38;5;243m●[0m [0;38;5;242mThe[0m [0;38;5;242mcommand[0m [0;38;5;242mprinted:[0m
+[0m
+[0m  [0;38;5;60mTMUX=/tmp/psmux-25712/bridgeproof24,57129,0 BL=[0m
+[0m
+[0m  [0;38;5;60mTMUX[0m [0;38;5;242mis[0m [0;38;5;242mset,[0m [0;38;5;242mand[0m [0;38;5;60mBRIDGE_LABEL[0m [0;38;5;242mis[0m [0;38;5;242mempty,[0m [0;38;5;242mso[0m [0;38;5;242mit's[0m [0;38;5;242meither[0m [0;38;5;242munset[0m [0;38;5;242mor[0m [0;38;5;242mblank[0m [0;38;5;242min[0m [0;38;5;242mthis[0m [0;38;5;242msession.[0m
+[0m
+[0;38;5;240m✻[0m [0;38;5;240mCooked for 4s · done 21:41[0m
+[0m
+[0;38;5;240;48;5;235m❯ [0;38;5;243;48;5;235mReply with the single word FRESH[0m
+[0m
+[0;38;5;243m●[0m [0;38;5;242mFRESH[0m
+[0m
+[0;38;5;240m✻[0m [0;38;5;240mSautéed for 1s · done 21:41[0m
+[0m
+[0;38;5;240;48;5;235m❯ [0;38;5;243;48;5;235mUse your AskUserQuestion tool to ask me one question: tea or coffee? Two options.[0m
+[0m
+[0;38;5;240m●[0m [0;38;5;242mDeclined[0m [0;38;5;242mto[0m [0;38;5;242manswer[0m [0;38;5;242mClaude's[0m [0;38;5;242mquestions:[0m
+[0;38;5;248m  [0;38;5;240m⎿  · Tea or[0;38;5;248m [0;38;5;240mcoffee? (Tea / Coffee)[0m
+[0m
+[0;38;5;240;48;5;235m❯ [0;38;5;243;48;5;235mRun this exact command: ping -n 60 127.0.0.1[0m
+[0m
+[0;38;5;248m [0m [0;38;5;242mPinging localhost 60 times [0;38;5;240m· 5s[0m
+[0;38;5;248m  [0;38;5;240m⎿[0;38;5;248m  [0;38;5;240m$[0;38;5;248m [0;38;5;240mping -n 60 127.0.0.1 (7s · 8 lines)[0m
+[0m     [0;38;5;240m(ctrl+b twice to run in background)[0m
+[0m
+[0;38;5;240m*[0m [0;38;5;95mSymbioting… [0;38;5;240m(running PermissionRequest hooks… 1/2 · 8s · ↓[0m [0;38;5;240m116 tokens)[0m
+[0;38;5;248m  [0;38;5;240m⎿  Tip: Use git worktrees to[0;38;5;248m [0;38;5;240mrun multiple Claude sessions in parallel.[0m
+[0;38;5;153m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔[0m
+[0m  [0;1;38;5;153mBackground work is running[0m
+[0m  [0;38;5;248mThe following will stop when you exit:[0m
+[0m
+[0m  [0;1mshell[0;38;5;248m · Ping localhost 60 times[0m
+[0m
+[0m  [0;38;5;153m❯ [0;38;5;248m1. [0;38;5;153mExit and stop tasks[0m
+[0m    [0;38;5;248m2. [0mMove to background and exit[0m
+[0m    [0;38;5;248m3. [0mStay[0m
+[0m
+[0m  [0;38;5;248menter to confirm · esc to cancel[0m

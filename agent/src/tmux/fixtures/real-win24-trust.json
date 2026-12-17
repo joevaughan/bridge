@@ -1,0 +1,17 @@
+{
+  "_source": "real capture-pane -p -e of proof24-s2 %1 (psmux 3.4.0, win32), 2026-12-17T21:30:02.274Z",
+  "verified": true,
+  "expected": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "pointer": "no"
+  },
+  "got": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "trust: Quick safety check + enter to confirm",
+    "pointer": "no"
+  }
+}

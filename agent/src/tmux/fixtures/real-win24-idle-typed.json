@@ -1,0 +1,15 @@
+{
+  "_source": "real capture-pane -p -e of proof24-s1 %1 (psmux 3.4.0, win32), 2026-12-17T21:35:29.407Z",
+  "verified": true,
+  "expected": {
+    "state": "idle",
+    "mode": "default",
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "idle",
+    "mode": "default",
+    "inputEmpty": false,
+    "detail": "idle: ❯ input line between rules, bottom status line names one mode"
+  }
+}

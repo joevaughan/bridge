@@ -1,0 +1,17 @@
+{
+  "_source": "real capture-pane -p -e of proof24-s1 %1 (psmux 3.4.0, win32), 2026-12-17T21:33:19.555Z",
+  "verified": true,
+  "expected": {
+    "state": "working",
+    "mode": "default",
+    "inputEmpty": true,
+    "queued": true
+  },
+  "got": {
+    "state": "working",
+    "mode": "default",
+    "inputEmpty": true,
+    "detail": "working: esc to interrupt on the bottom status line, input box above",
+    "queued": true
+  }
+}

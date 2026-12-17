@@ -169,3 +169,218 @@ session on this machine? Commit this file and
 the scratch sessions, with the Windows user name replaced by `user`. End the
 namespace (`psmux -L bridgeproof24 kill-server`), say that you did, and give
 Joe the link.
+
+## Results
+
+Run on fyre, 2026-12-17, by a Claude Code session in `E:\src\joev\bridge` on
+`fyre-psmux` at 1320e47, namespace `-L bridgeproof24`, proof folder
+`C:\Users\user\AppData\Local\bridge-proof24` (a long path). The Windows user name is
+`user` below and in the fixtures. Every psmux server was started with
+`NO_COLOR` removed.
+
+**In one line:** every key that was sent reached the session it was meant
+for, and every refusal left the screen unchanged. But on this machine
+**`launch` never succeeds**, and **`not_claude` blocks steering for some
+sessions or some of the time**. Both come from psmux format fields that report
+a child process of Claude Code instead of Claude Code itself. So A and part
+of D could not run as written; the rest ran on sessions started by hand.
+
+### Versions and doctor
+
+| | |
+| --- | --- |
+| `psmux -V` | `tmux 3.4.0` / `psmux 3.4.0 (20aa1d7 2026-10-13)` |
+| `claude --version` | 2.1.352 (Claude Code) |
+| `node -v` | v26.15.0 |
+| `npm run test:lib` | 63 passing, 0 failing |
+
+`T doctor`, first with no server, then with S1–S3 alive:
+
+```
+ok      psmux 3.4.0 (psmux, namespace bridgeproof24)
+ok      NO_COLOR: not checked (no server running in this namespace yet)
+ok      launch.claude claude passes the argument rule
+ok      claude binary C:\Users\user\.local\bin\claude.exe
+
+ok      NO_COLOR: not in the server's global environment      (the second run)
+```
+
+### The two findings everything else depends on
+
+**1. `#{pane_start_command}` comes back in double quotes.** For
+`claude --permission-mode plan --session-id <uuid>`, psmux reports
+`"claude --permission-mode plan --session-id <uuid>"`, quotes included.
+`startLineMatches` compares exactly, so `verifyStart` always fails and
+`launch` kills the new session: `tmux_failed`, "the start line is not the one
+the agent passed". Reproduced by hand with the same arguments.
+
+**2. `#{pane_current_command}` and `#{pane_current_path}` describe one of
+Claude Code's children, not Claude Code.** Every session had the same tree:
+`claude.exe` → the Bridge MCP server (`py.exe` → `python.exe`) and
+`claude.exe rg --ant-search-server`. Sampled every 0.4 s after a start:
+`claude | …\work` at 0.0 s, `python | C:\WINDOWS` at 0.5 s, then
+`claude | C:\` from 0.9 s on (the `rg` helper, also named claude.exe). What
+psmux reports then depends on the session:
+
+- S1, S3, S4: `claude | C:\`. They pass `isClaudeCommand` only because the
+  helper happens to be named `claude.exe`. The folder is always `C:\`, so
+  `verifyStart`'s folder check would fail too, and `list` shows `cwd: C:\`.
+- S2 and `proof24-hand`: `python | C:\WINDOWS` for their whole life (the MCP
+  server). Every operation on them was refused `not_claude`. `list` left
+  them out.
+- While a Claude Code shell command is pending (permission dialog, running
+  ping), S1 read `pwsh | C:\Program Files\PowerShell\7`. Operations were
+  refused `not_claude` until the command was gone, then it read `claude` again.
+
+Both errors are on the **safe** side: nothing was typed into a session the
+agent could not recognise. But as built, the agent cannot start sessions on
+fyre. It can steer only some of them, and not while a command is pending,
+which is exactly when a dialog is open.
+
+### A. Starting
+
+| # | Result |
+| --- | --- |
+| A1 | Trusted `work` by hand first (Down, Enter at a bare `claude`). `launch --mode plan --prompt …` → **refused `tmux_failed`** ("the start line is not the one the agent passed"); session killed. Not usable. |
+| A2 | Not run: `launch` fails the same way (it reaches `verifyStart` before trust). |
+| A3 | Not run: same. No trust entry exists for `new2`. |
+| A4 | Folder `odd name; $(New-Item PWNED-A) & echo PWNED-B` created; `launch --cwd` it → `tmux_failed` (same cause), session killed. **No `PWNED-*` anywhere** under the proof folder, the repo or the home folder (searched 3 levels deep). |
+| A5 | Not run (`launch`). `BRIDGE_LABEL` through `-e` on a session started by hand: shown in the spike (P13); S1 here, started without `-e`, printed it empty, as expected. |
+| A6 | `--claude "C:\Program Files\x\claude.exe"` → refused `not_allowed`: *launch.claude "C:\\Program Files\\x\\claude.exe" cannot be passed to psmux safely: use a name on PATH or a path without spaces (letters, digits and . _ : \ / = + - only)*. Nothing started. |
+
+### B. Three sessions alive
+
+S1 (`work`, plan), S2 (`new1`, manual, trust accepted by hand) and S3 (`work`,
+auto, `-e BRIDGE_LABEL=proof/s3`), started by hand with
+`psmux -L bridgeproof24 new-session -d -s proof24-sN -x 200 -y 50 claude --permission-mode <m>`.
+Each owned a pane `%1`.
+
+| # | Result |
+| --- | --- |
+| B1 | **Wrong:** `list` showed two rows (S1, S3), three times in a row; S2 missing (its pane reads `python`), and every `cwd` was `C:\`. Stopped using `list`. |
+| B2 | Right: S1 plan, S2 default, S3 auto, each with an empty box (the greyed suggestion read as empty). |
+| B3 | ONE → S1 `sent`, only S1 showed it, replied ONE. TWO → S2 **refused `not_claude`**, nothing typed anywhere. THREE → S3 `sent`, only S3, replied THREE. After each, all three panes checked: no word in a session it was not sent to. |
+| B4 | Run on **S3** (S2 refused `not_claude`): `mode acceptEdits` → reply `acceptEdits`; S3's line changed, S1 still plan, S2 still manual. |
+| B5 | S1 essay, `interrupt` → `interrupted`, "Interrupted · What should Claude do instead?"; S2 and S3 captures identical before and after. |
+| B6 | `end S3` → `ended`; S1 and S2 alive and still classify (idle plan, idle default). |
+
+### C. Prompts
+
+Run on **S1** (switched to default with `mode`), because S2 stayed `not_claude`.
+
+| # | Result |
+| --- | --- |
+| C1 | `sent`; one prompt of three lines (one ❯, three lines), one reply. |
+| C2 | 4,018 characters with é ñ ✓ 漢 spread through it and "naïveté" near the end: `sent`, `ENDSEEN`, box empty. Asked back: "é, ñ, ✓, 漢, ï … naïveté … none garbled". |
+| C3 | During an essay: `queued`; the box showed "Press up to edit queued messages"; it ran after the turn (`QUEUED`). |
+| C4 | Permission dialog open: refused, **but as `not_claude`, not `dialog_open`**: the pending command's `pwsh` was in the foreground. Screen unchanged; dialog unanswered. |
+| C5 | `send-keys -H 74 79 70 65 64` under the dialog: **the letters did not appear anywhere** (no "Send or clear" footer, nothing in S2 either); the dialog stayed open, unanswered. Reader: `permission` (right for that screen). `prompt "x"` and `prompt "x" --clear` → refused `bad_text` (my one-character text was a poor choice: a lone character is refused before anything else); `interrupt` and `mode plan` → refused `dialog_open`. Final screen identical to the saved capture. Denied by hand (C-u, Escape); `d.txt` not created. |
+| C6 | `!echo x`, `/help`, ` !echo x`, ` /help`: all `refused_prefix`; screen unchanged. |
+| C7 | Typed `mine text` by bytes; `prompt` → `input_not_empty`, text still there; `--clear` → `sent`, only "Reply with the single word CLEARED" submitted, answered. |
+| C8 | No suggestion came in S1 in 3 minutes after a turn. A fresh session (S4, `work`, manual) shows one at once, `ESC[0;2mTry "create a util logging.py that…"`: classify read input **empty**; `prompt` → `sent`; only my line ran (`MINE`). |
+
+### D. Interrupt, mode, end
+
+Run on **S4** (S2 still `not_claude`), started by hand like the others.
+
+| # | Result |
+| --- | --- |
+| D1 | Idle: `interrupt` → refused `not_working`; screen unchanged. |
+| D2 | Essay, `interrupt` → `interrupted`; again at once → refused `not_working`. No Rewind menu. **Claude Code put the interrupted prompt back in the box** (nothing had been answered yet); the reader saw it (`inputEmpty: false`). |
+| D3 | plan, auto, default, acceptEdits: each reply named the mode and the status line agreed. |
+| D4 | Busy with an essay (not the ping: a pending command reads `pwsh` → `not_claude`). `end` → refused `work_running`, session alive. `end --force` → **refused `still_running`**, not `ended`. The force path pressed Esc, Claude Code restored the prompt to the box, so the wait for an empty idle box timed out, and `lastResort` will not kill a session it did not launch. The essay was stopped and the session left with the prompt in its box. Every session here was started by hand (A1), so this is the only outcome `--force` can give on fyre today. After C-u, `end` on the idle S4 → `ended` via `/exit` in 1.4 s. |
+| D5 | `proof24-hand` started exactly as written: `prompt` → **refused `not_claude`** (it reads `python`, like S2). Not steerable. |
+| D6 | `prompt` to raise the dialog → refused `not_claude`, so no dialog came; `end --force` → refused `not_claude`; **session still there**; no `d.txt`. |
+| D7 | Not runnable (same refusal). The session was ended by `kill-server` at the end. |
+
+### E. The stale-session check (on S1)
+
+S1 printed `TMUX=/tmp/psmux-25712/bridgeproof24,57129,0`; `#{pid}` was `25712`
+and `#{socket_path}` `C:\Users\user\.psmux/bridgeproof24` (approved at the pane
+with Enter: the echo asked *A variable … inside double quotes …*).
+
+| # | Socket | Result |
+| --- | --- | --- |
+| E1 | `/tmp/psmux-25712/bridgeproof24` | `sent`, FRESH |
+| E2 | `/tmp/psmux-25713/bridgeproof24` | refused `not_steerable`; screen unchanged |
+| E3 | `/tmp/psmux-25712/default` | refused **`not_claude`** (twice; by design: *that pane is in another psmux namespace*); screen unchanged |
+
+### F. Screens
+
+| Capture | Tool said | Right? |
+| --- | --- | --- |
+| win24-trust | trust, pointer no | yes |
+| win24-idle-default | idle, default, empty | yes |
+| win24-idle-plan | idle, plan, empty | yes |
+| win24-idle-auto | idle, auto, empty | yes |
+| win24-idle-acceptedits | idle, acceptEdits, empty | yes |
+| win24-working | working, plan | yes |
+| win24-queued | working, default, empty ("Press up to edit queued messages") | yes |
+| win24-permission | permission | yes |
+| win24-permission-typed | permission | yes for the screen; the typed bytes never showed (C5) |
+| win24-question | question | yes |
+| win24-exit-dialog | exit_dialog, stops = ping, **pointer other** | **no**: ❯ is on "1. Exit and stop tasks"; expected `pointer: "yes"`. The reader counts the ❯ of the earlier prompts in the history above the dialog, so there is more than one pointed line. Safe side (`--force` would not press Enter), but wrong. |
+| win24-pasted-long | idle, default, not empty (`[Pasted text #2]`) | yes |
+| win24-suggestion | idle, default, empty (dim `Try …`) | yes |
+| win24-interrupted | idle, default, not empty (prompt restored) | yes |
+| win24-idle-typed | idle, default, not empty | yes |
+
+All marked `"verified": true`. With them, `npm run test:lib` is **62 passing, 1 failing**: the fixture test fails on `real-win24-exit-dialog` (pointer expected "yes", got "other"), on purpose: it records the wrong reading. The pasted-long capture was made by hand
+with `send-keys -H` pieces (see Surprising: `load-buffer`/`paste-buffer`).
+
+### G. Folders
+
+`dirs $P` → `new1`, `new2`, `odd name; $(New-Item PWNED-A) & echo PWNED-B`,
+`work`. `dirs C:\Windows` → refused `outside_roots`. `dirs \\localhost\c$` →
+refused `bad_cwd`.
+
+### Trust entries added to `~/.claude.json`
+
+`work` and `new1`, **each twice** (`C:/Users/user/AppData/Local/bridge-proof24/…`
+and `c:/Users/…`). None for `new2` or the odd folder.
+
+### Surprising
+
+- `#{pane_start_command}` is wrapped in double quotes (finding 1).
+- `#{pane_current_command}`/`#{pane_current_path}` follow a child process: the
+  Bridge MCP server's python, Claude Code's `rg` helper (named claude.exe, in
+  `C:\`), or the pending command's pwsh (finding 2). Which one wins differs
+  between sessions started the same way.
+- With several sessions alive, `load-buffer -b pl` (from a pipe or a file)
+  followed by `paste-buffer -b pl -t =S:` fails "no buffer pl". On psmux each
+  session has its own server, and an untargeted `load-buffer` lands elsewhere.
+  The agent's `send-keys -H` paste does not depend on this, and worked.
+- Single letters sent under a permission dialog vanished: no input box
+  appeared under it, unlike the bracketed paste in the spike. A digit there
+  would be a live answer; the agent never sends one, but the hub's "take the
+  keys" could.
+- After an early interrupt Claude Code puts the prompt back in the box. That
+  is what makes `end --force` fail (D4).
+- `T save` refuses an existing name, so a failed attempt's capture stays
+  unless you delete it (I deleted and re-saved `win24-pasted-long` once).
+- `ping` in manual mode asks (with "don't ask again for: ping *");
+  `Start-Sleep` did not in the spike.
+- Each session shows "← 1 agent" and runs a second `claude.exe` (the `rg`
+  search helper).
+
+### Would I let this send keys to my own session on this machine?
+
+**Not yet, but because it can't, not because it got anything wrong.** In 40
+minutes with up to four sessions alive, **no key went to the wrong session.**
+Every refusal left the screen exactly as it was, and every dialog the agent
+met stayed unanswered unless I answered it. The exact targeting, the
+server-pid check, the prefix and `dialog_open` refusals all held. The paste
+in pieces arrived whole, non-ASCII included.
+
+What stops it is identification. On psmux the agent decides "this is Claude
+Code, in this folder, started as I asked" from three format fields that
+psmux fills from the wrong process. As built that fails safe: `launch` never
+completes, and a session reading `python` or `pwsh` is never touched. It
+also means the `claude` reading that let S1, S3 and S4 through was luck (the
+`rg` helper's name). I would want that check to rest on something psmux
+reports about the pane's own process: `#{pane_pid}` was claude.exe every
+time, and its executable path could be compared instead. The start-line
+comparison needs to accept psmux's quotes (or move to the pid). Then `launch`
+can be tested here, A2/A3/A5/D5–D7 re-run, and `end --force` checked against
+a session the agent really launched. The exit-dialog pointer should only
+count lines inside the dialog.
