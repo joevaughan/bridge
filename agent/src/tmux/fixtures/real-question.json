@@ -1,0 +1,15 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T15:27:55.457Z",
+  "verified": true,
+  "expected": {
+    "state": "question",
+    "mode": null,
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "question",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "question: enter to select \u00b7 esc to cancel + numbered list"
+  }
+}

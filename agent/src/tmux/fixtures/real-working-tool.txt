@@ -1,0 +1,50 @@
+
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.351[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mSonnet 5.5 with medium effort · Claude Max[39m
+[38;5;248m [38;5;174m▝▝   ▝▝   [38;5;248m/tmp/bridge-proof23/work[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mList the files in the current folder using the Bash tool, then tell me how many there are.[39m
+
+[49m  [38;5;248mListed [1m1 [0m[38;5;248mdirectory[39m
+
+[38;5;231m● [39mThe current folder, [38;5;153m/tmp/bridge-proof23/work[39m, is empty. It has 0 files and 0 subdirectories. The only entries are [38;5;153m. [39mand [38;5;153m..[39m.
+
+[38;5;248m✻ Cogitated for 3s · done 15:25[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun this exact command: sleep 60[39m
+
+[49m [38;5;248m [39mSleeping for 60 seconds [38;5;248m· 2s[39m
+  [38;5;248m⎿  $ sleep 60[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;174m✻ Boogieing…[39m [38;5;248m(6s · ↓ 106 tokens)[39m
+[38;5;174m  [38;5;248m⎿  Tip: esc twice to rewind the code, the conversation or both to an earlier point[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m❯ [39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;248m⏸ manual mode on[39m [38;5;248m· esc to interrupt[39m

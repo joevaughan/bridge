@@ -1,0 +1,15 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T15:28:08.274Z",
+  "verified": true,
+  "expected": {
+    "state": "overlay",
+    "mode": null,
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "overlay",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "overlay: key-hint footer or Rewind"
+  }
+}
