@@ -516,6 +516,35 @@ answer `{"state":"off"}` and the tools report "could not be reached".
   persons only, so the screen can show it arrive.
 - Log lines carry ids, kinds and outcomes, never the text.
 
+**As built** (where the hub goes beyond the text above):
+
+- Every reader gets a text-free `"needs_you": true` on a session with a
+  pending question or an unread `blocked` report not yet cleared by a new
+  prompt. **A host token** also sees that session's `status` as
+  `needs_input`, with the `detail` Phase 1 would show, because agent-shell
+  0.1.10 counts waiting sessions by status. A person keeps the real hook
+  status (normally `done` while a question waits) beside `ask`.
+- `POST /hooks/ask` answers the current state, so a re-POST may return
+  `{"state":"answered","id","answer"}` or `{"state":"gone","id","reason"}`.
+  An answered question repeats its answer on every poll; the first
+  hand-over marks it delivered. Reasons for `gone`: `session_ended`,
+  `cancelled`, `server_gone`, `expired`.
+- `GET /api/asks` (person only): `{"asks":[…pending, with or without a
+  session…],"undelivered":[{"id","host","session_id","label","question",
+  "answer","answered_by","answered_at","reason"}]}`. A question for a
+  session the hub has not seen still counts as waiting, and attaches to the
+  session when it appears. `undelivered` is an answer whose asking server
+  went away before picking it up; the answer is kept.
+- Answer: `200 {"ok":true,"state":"delivered"|"waiting"}`,
+  `400 {"error":"bad_answer"}`, `409 {"error":"already_answered"}`,
+  `410 {"error":"gone","reason"}`. Reports: `429 {"error":"rate_limited"}`;
+  read `{"ok":true,"changed"}`; read-all `{"ok":true,"count"}`.
+- Over-long fields are refused, not cut (the MCP server cuts, counting
+  UTF-16 units as the hub does). Option `description` is at most 300 at the
+  hub; the server cuts it to 200.
+- The installer keeps a marker file so that turning tools off removes
+  `mcp__bridge` from `permissions.allow` only if the installer added it.
+
 ## 10. The screen
 
 - **A question** takes the card over as a permission request does: the

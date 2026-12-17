@@ -1,6 +1,7 @@
 // Pure helpers that turn API data into what the screen shows. No DOM here.
 import type { HostAgent, HostSeen, Session, TimelineItem } from './types';
 import { isBlockingStatus } from './visual';
+import { waitsOnYou } from './reports';
 
 export const HOSTS_ALWAYS = ['fyre', 'pyra', 'feng'];
 export const HOST_UP_MS = 15 * 60 * 1000;
@@ -72,8 +73,10 @@ export function headline(s: Pick<Session, 'status' | 'need_kind' | 'need_tool' |
 
 /** Blocking: waiting on you. A pending request (2.1) is waiting on you whatever the status says. */
 export function isBlocking(s: Session): boolean {
-  return !s.stale && (isBlockingStatus(s.status) || !!s.request);
+  return !s.stale && (isBlockingStatus(s.status) || waitsOnYou(s));
 }
+
+export { waitsOnYou };
 
 export interface Lanes {
   /** Blocking, oldest first. */
@@ -91,8 +94,8 @@ export function lanes(sessions: Session[]): Lanes {
   const open = sessions.filter((s) => s.status !== 'ended');
   const byAsc = (k: 'status_since' | 'started_at') => (a: Session, b: Session) => t(a[k]) - t(b[k]) || a.id.localeCompare(b.id);
   const needs = open.filter(isBlocking).sort(byAsc('status_since'));
-  const turn = open.filter((s) => !s.stale && !s.request && s.status === 'done').sort(byAsc('status_since'));
-  const live = open.filter((s) => !s.stale && !s.request && (s.status === 'working' || s.status === 'ready')).sort(byAsc('started_at'));
+  const turn = open.filter((s) => !s.stale && !waitsOnYou(s) && s.status === 'done').sort(byAsc('status_since'));
+  const live = open.filter((s) => !s.stale && !waitsOnYou(s) && (s.status === 'working' || s.status === 'ready')).sort(byAsc('started_at'));
   const stale = open.filter((s) => s.stale).sort((a, b) => t(b.last_event_at) - t(a.last_event_at));
   return {
     needs,

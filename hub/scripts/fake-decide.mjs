@@ -104,7 +104,8 @@ const result = await runFakeDecide(hub, input, {
     log(`hub: ${JSON.stringify(s.state === 'decided' ? { state: s.state, id: s.id } : s)}`);
   },
 });
-if (stopping) process.exit(0);
+// Stopping: stop() tells the hub and exits; do not exit before it has.
+if (stopping) await new Promise(() => {});
 if (result.final === 'decided') {
   if (result.printed) {
     log('the real hook would print (stdout):');

@@ -159,3 +159,19 @@ describe('a pending request is waiting on you (2.1)', () => {
     expect(l.counts.blocking).toBe(2);
   });
 });
+
+describe('questions and blocked reports wait on you (2.2)', () => {
+  it('a question or an unread blocked report puts the session in Needs you; a read one does not', () => {
+    const ask = { id: 'q', question: 'Which?', context: '', options: [], agent: null, since: '', host: 'pyra', session_id: 'a', label: '', cwd: '' };
+    const blocked = { id: 'r', kind: 'blocked' as const, title: 'x', at: '', unread: true };
+    const l = lanes([
+      S({ id: 'a', status: 'working', ask }),
+      S({ id: 'b', status: 'done', report: blocked }),
+      S({ id: 'c', status: 'done', report: { ...blocked, unread: false } }),
+      S({ id: 'd', status: 'working', report: { ...blocked, kind: 'review' } }),
+    ]);
+    expect(new Set(l.needs.map((s) => s.id))).toEqual(new Set(['a', 'b']));
+    expect(l.turn.map((s) => s.id)).toEqual(['c']);
+    expect(l.working.map((s) => s.id)).toEqual(['d']);
+  });
+});

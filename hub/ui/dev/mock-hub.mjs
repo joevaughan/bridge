@@ -40,6 +40,16 @@
 //   POST /__dev/decide?vanish=<session id>    the request ends (answered at the terminal); &moveon=1 also sets it working
 //   POST /__dev/decide?reset=1                defaults, log cleared, scenario rebuilt
 //   GET  /__dev/decisions                     every decision POST: {decisions:[{id,status,body,…}]}
+//
+// Phase 2.2 (scenario "rich", signed in): sessions carry `ask` and `report`; /api/reports,
+// /api/reports/<id>/read, /api/reports/read-all and /api/asks/<id>/answer are served.
+//   POST /__dev/asks?answer=ok|409|410|500    how the answer endpoint answers
+//   POST /__dev/asks?vanish=<session id>      the question ends
+//   POST /__dev/asks?reset=1                  defaults, logs cleared, "rich" rebuilt
+//   POST /__dev/report?sid=<id>&kind=<k>&title=<t>   push a report live (SSE `report`)
+//   POST /__dev/prompt?sid=<id>               a new prompt: clears needs_you for a blocked report
+//   GET  /__dev/answers, GET /__dev/reads     what the browser sent
+//   GET /api/asks also lists two questions that belong to no session the hub knows.
 //   HUB_LIKE=1 (environment): transcripts answer only found/items/next and ignore `before`,
 //   as the 1.3 hub does today (the agent itself sends more/first and honours before).
 import { createServer } from 'node:http';
@@ -49,6 +59,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
 import { decideScenario } from './decide-fixtures.mjs';
+import { askSessions, asksFor, liveReport, orphanAsksFor, reportsFor, requestsFor, undeliveredFor } from './ask-fixtures.mjs';
 import { agentFor, nextItem, page, snapshotFor, termFields, tickLine, transcriptFor } from './term-fixtures.mjs';
 
 const PORT = Number(process.env.PORT || 8790);
@@ -75,11 +86,17 @@ function world(name) {
     const now = Date.now();
     const registry = registryFor(name, now);
     const decide = name === 'decide' ? decideScenario(registry, now) : null;
-    const sessions = decide ? decide.sessions : sessionsFor(name, registry, now);
+    const rich = name === 'rich';
+    const sessions = decide ? decide.sessions : [...sessionsFor(name, registry, now), ...(rich ? askSessions(registry, now) : [])];
     const timeline = timelineFor(name, sessions, now);
-    // 2.1: pending requests by session id (scenario "decide" only).
-    const requests = decide ? decide.requests : new Map();
-    worlds.set(name, { name, registry, sessions, requests, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
+    // 2.1: pending requests by session id ("decide", plus one beside a question in "rich").
+    const requests = decide ? decide.requests : rich ? requestsFor(now) : new Map();
+    // 2.2: questions by session id, and the reports, in scenario "rich".
+    const asks = rich ? asksFor(now) : new Map();
+    const reports = rich ? reportsFor(now) : [];
+    const orphans = rich ? orphanAsksFor(now) : [];
+    const undelivered = rich ? undeliveredFor(now) : [];
+    worlds.set(name, { name, registry, sessions, requests, asks, reports, orphans, undelivered, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
   }
   return worlds.get(name);
 }
@@ -94,7 +111,33 @@ const withAgents = (hosts, mode) => (mode !== 'signedin' ? hosts : hosts.map((h)
 }));
 // 2.1: `request` only for a signed-in person, never for a host token or with sign-in off.
 const sessionsOut = (w, mode) =>
-  mode !== 'signedin' ? w.sessions : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)) }));
+  mode !== 'signedin'
+    ? w.sessions
+    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s) }));
+/** The hub's text-free flag: a pending question, or an unread blocked report no new prompt has cleared. */
+function needsYou(w, s) {
+  const r = latestReport(w, s.id);
+  return w.asks.has(s.id) || (!!r && r.kind === 'blocked' && r.unread && !r.cleared);
+}
+function publicAsk(a) {
+  if (!a) return null;
+  const { answered, ...pub } = a;
+  return pub;
+}
+function latestReport(w, sid) {
+  let best = null;
+  for (const r of w.reports) if (r.session_id === sid && (!best || r.at > best.at)) best = r;
+  return best;
+}
+function sessionReport(w, sid) {
+  const r = latestReport(w, sid);
+  return r ? { id: r.id, kind: r.kind, title: r.title, at: r.at, unread: r.unread } : null;
+}
+// ---- 2.2 answers and reads ------------------------------------------------------------
+const ASK_DEFAULT = { answer: 'ok' };
+const askDev = { ...ASK_DEFAULT };
+let answerLog = [];
+let readLog = [];
 function publicRequest(r) {
   if (!r) return null;
   const { decided, ...pub } = r;
@@ -106,10 +149,13 @@ const decideDev = { ...DECIDE_DEFAULT };
 let decisionLog = [];
 function stateJson(w, mode = 'off') {
   const open = w.sessions.filter((s) => s.status !== 'ended');
+  // Signed in (2.1, 2.2): a request, a question or an unread blocked report is waiting on you too.
+  const waits = (s) => mode === 'signedin' && !s.stale && (w.requests.has(s.id) || needsYou(w, s));
+  const orphans = mode === 'signedin' ? w.orphans.filter((a) => !a.answered).length : 0;
   return JSON.stringify({
-    blocking: open.filter(blockingOf).length,
-    yourTurn: open.filter((s) => !s.stale && s.status === 'done').length,
-    working: open.filter((s) => !s.stale && s.status === 'working').length,
+    blocking: open.filter((s) => blockingOf(s) || waits(s)).length + orphans,
+    yourTurn: open.filter((s) => !s.stale && !waits(s) && s.status === 'done').length,
+    working: open.filter((s) => !s.stale && !waits(s) && s.status === 'working').length,
     sessions: sessionsOut(w, mode),
     hosts: withTokens(w.hosts, mode),
   });
@@ -304,6 +350,42 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { ...decideDev });
   }
   if (p === '/__dev/decisions' && req.method === 'GET') return json(res, 200, { decisions: decisionLog });
+  if (p === '/__dev/asks' && req.method === 'POST') {
+    const q = url.searchParams;
+    if (q.get('reset') === '1') {
+      Object.assign(askDev, ASK_DEFAULT);
+      answerLog = [];
+      readLog = [];
+      worlds.delete('rich');
+    }
+    if (q.has('answer')) askDev.answer = ['ok', '409', '410', '500'].includes(q.get('answer')) ? q.get('answer') : 'ok';
+    if (q.has('vanish')) {
+      const w = world('rich');
+      if (w.asks.delete(q.get('vanish'))) sendState(w);
+    }
+    return json(res, 200, { ...askDev });
+  }
+  if (p === '/__dev/answers' && req.method === 'GET') return json(res, 200, { answers: answerLog });
+  if (p === '/__dev/prompt' && req.method === 'POST') {
+    // A new prompt in a session: clears "needs you" for a blocked report, leaves it unread.
+    const w = world('rich');
+    for (const r of w.reports) if (r.session_id === url.searchParams.get('sid')) r.cleared = true;
+    sendState(w);
+    return json(res, 200, { ok: true });
+  }
+  if (p === '/__dev/reads' && req.method === 'GET') return json(res, 200, { reads: readLog });
+  if (p === '/__dev/report' && req.method === 'POST') {
+    // Push a report live: stored, then the SSE `report` event (persons only) and a new state.
+    const w = world('rich');
+    const q = url.searchParams;
+    const s = w.sessions.find((x) => x.id === (q.get('sid') || 'lattice-lead'));
+    const r = liveReport(Date.now(), s, q.get('kind'), q.get('title'));
+    w.reports.push(r);
+    const ev = JSON.stringify({ id: r.id, session_id: r.session_id, host: r.host, kind: r.kind, title: r.title, at: r.at });
+    for (const c of w.clients) if (c.bridgeMode === 'signedin') c.write(`event: report\ndata: ${ev}\n\n`);
+    sendState(w);
+    return json(res, 200, { id: r.id });
+  }
   if (p === '/__dev/transcript-add' && req.method === 'POST') {
     const w = world(scenarioOf(req));
     const t = transcriptOf(w, url.searchParams.get('sid') || '');
@@ -326,6 +408,57 @@ const server = createServer(async (req, res) => {
     if (p === '/api/registry' && req.method === 'GET') return json(res, 200, w.registry);
     if (p === '/api/sessions' && req.method === 'GET') return json(res, 200, { sessions: sessionsOut(w, mode) });
     if (p === '/api/hosts' && req.method === 'GET') return json(res, 200, { hosts: withAgents(withTokens(w.hosts, mode), mode) });
+    if (p === '/api/reports' && req.method === 'GET') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const q = url.searchParams;
+      const limit = Math.max(1, Math.min(200, Number(q.get('limit')) || 50));
+      let list = [...w.reports].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1));
+      if (q.get('kind')) list = list.filter((r) => r.kind === q.get('kind'));
+      if (q.get('session_id')) list = list.filter((r) => r.session_id === q.get('session_id'));
+      if (q.get('before')) {
+        const i = list.findIndex((r) => r.id === q.get('before'));
+        list = i >= 0 ? list.slice(i + 1) : list;
+      }
+      const shape = (r) => {
+        const { cleared, ...pub } = r;
+        const s = w.sessions.find((x) => x.id === r.session_id);
+        return { agent: null, cwd: s?.cwd ?? '', ...pub };
+      };
+      return json(res, 200, { reports: list.slice(0, limit).map(shape) });
+    }
+    if (p === '/api/reports/read-all' && req.method === 'POST') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      readLog.push({ ts: new Date().toISOString(), id: '*', action: req.headers['x-bridge-action'] || null });
+      if (req.headers['x-bridge-action'] !== 'read') return json(res, 403, { error: 'missing X-Bridge-Action' });
+      let count = 0;
+      for (const r of w.reports) if (r.unread) (r.unread = false), count++;
+      sendState(w);
+      return json(res, 200, { ok: true, count });
+    }
+    const rr = /^\/api\/reports\/([^/]+)\/read$/.exec(p);
+    if (rr && req.method === 'POST') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const id = decodeURIComponent(rr[1]);
+      readLog.push({ ts: new Date().toISOString(), id, action: req.headers['x-bridge-action'] || null });
+      if (req.headers['x-bridge-action'] !== 'read') return json(res, 403, { error: 'missing X-Bridge-Action' });
+      const r = w.reports.find((x) => x.id === id);
+      if (!r) return json(res, 404, { error: 'unknown report' });
+      const changed = r.unread;
+      r.unread = false;
+      sendState(w);
+      return json(res, 200, { ok: true, changed });
+    }
+    if (p === '/api/asks' && req.method === 'GET') {
+      // Every pending question, including those that belong to no session the hub knows.
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const onSessions = [...w.asks.entries()].filter(([, a]) => !a.answered).map(([sid, a]) => {
+        const s = w.sessions.find((x) => x.id === sid);
+        return { ...publicAsk(a), session_id: sid, host: s?.host ?? '', label: s?.label ?? '', cwd: s?.cwd ?? '' };
+      });
+      return json(res, 200, { asks: [...onSessions, ...w.orphans.filter((a) => !a.answered).map(publicAsk)], undelivered: w.undelivered });
+    }
+    const am = /^\/api\/asks\/([^/]+)\/answer$/.exec(p);
+    if (am && req.method === 'POST') return answer(req, res, w, mode, decodeURIComponent(am[1]));
     const dm = /^\/api\/requests\/([^/]+)\/decision$/.exec(p);
     if (dm && req.method === 'POST') return decide(req, res, w, mode, decodeURIComponent(dm[1]));
     const tx = /^\/api\/sessions\/([^/]+)\/transcript$/.exec(p);
@@ -389,6 +522,34 @@ const server = createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
   return serveStatic(req, res, p);
 });
+
+/** POST /api/asks/<id>/answer (PHASE2.md section 9), recorded for shoot.py. */
+async function answer(req, res, w, mode, id) {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  let body = null;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    body = raw;
+  }
+  const entry = (status) => answerLog.push({ ts: new Date().toISOString(), id, status, action: req.headers['x-bridge-action'] || null, body });
+  if (mode !== 'signedin') return entry(403), json(res, 403, { error: 'sign_in_required' });
+  if (req.headers['x-bridge-action'] !== 'answer') return entry(403), json(res, 403, { error: 'missing X-Bridge-Action' });
+  if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return entry(403), json(res, 403, { error: 'origin' });
+  const a = [...w.asks.values(), ...w.orphans].find((x) => x.id === id);
+  if (askDev.answer === '500') return entry(500), json(res, 500, { error: 'internal' });
+  if (askDev.answer === '410' || !a) return entry(410), json(res, 410, { error: 'gone', reason: 'session_ended' });
+  if (askDev.answer === '409' || a.answered) return entry(409), json(res, 409, { error: 'already_answered' });
+  const ok =
+    body && typeof body === 'object' && (Number.isInteger(body.option) || (typeof body.text === 'string' && body.text.trim())) &&
+    (body.option === null || (body.option >= 0 && body.option < a.options.length)) && (body.text === null || String(body.text).length <= 4000);
+  if (!ok) return entry(400), json(res, 400, { error: 'bad_answer' });
+  a.answered = true; // a session's question stays on it (as "Sent to …") until /__dev/asks?vanish=<sid>
+  entry(200);
+  sendState(w);
+  return json(res, 200, { ok: true, state: 'delivered' });
+}
 
 /** POST /api/requests/<id>/decision (PHASE2.md section 4), recorded for shoot.py. */
 async function decide(req, res, w, mode, id) {
