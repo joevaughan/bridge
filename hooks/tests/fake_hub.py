@@ -7,11 +7,20 @@
 
 An answer is a dict (sent as JSON, HTTP 200) or a Reply(status, body, delay, headers).
 When the script runs out, the hub answers {"state":"gone","id":...,"reason":"hub_test_end"}.
+
+    hub = FakeHub(responder=fn)            # fn(method, path, body) -> answer, or None to use the script
+
+A responder lets one hub serve several concurrent requests (two asks at once) by path.
 """
 import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def _set(holder, value):
+    holder[0] = value
+    return value is not None
 
 
 class Reply:
@@ -21,8 +30,10 @@ class Reply:
 
 
 class FakeHub:
-    def __init__(self, script=None):
+    def __init__(self, script=None, responder=None):
         self.script = list(script or [])
+        self.responder = responder
+        self.gone_reply = {"state": "gone", "reason": "cancelled"}  # what every .../gone call gets
         self.received = []
         self.gone = []
         self.lock = threading.Lock()
@@ -51,13 +62,16 @@ class FakeHub:
 
             def _handle(self, method):
                 body = self._body()
+                holder = [None]
                 with hub.lock:
                     hub.received.append((method, self.path, dict(self.headers), body))
                     if method == "POST" and self.path.endswith("/gone"):
                         hub.gone.append(self.path)
-                        reply = Reply(200, {"ok": True})
+                        reply = Reply(200, hub.gone_reply)
                     elif self.path == "/healthz":
                         reply = Reply(200, {"ok": True})
+                    elif hub.responder is not None and _set(holder, hub.responder(method, self.path, body)):
+                        reply = holder[0]
                     elif hub.script:
                         reply = hub.script.pop(0)
                     else:

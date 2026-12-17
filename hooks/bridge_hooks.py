@@ -5,7 +5,7 @@ Stdlib only; Python 3.9+; Linux, macOS and Windows.
 
     bridge_hooks.py install --host NAME --url URL (--token T | --token-file P) [--settings P] [--dry-run]
                             [--decisions on|off] [--session-rules on|off] [--decide-url URL]
-                            [--decide-timeout SECONDS] [--config P]
+                            [--decide-timeout SECONDS] [--tools on|off] [--claude P] [--config P]
     bridge_hooks.py uninstall [--settings P] [--config P] [--dry-run]
     bridge_hooks.py status [--settings P] [--config P] [--url URL]
 
@@ -46,6 +46,15 @@ PY_CHECK = "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"
 DECIDER_NAME = "bridge_decide.py"
 DECIDER_SRC = Path(__file__).resolve().with_name(DECIDER_NAME)
 DECIDE_LOG_NAME = "decide.log"
+MCP_NAME = "bridge_mcp.py"
+MCP_SRC = Path(__file__).resolve().with_name(MCP_NAME)
+MCP_LOG_NAME = "mcp.log"
+MCP_SERVER = "bridge"            # tools are mcp__bridge__report and mcp__bridge__ask
+MCP_PERMISSION = "mcp__bridge"
+# Beside the hook scripts: present only when this installer added MCP_PERMISSION, so a
+# user's own identical entry is never removed.
+PERMISSION_MARKER = "permission-mcp__bridge.added"
+CLAUDE_TIMEOUT = 60
 DECIDE_EVENT = "PermissionRequest"
 DECIDE_MATCHER = ""
 # Seconds added to the POST timeout for the hook's own timeout: Python startup.
@@ -554,6 +563,8 @@ def dump_decide_config(cfg: dict) -> str:
     if cfg.get("decide_url"):
         out["decide_url"] = cfg["decide_url"]
     out["decide_timeout_s"] = cfg["decide_timeout_s"]
+    if cfg.get("tools"):
+        out["tools"] = True  # written only when on, so older decide hooks still read the file
     return json.dumps(out, indent=2) + "\n"
 
 
@@ -587,7 +598,8 @@ def plan_decide_config(args, decider):
     Returns (path, effective cfg or None, old_text, new_text or None, warning or None).
     new_text is None when the file is not to be written."""
     path = resolve_config_path(getattr(args, "config", None))
-    given = any(getattr(args, k, None) is not None for k in ("decisions", "session_rules", "decide_url", "decide_timeout"))
+    given = any(getattr(args, k, None) is not None
+                for k in ("decisions", "session_rules", "decide_url", "decide_timeout", "tools"))
     cfg, old_text, problem = read_decide_config(path, decider)
     if problem and given:
         raise Refused(problem + ". Nothing was changed; fix or remove that file first.")
@@ -603,7 +615,7 @@ def plan_decide_config(args, decider):
     if cfg is None and not given:
         return path, None, None, None, None  # first install, nothing asked: off, and no file
     new = dict(cfg or {"decisions": False, "session_rules": False, "decide_url": None,
-                       "decide_timeout_s": decider.TIMEOUT_DEFAULT})
+                       "decide_timeout_s": decider.TIMEOUT_DEFAULT, "tools": False})
     if args.decisions is not None:
         new["decisions"] = args.decisions == "on"
     if args.session_rules is not None:
@@ -612,11 +624,155 @@ def plan_decide_config(args, decider):
         new["decide_url"] = url
     if args.decide_timeout is not None:
         new["decide_timeout_s"] = args.decide_timeout
+    if getattr(args, "tools", None) is not None:
+        new["tools"] = args.tools == "on"
     if new["decisions"] and not new.get("decide_url"):
         raise UsageError("--decisions on needs a decide URL: pass --decide-url https://... "
                          "(http:// only for localhost or 127.0.0.1)")
+    if new.get("tools") and not new.get("decide_url"):
+        raise UsageError("--tools on needs the hub's HTTPS address: pass --decide-url https://... "
+                         "(http:// only for localhost or 127.0.0.1)")
     text = dump_decide_config(new)
     return path, new, old_text, text, None
+
+# --------------------------------------------------------------------------- tools: the MCP server (2.2)
+
+def find_claude(explicit=None):
+    """The `claude` executable: --claude, else the one on PATH, else None."""
+    if explicit:
+        p = os.path.abspath(os.path.expanduser(explicit))
+        return p if os.path.isfile(p) else None
+    found = shutil.which("claude")
+    return os.path.abspath(found) if found else None
+
+
+def build_mcp_entry(host: str, token, config: Path, token_file=None, python=None, server=None) -> dict:
+    """The stdio server entry for `claude mcp add-json` (no timeout, no env)."""
+    exe, prefix = python or (sys.executable, [])
+    args = list(prefix) + [str(server or MCP_SRC), "--host", host]
+    args += ["--token-file", token_file] if token_file else ["--token", token]
+    args += ["--config", str(config)]
+    return {"type": "stdio", "command": exe, "args": args}
+
+
+def claude_commands(entry):
+    """[(argv after `claude`, what it does)] for turning tools on (entry) or off (None)."""
+    remove = (["mcp", "remove", "--scope", "user", MCP_SERVER], "remove any earlier registration")
+    if entry is None:
+        return [remove]
+    return [remove, (["mcp", "add-json", "--scope", "user", MCP_SERVER,
+                      json.dumps(entry, separators=(",", ":"))], "register the server")]
+
+
+_CMD_UNSAFE = re.compile(r'[%^&|<>!]')
+
+
+def _cmd_shim_problem(claude: str, argv) -> str:
+    """A .cmd/.bat claude (npm on Windows) runs through cmd.exe, which changes some characters."""
+    if claude.lower().endswith((".cmd", ".bat")) and any(_CMD_UNSAFE.search(a) for a in argv):
+        return ("%s is a batch file, and the server entry contains a character cmd.exe would change "
+                "(one of %% ^ & | < > !); use Claude Code's native build or paths without them" % claude)
+    return ""
+
+
+def run_claude(claude: str, argv):
+    """(returncode, combined output). Arguments as a list: no shell, no quoting by us."""
+    try:
+        proc = subprocess.run([claude] + list(argv), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=CLAUDE_TIMEOUT)
+        return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "could not run %s: %s" % (claude, exc)
+
+
+def _masked(text: str, secrets) -> str:
+    for secret in sorted({x for x in secrets if x}, key=len, reverse=True):
+        text = text.replace(secret, mask(secret))
+    return text
+
+
+def show_cmd(claude: str, argv, secrets=()) -> str:
+    """The command line as it would be typed on this OS (POSIX shell quoting, or Windows rules)."""
+    if os.name == "nt":
+        text = subprocess.list2cmdline([claude] + list(argv))
+    else:
+        import shlex
+        text = " ".join(shlex.quote(a) for a in [claude] + list(argv))
+    return _masked(text, secrets)
+
+
+def _first_line(text: str, secrets=()) -> str:
+    line = text.splitlines()[0][:300] if text else "no output"
+    return _masked(line, secrets)
+
+
+def set_tools(claude, entry, dry_run: bool, out, secrets=()) -> bool:
+    """Register (entry) or unregister (None) the server through `claude mcp`. True on success."""
+    for argv, what in claude_commands(entry):
+        problem = _cmd_shim_problem(claude, argv)
+        if problem:
+            out.write("  tools: NOT registered: %s\n" % problem)
+            return False
+    ok = True
+    for argv, what in claude_commands(entry):
+        if dry_run:
+            out.write("Would run (%s): %s\n" % (what, show_cmd(claude, argv, secrets)))
+            continue
+        code, text = run_claude(claude, argv)
+        if argv[1] == "remove":
+            if code != 0 and "No MCP server" not in text:
+                out.write("  tools: `claude mcp remove` said: %s\n" % _first_line(text, secrets))
+            continue
+        if code != 0:
+            out.write("  tools: `claude mcp add-json` failed (exit %d): %s\n" % (code, _first_line(text, secrets)))
+            ok = False
+    return ok
+
+
+def apply_permission(data: dict, want: bool, marker: Path, dry_run: bool) -> str:
+    """Add or remove MCP_PERMISSION in permissions.allow; returns "added", "removed" or "".
+
+    Added only when absent (the marker then records that this installer added it); removed
+    only when the marker says so, so a user's own identical entry stays."""
+    perms = data.get("permissions")
+    if perms is not None and not isinstance(perms, dict):
+        raise Refused("'permissions' in the settings file is not an object. Nothing was changed.")
+    allow = (perms or {}).get("allow")
+    if allow is not None and not isinstance(allow, list):
+        raise Refused("'permissions.allow' in the settings file is not an array. Nothing was changed.")
+    if want:
+        if allow is not None and MCP_PERMISSION in allow:
+            return ""
+        data.setdefault("permissions", {}).setdefault("allow", []).append(MCP_PERMISSION)
+        if not dry_run:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(MCP_PERMISSION + "\n", encoding="utf-8")
+        return "added"
+    if not marker.is_file():
+        return ""
+    if allow is not None and MCP_PERMISSION in allow:
+        allow.remove(MCP_PERMISSION)
+        if not allow:
+            del data["permissions"]["allow"]
+            if not data["permissions"]:
+                del data["permissions"]
+    if not dry_run:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+    return "removed"
+
+
+def claude_knows_server(claude):
+    """(True/False/None, detail) from `claude mcp get bridge` (None: could not ask)."""
+    if not claude:
+        return None, "claude is not on PATH"
+    code, text = run_claude(claude, ["mcp", "get", MCP_SERVER])
+    if code != 0:
+        return False, _first_line(text)
+    status = [ln.strip() for ln in text.splitlines() if ln.strip().lower().startswith("status")]
+    return True, (status[0] if status else "listed")
 
 # --------------------------------------------------------------------------- validation
 
@@ -757,6 +913,7 @@ def cmd_install(args, out) -> int:
             raise UsageError("cannot read --token-file: %s" % exc)
     validate_token(token)
     decider = _load_decider()
+    old_cfg = read_decide_config(resolve_config_path(getattr(args, "config", None)), decider)[0]
     cfg_path, cfg, cfg_old, cfg_new, cfg_warning = plan_decide_config(args, decider)
     python = choose_python(args.python)
     path = resolve_settings_path(args.settings)
@@ -773,13 +930,16 @@ def cmd_install(args, out) -> int:
                                               Path(os.path.abspath(str(cfg_path))), token_file=token_file,
                                               python=python, decider=decide_script)
     apply_decide(data, decide_handler)
-    new_text = dump(data)
     if cfg_warning:
         out.write("WARNING: %s. The decide hook is not registered.\n" % cfg_warning)
     # The scripts and the config go in place before the settings that point at them.
     _install_poster(poster, args.dry_run, out)
     if decisions_on:
         _install_poster(decide_script, args.dry_run, out, DECIDER_SRC)
+    tools_note = _install_tools(args, out, cfg, old_cfg, cfg_path, data, path, python, token, token_file, secrets)
+    if tools_note is not None and cfg is not None and cfg_new is not None:
+        cfg_new = dump_decide_config(cfg)
+    new_text = dump(data)
     cfg_changed = cfg_new is not None and cfg_new != cfg_old
     if cfg_changed:
         if args.dry_run:
@@ -811,6 +971,47 @@ def cmd_install(args, out) -> int:
     return EXIT_OK
 
 
+def _install_tools(args, out, cfg, old_cfg, cfg_path, data, path, python, token, token_file, secrets):
+    """Tools (2.2): touched only when --tools is given or they are already on. Returns a note or None.
+
+    Mutates cfg["tools"] to what really happened, and data's permissions.allow."""
+    was_on = bool(old_cfg and old_cfg.get("tools"))
+    want = bool(cfg and cfg.get("tools"))
+    if not (want or args.tools == "off" or was_on):
+        return None
+    claude = find_claude(getattr(args, "claude", None))
+    marker = bridge_dir(path) / PERMISSION_MARKER
+    if want and not claude:
+        cfg["tools"] = was_on
+        note = "claude is not on PATH (or --claude), so tools were left %s" % ("on" if was_on else "off")
+    elif want:
+        decide_script = bridge_dir(path) / DECIDER_NAME
+        mcp_script = bridge_dir(path) / MCP_NAME
+        _install_poster(decide_script, args.dry_run, out, DECIDER_SRC)  # the server uses its rules
+        _install_poster(mcp_script, args.dry_run, out, MCP_SRC)
+        entry = build_mcp_entry(args.host, None if token_file else token, Path(os.path.abspath(str(cfg_path))),
+                                token_file=token_file, python=python, server=mcp_script)
+        if set_tools(claude, entry, args.dry_run, out, secrets):
+            apply_permission(data, True, marker, args.dry_run)
+            note = "on: server '%s' registered at user scope with %s; %s allowed" % (MCP_SERVER, claude, MCP_PERMISSION)
+        else:
+            cfg["tools"] = False
+            apply_permission(data, False, marker, args.dry_run)
+            note = "OFF: the server could not be registered (see above)"
+    else:
+        if claude:
+            set_tools(claude, None, args.dry_run, out, secrets)
+            note = "off: server '%s' removed from Claude Code" % MCP_SERVER
+        else:
+            note = ("off in %s, so new sessions get no tools; claude is not on PATH, so its registration "
+                    "(if any) was not removed" % cfg_path)
+        if cfg is not None:
+            cfg["tools"] = False
+        apply_permission(data, False, marker, args.dry_run)
+    out.write("  tools: %s\n" % note)
+    return note
+
+
 def _describe_decisions(cfg, cfg_path: Path, out) -> None:
     if not cfg:
         out.write("  decisions: off (%s)\n" % cfg_path)
@@ -822,7 +1023,8 @@ def _describe_decisions(cfg, cfg_path: Path, out) -> None:
 
 
 def _remove_bridge_dir(d: Path, dry_run: bool, out) -> None:
-    files = [d / POSTER_NAME, d / LOG_NAME, d / DECIDER_NAME, d / DECIDE_LOG_NAME]
+    files = [d / POSTER_NAME, d / LOG_NAME, d / DECIDER_NAME, d / DECIDE_LOG_NAME, d / MCP_NAME, d / MCP_LOG_NAME,
+             d / PERMISSION_MARKER]
     present = [f for f in files if f.is_file()]
     if not present:
         return
@@ -846,7 +1048,8 @@ def cmd_uninstall(args, out) -> int:
     secrets = _old_tokens(data)
     removed = apply_uninstall(data)
     cfg_path = resolve_config_path(getattr(args, "config", None))
-    if not removed:
+    perm = _uninstall_tools(args, data, path, cfg_path, out)
+    if not removed and not perm:
         _remove_bridge_dir(bridge_dir(path), args.dry_run, out)
         out.write("Nothing to do: no Bridge hooks found in %s.\n" % path)
         _say_config_kept(cfg_path, out)
@@ -862,6 +1065,23 @@ def cmd_uninstall(args, out) -> int:
         out.write("  backup: %s\n" % backup)
     _say_config_kept(cfg_path, out)
     return EXIT_OK
+
+
+def _uninstall_tools(args, data, path, cfg_path, out) -> str:
+    """Unregister the MCP server (when this host had tools) and drop the permission we added."""
+    d = bridge_dir(path)
+    cfg = read_decide_config(cfg_path, _load_decider())[0]
+    had = (d / PERMISSION_MARKER).is_file() or (d / MCP_NAME).is_file() or bool(cfg and cfg.get("tools"))
+    if not had:
+        return ""
+    claude = find_claude(getattr(args, "claude", None))
+    if claude:
+        set_tools(claude, None, args.dry_run, out, _old_tokens(data))
+        out.write("  tools: server '%s' removed from Claude Code\n" % MCP_SERVER)
+    else:
+        out.write("  tools: claude is not on PATH, so the server '%s' could not be unregistered; run "
+                  "`claude mcp remove --scope user %s` yourself\n" % (MCP_SERVER, MCP_SERVER))
+    return apply_permission(data, False, d / PERMISSION_MARKER, args.dry_run)
 
 
 def _say_config_kept(cfg_path: Path, out) -> None:
@@ -968,6 +1188,7 @@ def cmd_status(args, out) -> int:
     else:
         out.write("hub: not checked (no --url and nothing installed)\n")
     _status_decisions(args, data, out)
+    _status_tools(args, data, path, out)
     if ours and verdict is True:
         out.write("RESULT: OK. This host's events reach the hub.\n")
     elif ours and verdict is False:
@@ -1006,6 +1227,36 @@ def _status_decisions(args, data: dict, out) -> None:
                   % (cfg["decide_url"] + "/healthz", "reachable" if ok else "unreachable", why))
 
 
+def _status_tools(args, data: dict, path: Path, out) -> None:
+    """Lines about the report and ask tools. They never change the RESULT verdict."""
+    cfg = read_decide_config(resolve_config_path(getattr(args, "config", None)), _load_decider())[0]
+    on = bool(cfg and cfg.get("tools"))
+    out.write("tools: %s\n" % ("on" if on else "off"))
+    script = bridge_dir(path) / MCP_NAME
+    allow = (data.get("permissions") or {}).get("allow") if isinstance(data.get("permissions"), dict) else None
+    allowed = isinstance(allow, list) and MCP_PERMISSION in allow
+    if not on and not script.is_file() and not (bridge_dir(path) / PERMISSION_MARKER).is_file():
+        return
+    known, detail = claude_knows_server(find_claude(getattr(args, "claude", None)))
+    if known is None:
+        out.write("  Claude Code: not asked (%s)\n" % detail)
+    elif known:
+        out.write("  Claude Code knows the server '%s' (%s)\n" % (MCP_SERVER, detail))
+    else:
+        out.write("  Claude Code does NOT list the server '%s' (%s)%s\n"
+                  % (MCP_SERVER, detail, "; run install again" if on else ""))
+    if on:
+        if not script.is_file():
+            out.write("  PROBLEM: script not found: %s; run install again.\n" % script)
+        out.write("  permission %s: %s\n" % (MCP_PERMISSION, "allowed" if allowed else
+                                           "NOT in permissions.allow, so the tools will ask before each use"))
+        if not cfg.get("decisions"):
+            ok, why = check_health(cfg["decide_url"])
+            out.write("  hub %s/healthz: %s (%s)\n" % (cfg["decide_url"], "reachable" if ok else "unreachable", why))
+    elif known:
+        out.write("  NOTE: tools are off, so the server lists no tools; run install --tools off to unregister it.\n")
+
+
 def build_parser():
     p = _Parser(prog="bridge_hooks.py", description="Install the Bridge hooks into the Claude Code user settings file.")
     sub = p.add_subparsers(dest="command", parser_class=_Parser)
@@ -1027,11 +1278,16 @@ def build_parser():
     i.add_argument("--decide-url", help="hub URL for decisions: https://..., or http:// for localhost/127.0.0.1 only")
     i.add_argument("--decide-timeout", type=int, metavar="SECONDS",
                    help="how long the decide hook may wait, 60..86400 (default: keep; 43200 on a first install)")
+    i.add_argument("--tools", choices=("on", "off"),
+                   help="the Bridge's report and ask tools for every session (default: keep; off on a first install)")
+    i.add_argument("--claude", help="the claude executable used to register the tools (default: the one on PATH)")
     i.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")
     u = sub.add_parser("uninstall", parents=[common], help="remove the Bridge hooks")
+    u.add_argument("--claude", help="the claude executable used to unregister the tools (default: the one on PATH)")
     u.add_argument("--dry-run", action="store_true", help="show a diff, write nothing")
     s = sub.add_parser("status", parents=[common], help="show what is installed and whether the hub answers")
     s.add_argument("--url", help="hub base URL to check (default: the installed one)")
+    s.add_argument("--claude", help="the claude executable to ask about the tools (default: the one on PATH)")
     return p
 
 

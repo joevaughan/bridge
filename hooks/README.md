@@ -13,7 +13,8 @@ hook's input JSON to the collector.
 
 What is in this directory: `bridge_hooks.py` (installer, Python 3.9+, stdlib only),
 `bridge_post.py` (the hook script the installer copies into place), `bridge_decide.py` (the decide
-hook, only used on a host that opted in to decisions; see *Decisions* below), `install.sh` / `install.ps1`
+hook, only used on a host that opted in to decisions; see *Decisions* below), `bridge_mcp.py` (the
+`report` and `ask` tools; see *Tools* below), `install.sh` / `install.ps1`
 (wrappers), `bridge-session` / `bridge-session.ps1` (label helpers), `example-settings.json`
 (generated output), `tests/`.
 
@@ -297,6 +298,95 @@ outcome. It never contains the tool's input, answers, messages or the token. Kep
 the hub, so the card clears). `refused: …` means the hook did not ask the hub at all (decisions off,
 `hooks.json` missing or invalid, request over 256 KB).
 
+## Tools: report and ask (Phase 2.2)
+
+With tools on, every Claude Code session on this host gets two tools from a small MCP server,
+`bridge_mcp.py` (server name `bridge`, so the tools are `mcp__bridge__report` and
+`mcp__bridge__ask`). Contract: `docs/PHASE2.md`, increment 2.2, sections 8 and 9.
+
+- **`report`** tells Joe something without waiting: a piece of work is `done`, something is ready to
+  `review`, the agent is `blocked` (or something failed), or `progress` on a long job. It appears on
+  the Bridge under that session. It returns at once and never fails the agent's work: if the hub
+  cannot be reached the agent is told the report was not recorded and carries on.
+- **`ask`** puts a question (with the context needed to answer it and optional choices) on the
+  Bridge and **waits** for Joe's answer, for hours if need be. While it waits it sends Claude Code a
+  progress notification every 25 s, so the call is never ended as idle. After two minutes Claude Code
+  moves the call to the background and the session stays usable; when Joe answers, Claude wakes by
+  itself with `Joe's answer (from the Bridge): …`. If the session ends or the call is cancelled
+  (Esc), the server tells the hub and the card clears. If the hub cannot be reached for 5 minutes the
+  agent is told to ask in the conversation instead.
+
+The server's instructions (read by every session) tell the agent when to report, to write for
+someone who has not read the session, and after `ask` to stop and wait.
+
+**Safety, in plain words.**
+
+- **It only talks to the hub.** The server never reads files, runs anything, or returns anything to
+  the agent but a few fixed sentences, with Joe's answer inside one of them. The answer is cleaned
+  (control characters removed, at most 4000 characters) and treated as text.
+- **Same network rules as the decide hook**, from the same code (`bridge_decide.py`, which the server
+  imports from beside itself): HTTPS with certificates checked (`http://` only for localhost), no
+  redirects, proxy variables ignored, this host's own token.
+- **Arguments are checked and cut** to the contract's limits before anything is sent, counted as the
+  hub counts them (UTF-16 units).
+- **This host decides.** `"tools": true` in `~/.config/bridge/hooks.json` is read when a session
+  starts its server; with `false` (or an invalid file, or no token) the server still runs but offers
+  no tools, so new sessions lose them without touching Claude Code's config.
+- **No permission dialogs, and nothing of yours removed.** The installer adds `mcp__bridge` to
+  `permissions.allow` in `~/.claude/settings.json` only if it is not there, and records that it did
+  (the file `bridge/permission-mcp__bridge.added` beside the scripts); it removes the entry later
+  only when that record exists, so an entry you added yourself stays.
+
+**Turn it on** (on the host, in the checkout's `hooks/` directory, with your normal install
+arguments). It needs the hub's HTTPS address (`--decide-url`, the same one decisions use) and
+`claude` on `PATH` (or `--claude PATH`):
+
+```sh
+./install.sh install --host pyra --url http://fawkes.8ty20.net:8700 --token-file ~/.bridge-token \
+    --tools on --decide-url https://bridge.8ty20.net --dry-run
+./install.sh install --host pyra --url http://fawkes.8ty20.net:8700 --token-file ~/.bridge-token \
+    --tools on --decide-url https://bridge.8ty20.net
+./install.sh status
+```
+
+On Windows: `.\install.ps1 install ... -Tools on -DecideUrl https://bridge.8ty20.net`.
+
+What `--tools on` does: copies `bridge_mcp.py` and `bridge_decide.py` beside `bridge_post.py`;
+runs `claude mcp remove --scope user bridge` then
+`claude mcp add-json --scope user bridge '{"type":"stdio","command":…,"args":[…]}'` (the same Python
+as the hooks, with `--host`, `--token-file` and `--config`; no time-out), with arguments passed as a
+list, never through a shell; adds `mcp__bridge` to `permissions.allow`; writes `"tools": true` to
+`hooks.json`. `--dry-run` prints each `claude` command line exactly (token masked) and changes
+nothing. Re-running `install` without `--tools` keeps tools as they are (and registers the server
+again, in case the Python or the script moved). Claude Code's own config (`~/.claude.json`) is only
+ever changed by `claude mcp` itself.
+
+If `claude` is not found, the installer says so, leaves tools as they were and does everything
+else. If `claude` is npm's `claude.cmd` on Windows, it refuses to register when the server entry
+contains a character `cmd.exe` would alter (`% ^ & | < > !`); Claude Code's native build has no
+such limit.
+
+**Turn it off:** `install ... --tools off` (unregisters the server, removes the permission it
+added, sets `hooks.json` off). For new sessions only, without touching Claude Code: remove
+`"tools": true` from `hooks.json`. `uninstall` also unregisters the server and removes the
+permission it added.
+
+**`status`** adds `tools: on|off`, whether Claude Code knows the server (`claude mcp get bridge`,
+which also starts it once to check it), whether `mcp__bridge` is allowed, and the hub's
+`/healthz`.
+
+**The log**, `bridge/mcp.log` beside the script: one line per call, UTC time, tool, outcome; never
+the text of a report, a question or an answer, nor the token. Kept under 64 KB.
+
+```
+2026-12-17T10:41:12Z report reported done
+2026-12-17T10:41:12Z report not recorded: HTTP 429
+2026-12-17T10:41:18Z ask answered (option)
+2026-12-17T10:41:21Z ask cancelled
+2026-12-17T10:52:40Z ask gone: input closed
+2026-12-17T11:03:02Z ask gave up: no contact
+```
+
 ## What this does NOT do
 
 - The reporting hook never answers, approves or denies a permission prompt, and never blocks
@@ -311,7 +401,7 @@ the hub, so the card clears). `refused: …` means the hook did not ask the hub 
 
 ```sh
 cd hooks
-python3 -m unittest discover -s tests -v      # installer, reporting hook and decide hook, 126 tests
+python3 -m unittest discover -s tests -v      # installer, reporting hook, decide hook, MCP server
 bash tests/test_bridge_session.sh             # bridge-session against a real tmux + fake claude
 ```
 
@@ -319,4 +409,6 @@ The hook-script tests run the generated handler the way Claude Code does (`comma
 on stdin) against a local fake hub. The decide hook's tests (`test_bridge_decide.py`) use
 `tests/fake_hub.py`, which answers with any scripted sequence and records what it received; they
 include a hostile hub (altered input, extra permissions, bad indexes, redirects, malformed answers)
-and real processes signalled while they wait.
+and real processes signalled while they wait. The MCP server's tests (`test_bridge_mcp.py`) drive
+the real server over stdio as Claude Code would; the installer's tools tests use a fake `claude`
+that records its arguments, so this machine's Claude Code configuration is never touched.

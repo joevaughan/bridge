@@ -45,7 +45,8 @@ LABEL_VAR = "BRIDGE_LABEL"
 LOG_NAME = "decide.log"
 LOG_MAX = 64 * 1024
 
-CONFIG_KEYS = {"decisions": bool, "session_rules": bool, "decide_url": str, "decide_timeout_s": int}
+CONFIG_KEYS = {"decisions": bool, "session_rules": bool, "decide_url": str, "decide_timeout_s": int,
+               "tools": bool}  # "tools": the MCP server, bridge_mcp.py (PHASE2.md 8.1)
 CONFIG_MAX_BYTES = 64 * 1024
 TIMEOUT_MIN, TIMEOUT_MAX, TIMEOUT_DEFAULT = 60, 86400, 43200
 
@@ -196,13 +197,14 @@ def parse_config(raw: bytes) -> dict:
         "session_rules": data.get("session_rules", False),
         "decide_url": None,
         "decide_timeout_s": data.get("decide_timeout_s", TIMEOUT_DEFAULT),
+        "tools": data.get("tools", False),
     }
     if not TIMEOUT_MIN <= cfg["decide_timeout_s"] <= TIMEOUT_MAX:
         raise ValueError("decide_timeout_s out of range")
     if "decide_url" in data:
         cfg["decide_url"] = validate_decide_url(data["decide_url"])
-    if cfg["decisions"] and not cfg["decide_url"]:
-        raise ValueError("decisions on without decide_url")
+    if (cfg["decisions"] or cfg["tools"]) and not cfg["decide_url"]:
+        raise ValueError("decisions or tools on without decide_url")
     return cfg
 
 
