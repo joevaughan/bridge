@@ -36,7 +36,8 @@ import {
 import { Live, LiveTimings, Person } from './live';
 import { Decisions, DecideTimings, parseHookRequest, DECIDE_BODY_MAX, DECISION_BODY_MAX } from './decide';
 import { AgentTools, ToolTimings, parseReport, parseAsk, reportItem, KINDS, TOOL_BODY_MAX, ANSWER_BODY_MAX } from './tools';
-import { isBlocking, isStale, toApi } from './state';
+import { isBlocking, isStale, toApi, interruptSession } from './state';
+import { Steering, SteerTimings, LAUNCH_BODY_MAX, STEER_BODY_MAX } from './steer';
 
 export interface AppOptions {
   port: number;
@@ -73,6 +74,8 @@ export interface AppOptions {
   decideTimings?: Partial<DecideTimings>;
   /** Tests: the 2.2 long-poll and question time-outs (PHASE2.md section 9). */
   toolTimings?: Partial<ToolTimings>;
+  /** Tests: the 2.3 launch time-outs (PHASE2.md section 16). */
+  steerTimings?: Partial<SteerTimings>;
 }
 
 export interface RunningApp {
@@ -84,6 +87,8 @@ export interface RunningApp {
   decisions: Decisions;
   /** 2.2: questions and reports (read by tests). */
   tools: AgentTools;
+  /** 2.3: launches and steering (read by tests). */
+  steering: Steering;
 }
 
 const BODY_LIMIT = 1024 * 1024;
@@ -106,6 +111,9 @@ const DECIDE_RE = /^\/hooks\/decide(?:\/([A-Za-z0-9_-]{1,64})(\/gone)?)?$/;
 const ASK_HOOK_RE = /^\/hooks\/ask(?:\/([A-Za-z0-9-]{1,64})(\/gone)?)?$/;
 const ANSWER_RE = /^\/api\/asks\/([^/]{1,100})\/answer$/;
 const READ_RE = /^\/api\/reports\/([^/]{1,100})\/read$/;
+const LAUNCH_TRUST_RE = /^\/api\/launches\/([^/]{1,100})\/trust$/;
+const STEER_RE = /^\/api\/sessions\/([^/]{1,600})\/(prompt|interrupt|end|mode)$/;
+const HOST_FOLDERS_RE = /^\/api\/hosts\/([A-Za-z0-9._-]{1,64})\/(folders|dirs)$/;
 const REPORTS_DEFAULT = 50;
 const REPORTS_MAX = 200;
 const TERMINAL_LOG_DEFAULT = 50;
@@ -320,30 +328,45 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     // sees its status as `needs_input`; the stored hook status, and `detail`, are untouched.
     const needs = (s: ApiSession) => tools.anyNeeds && tools.needsYou(s.id, s.host);
     if (!person) {
-      if (!tools.anyNeeds) return base;
-      return base.map((s) => (needs(s) ? { ...s, status: 'needs_input' as const, needs_you: true } : s));
+      // 2.3: a host token (agent-shell) sees an interrupted session as `done`: ready for you, not blocking, not working.
+      return base.map((s) => {
+        if (needs(s)) return { ...s, status: 'needs_input' as const, needs_you: true };
+        if (s.status === 'interrupted') return { ...s, status: 'done' as const };
+        return s;
+      });
     }
     // 2.1: `request` only while one is shown, and only ever for a signed-in person (never a host token).
     // 2.2: likewise `ask` (a pending question) and `report` (the latest report).
-    if (!decisions.any && !tools.anyFields && !tools.anyNeeds) return base;
+    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes) return base;
     return base.map((s) => {
       const request = decisions.any ? decisions.requestFor(s.id, s.host) : undefined;
       const f = tools.anyFields ? tools.fieldsFor(s.id, s.host) : {};
       const n = needs(s);
-      return n || request || f.ask || f.report
-        ? { ...s, ...(n ? { needs_you: true } : {}), ...(request ? { request } : {}), ...(f.ask ? { ask: f.ask } : {}), ...(f.report ? { report: f.report } : {}) }
+      // 2.3: `steer: true` when the host can steer and the hub holds the session's pane.
+      const st = steering.anyPanes && steering.sessionSteer(s);
+      return n || request || f.ask || f.report || st
+        ? {
+            ...s,
+            ...(n ? { needs_you: true } : {}),
+            ...(request ? { request } : {}),
+            ...(f.ask ? { ask: f.ask } : {}),
+            ...(f.report ? { report: f.report } : {}),
+            ...(st ? { steer: true } : {}),
+          }
         : s;
     });
   }
 
-  function hostList(): HostSeen[] {
+  function hostList(person = false): HostSeen[] {
     const list = [...hosts.values()].sort((a, b) => a.host.localeCompare(b.host));
     const withAuth = exposeTokenKind ? list.map((h) => ({ ...h, ...(hostAuth.get(h.host) ?? { token: 'none', shared_uses: 0 }) })) : list;
     // 1.3: `agent` only for hosts whose agent has connected since the hub started.
     if (!live.everConnected) return withAuth;
     return withAuth.map((h) => {
       const agent = live.agentInfo(h.host);
-      return agent ? { ...h, agent } : h;
+      // 2.3, for a person only: `can` and `launch` when the host's connected agent has the launch or steer cap.
+      const extra = person ? steering.hostFields(h.host) : {};
+      return agent ? { ...h, agent, ...extra } : h;
     });
   }
 
@@ -378,6 +401,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     },
     changed: () => scheduleBroadcast(),
     timings: opts.liveTimings,
+    launchFrame: (host, f) => steering.onLaunchFrame(host, f),
+    hostState: (host, connected) => steering.onHostState(host, connected),
   });
 
   // ---- 2.1: pending tool requests (PHASE2.md section 4) ----------------------------
@@ -395,6 +420,32 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       for (const c of clients) if (streamOwner.has(c)) c.write(`event: report\ndata: ${data}\n\n`);
     },
     timings: opts.toolTimings,
+  });
+
+  // ---- 2.3: launches and steering (PHASE2.md sections 14 to 16) ----------------------
+  const steering = new Steering({
+    store,
+    live,
+    log,
+    now,
+    registry: () => registryState().registry,
+    session: (id) => {
+      const s = sessions.get(id);
+      return s && !isDropped(s, now()) ? s : undefined;
+    },
+    updateSession: (s) => {
+      sessions.set(s.id, s);
+      store.saveSession(s);
+      scheduleBroadcast();
+    },
+    launchEvent: (ev) => {
+      const data = JSON.stringify(ev);
+      for (const c of clients) if (streamOwner.has(c)) c.write(`event: launch\ndata: ${data}\n\n`);
+      scheduleBroadcast();
+    },
+    changed: () => scheduleBroadcast(),
+    interrupt: interruptSession,
+    timings: opts.steerTimings,
   });
 
   /**
@@ -422,7 +473,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const n = tools.needsYou(s.id, s.host);
       if (s.stale && !n) continue;
       if (isBlocking(s) || n) c.blocking++;
-      else if (s.status === 'done') c.yourTurn++;
+      else if (s.status === 'done' || s.status === 'interrupted') c.yourTurn++;
       else if (s.status === 'working') c.working++;
     }
     return c;
@@ -459,19 +510,20 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     // 2.2: reports and questions older than 30 days.
     store.pruneAsksReports(t);
     tools.reload();
+    store.pruneLaunchesSteering(t);
   }
   dropAndPrune();
 
   function statePayload(person = false): string {
     const list = visibleSessions(sessions.values(), now());
     const c = counts(list);
-    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: decorate(list, person), hosts: hostList() });
+    return JSON.stringify({ blocking: c.blocking, yourTurn: c.yourTurn, working: c.working, sessions: decorate(list, person), hosts: hostList(person) });
   }
 
   /** 2.1: a person's streams get `request`; host-token streams (agent-shell's tray) never do. */
   function payloads(): { person: string; other: string; key: string } {
     const other = statePayload(false);
-    const person = decisions.any || tools.anyFields ? statePayload(true) : other;
+    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected ? statePayload(true) : other;
     return { person, other, key: person === other ? other : person + '\u0000' + other };
   }
 
@@ -644,13 +696,16 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         const ts = eventTime || new Date(now()).toISOString();
         const id = obj.session_id as string;
         const name = (obj.hook_event_name as string).slice(0, 100);
-        const prev = sessions.get(id);
+        const stored = sessions.get(id);
+        // 2.3: `interrupted` (set by the hub) is replaced by the next real hook event, as if ready.
+        const prev = stored && stored.status === 'interrupted' ? { ...stored, status: 'done' as const } : stored;
         const next = applyEvent(prev, { host, label }, obj, ts);
         sessions.set(id, next);
         store.saveSession(next);
         store.saveEvent(ts, id, host, name, raw);
         decisions.onEvent(host, id, name, typeof obj.agent_id === 'string' ? obj.agent_id.slice(0, 100) : '', typeof obj.tool_name === 'string' ? obj.tool_name : '');
         tools.onEvent(host, id, name, obj);
+        steering.onEvent(host, id, name, obj);
         recordTransition(eventTransition(prev, next, ts));
         seen(host, ts, 'event', tokenKind);
         line = `${ts} ${logSafe(host)} ${logSafe(next.label || next.project || id.slice(0, 8))} ${logSafe(name)} -> ${next.status}`;
@@ -820,7 +875,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return true;
     }
     if (p === '/api/hosts') {
-      json(res, 200, { hosts: hostList() });
+      json(res, 200, { hosts: hostList(person) });
       return true;
     }
     if (p === '/api/registry') {
@@ -865,7 +920,10 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (p === '/hooks/report' || p === '/hooks/ask' || p.startsWith('/hooks/ask/')) return handleToolHook(req, res, p);
     if (mode !== 'off') return signinHandler(req, res, url, p);
     // 2.1: decisions exist only in sign-in mode.
-    if (DECISION_RE.test(p) || ANSWER_RE.test(p) || READ_RE.test(p) || p === '/api/reports/read-all' || p === '/api/reports' || p === '/api/asks') {
+    if (
+      DECISION_RE.test(p) || ANSWER_RE.test(p) || READ_RE.test(p) || p === '/api/reports/read-all' || p === '/api/reports' || p === '/api/asks' ||
+      p === '/api/launches' || p === '/api/steer-log' || LAUNCH_TRUST_RE.test(p) || STEER_RE.test(p) || HOST_FOLDERS_RE.test(p)
+    ) {
       req.resume();
       return json(res, 403, SIGN_IN_REQUIRED);
     }
@@ -962,6 +1020,21 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const rm = READ_RE.exec(p);
     if (rm && rm[1] !== 'read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.read(rm[1], user));
     if (p === '/api/reports/read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.readAll(user));
+    // 2.3: launching and steering.
+    if (p === '/api/launches' && method === 'POST') return personAction(req, res, w, 'launch', LAUNCH_BODY_MAX, (raw, user) => steering.launch(raw, user));
+    const tr = LAUNCH_TRUST_RE.exec(p);
+    if (tr) return personAction(req, res, w, 'trust', 1024, (raw, user) => steering.trust(tr[1], raw, user));
+    const sm = STEER_RE.exec(p);
+    if (sm) {
+      let id: string;
+      try {
+        id = decodeURIComponent(sm[1]);
+      } catch {
+        req.resume();
+        return empty(res, 400);
+      }
+      return personAction(req, res, w, 'steer', STEER_BODY_MAX, (raw, user) => steering.steer(id, sm[2] as 'prompt' | 'interrupt' | 'end' | 'mode', raw, user));
+    }
     const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
     if (dm) {
       req.resume();
@@ -991,8 +1064,28 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       if (apiRead(req, res, url, p, w.kind === 'person')) return;
       // 1.3, person only.
       const tm = TRANSCRIPT_RE.exec(p);
-      if (tm || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || p === '/api/reports' || p === '/api/asks') {
+      const hf = HOST_FOLDERS_RE.exec(p);
+      if (tm || hf || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || p === '/api/reports' || p === '/api/asks' || p === '/api/launches' || p === '/api/steer-log') {
         if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
+        if (p === '/api/launches') return json(res, 200, steering.launches());
+        if (p === '/api/steer-log') {
+          const limit = intParam(url, 'limit');
+          if (limit === null || (limit !== undefined && (limit < 1 || limit > TERMINAL_LOG_MAX))) return empty(res, 400);
+          return json(res, 200, steering.steerLog(limit ?? TERMINAL_LOG_DEFAULT));
+        }
+        if (hf) {
+          if (hf[2] === 'folders') {
+            const r = steering.folders(hf[1]);
+            return json(res, r.status, r.body);
+          }
+          const paths = url.searchParams.getAll('path');
+          if (paths.length !== 1) return json(res, 400, { error: 'bad_path' });
+          steering.dirs(hf[1], paths[0]).then(
+            (r) => json(res, r.status, r.body),
+            () => json(res, 500, { error: 'internal' }),
+          );
+          return;
+        }
         if (p === '/api/decision-log') return handleDecisionLog(res, url);
         if (p === '/api/reports') return handleReports(res, url);
         if (p === '/api/asks') return json(res, 200, { asks: tools.pendingList(), undelivered: tools.lostList() });
@@ -1169,7 +1262,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     w: Who,
     action: string,
     max: number,
-    run: (raw: string, username: string) => { status: number; body: unknown },
+    run: (raw: string, username: string) => { status: number; body: unknown } | Promise<{ status: number; body: unknown }>,
   ): void {
     if (req.method !== 'POST') {
       req.resume();
@@ -1194,8 +1287,14 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const username = w.row.username || w.row.sub;
     readBody(req, res, max).then((buf) => {
       if (!buf) return;
-      const r = run(buf.toString('utf8'), username);
-      json(res, r.status, r.body);
+      Promise.resolve(run(buf.toString('utf8'), username)).then(
+        (r) => {
+          if (!res.headersSent && !res.destroyed) json(res, r.status, r.body);
+        },
+        () => {
+          if (!res.headersSent && !res.destroyed) json(res, 500, { error: 'internal' });
+        },
+      );
     });
   }
 
@@ -1425,6 +1524,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     streamOwner.clear();
     decisions.close();
     tools.close();
+    steering.close();
     await live.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -1447,7 +1547,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
       // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
       oidc?.start();
-      resolve({ port, close, live, decisions, tools });
+      resolve({ port, close, live, decisions, tools, steering });
     });
   });
 }

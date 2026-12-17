@@ -37,6 +37,10 @@ src/
   transcript.ts   1.3: transcript items, merge and paging rules, error words (pure, tested)
   drawerkeys.ts   1.3: keyboard rules for cards and drawer (pure, tested)
   RequestCard.tsx 2.1: a pending request on a card: what it wants, Allow / Deny / Always, questions
+  NewSession.tsx  2.3: the New session drawer: host, project, folder completion, role, mode, first prompt; then the launch
+  Steer.tsx       2.3: on cards and rows: the prompt box, Interrupt, the mode chip, the menu with End…
+  useLaunches.ts  2.3: launches from GET /api/launches and the SSE `launch` event; start and trust
+  steer.ts        2.3: modes, prompt rules, bodies, refusals and launch states in words, folder completion (pure, tested)
   Ask.tsx         2.2: a question an agent waits on: options, a text box, Send answer
   Reports.tsx     2.2: kind glyphs, the report line on cards, the reports panel, the report drawer
   useReports.ts   2.2: the reports list: first page, Load older, live arrivals, reads
@@ -51,6 +55,7 @@ src/
 dev/              not bundled
   fixtures.mjs    scenarios shaped exactly as the API
   mock-hub.mjs    fake hub (stdlib + `ws` for the pretend terminal)
+  steer-mock.mjs  2.3: host caps, launches, steering with refusal switches, folders and a fake tree
   ask-fixtures.mjs  2.2: questions and a day of reports for scenario "rich" (signed in)
   decide-fixtures.mjs  2.1: scenario "decide", one blocking session per kind of request
   term-fixtures.mjs  1.3: which sessions have terminals/transcripts, canned transcript, terminal screen
@@ -89,6 +94,13 @@ Questions and reports (PHASE2.md 10): `/?scenario=rich&auth=signedin`. Switches:
 `?reset=1`; `POST /__dev/report?sid=<id>&kind=review&title=…` pushes a report live.
 `GET /__dev/answers` and `GET /__dev/reads` list what the browser sent. Screenshots go to
 `/tmp/bridge-ui-shots-22/`; `ONLY=22` runs just those checks.
+
+Starting and steering (PHASE2.md 17): `/?scenario=rich&auth=signedin`. pyra can launch and
+steer, feng steers, fyre neither. A folder under `/home/joe/src/new-*` asks for trust, one with
+`broken` in it fails. Switches: `curl -X POST 'localhost:8790/__dev/steer?refuse=input_not_empty&op=prompt'`
+(any code; `&once=1`), `?answer=504`, `?launch_refuse=too_many`, `?nolaunch=1`, `?reset=1`.
+`GET /__dev/steers` lists what the browser sent. Screenshots go to `/tmp/bridge-ui-shots-23/`;
+`ONLY=23` runs just those checks.
 
 `shoot.py` exits non-zero on any console error, page error, external request
 or CSP violation.

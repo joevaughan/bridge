@@ -15,7 +15,12 @@ export const SIZE_MIN = 2;
 export const SIZE_MAX = 500;
 export const TRANSCRIPT_MAX_ITEMS = 200;
 
-export const KNOWN_CAPS = ['inventory', 'transcripts', 'terminals', 'keys'] as const;
+export const KNOWN_CAPS = ['inventory', 'transcripts', 'terminals', 'keys', 'launch', 'steer'] as const;
+
+/** PHASE2.md 12: the Shift+Tab ring; the only modes the Bridge may start or set. */
+export const RING_MODES = ['default', 'acceptEdits', 'plan', 'auto'] as const;
+/** Every mode a pane or hook can report. */
+export const ALL_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'] as const;
 export type Cap = (typeof KNOWN_CAPS)[number];
 
 type Obj = Record<string, unknown>;
@@ -84,6 +89,10 @@ export interface Hello {
   runtime?: { name: string; version: string };
   system_node?: string | null;
   terminal_kind?: string | null;
+  /** 2.3 (13.1): present with the `launch` cap. Modes filtered to the ring. */
+  launch?: { modes: string[]; default_mode: string; roots: string[] };
+  /** 2.3, optional (not in 13.1): the modes the host lets the Bridge set. */
+  steer?: { modes: string[] };
 }
 
 export interface Pane {
@@ -132,6 +141,10 @@ export interface TranscriptItem {
   truncated: boolean;
 }
 
+/** 2.3 (14.2): a launch's progress, sent by the agent after `session.launch`. */
+export const LAUNCH_STATES = ['needs_trust', 'running', 'declined', 'failed'] as const;
+export type LaunchState = (typeof LAUNCH_STATES)[number];
+
 export type TranscriptRes =
   | { ok: true; found: boolean; items: TranscriptItem[]; next: number | null; more?: boolean; first?: number | null }
   | { ok: false; code: string };
@@ -141,6 +154,7 @@ export type AgentFrame =
   | { t: 'inventory'; same: true }
   | { t: 'inventory'; same: false; inventory: Inventory }
   | { t: 'res'; id: string; res: TranscriptRes }
+  | { t: 'launch'; launch: string; state: LaunchState; code: string | null }
   | { t: 'term.opened'; term: string; pane: string; cols: number; rows: number; snapshot: string }
   | { t: 'term.error'; term: string; code: string; message: string }
   | { t: 'term.data'; term: string; data: string }
@@ -247,6 +261,42 @@ function parseItem(v: unknown): TranscriptItem | null {
 
 const TERM_ID_MAX = 64;
 
+/** A `res` frame for one of the 2.3 ops: its ok body, or its error code and error object, for the op's own check. */
+export type OpRes = { id: string; ok: true; body: Obj } | { id: string; ok: false; code: string; error: Obj };
+
+export function parseOpRes(o: unknown): OpRes | null {
+  if (!isObj(o) || o.t !== 'res' || !str(o.id, 64, 1) || typeof o.ok !== 'boolean') return null;
+  if (o.ok) return { id: o.id, ok: true, body: o };
+  if (!isObj(o.error)) return null;
+  return { id: o.id, ok: false, code: cleanCode(o.error.code, 'agent_error'), error: o.error };
+}
+
+/** The ok answer to `transcript.read` (11.6), or null when malformed. */
+export function parseTranscriptOk(o: Obj): Extract<TranscriptRes, { ok: true }> | null {
+  if (typeof o.found !== 'boolean' || !Array.isArray(o.items) || o.items.length > TRANSCRIPT_MAX_ITEMS) return null;
+  const next = optInt(o.next, 0, Number.MAX_SAFE_INTEGER);
+  if (next === false) return null;
+  // Optional paging fields of the real agent: relayed only when sent.
+  if (o.more !== undefined && typeof o.more !== 'boolean') return null;
+  const first = o.first === undefined ? undefined : optInt(o.first, 0, Number.MAX_SAFE_INTEGER);
+  if (first === false) return null;
+  const items: TranscriptItem[] = [];
+  for (const it of o.items) {
+    const item = parseItem(it);
+    if (!item) return null;
+    items.push(item);
+  }
+  const res: Extract<TranscriptRes, { ok: true }> = { ok: true, found: o.found, items, next };
+  if (o.more !== undefined) res.more = o.more as boolean;
+  if (first !== undefined) res.first = first;
+  return res;
+}
+
+function modeList(v: unknown, max: number): string[] | null {
+  if (!Array.isArray(v) || v.length > max || !v.every((m) => str(m, 40, 1))) return null;
+  return (RING_MODES as readonly string[]).filter((m) => (v as string[]).includes(m));
+}
+
 /** Parses one text frame from an agent. `null` = malformed. */
 export function parseAgentFrame(raw: string): AgentFrame | null {
   let o: unknown;
@@ -289,6 +339,21 @@ export function parseAgentFrame(raw: string): AgentFrame | null {
         if (o.terminal_kind !== null && !str(o.terminal_kind, 32, 1)) return null;
         hello.terminal_kind = o.terminal_kind;
       }
+      // 2.3 (13.1). Present with a wrong shape: the hello is malformed.
+      if (o.launch !== undefined && o.launch !== null) {
+        const l = o.launch;
+        if (!isObj(l)) return null;
+        const modes = modeList(l.modes, 16);
+        if (!modes || !str(l.default_mode, 40, 1)) return null;
+        if (!Array.isArray(l.roots) || l.roots.length > 64 || !l.roots.every((r) => str(r, 4096, 1))) return null;
+        hello.launch = { modes, default_mode: l.default_mode, roots: [...(l.roots as string[])] };
+      }
+      if (o.steer !== undefined && o.steer !== null) {
+        if (!isObj(o.steer)) return null;
+        const modes = modeList(o.steer.modes, 16);
+        if (!modes) return null;
+        hello.steer = { modes };
+      }
       // Unknown keys are ignored: the frame is rebuilt from the known ones.
       return hello;
     }
@@ -298,28 +363,19 @@ export function parseAgentFrame(raw: string): AgentFrame | null {
       return inv ? { t: 'inventory', same: false, inventory: inv } : null;
     }
     case 'res': {
+      // A transcript answer (1.3). Answers to the 2.3 ops are read with parseOpRes instead.
       if (!str(o.id, 64, 1) || typeof o.ok !== 'boolean') return null;
       if (o.ok) {
-        if (typeof o.found !== 'boolean' || !Array.isArray(o.items) || o.items.length > TRANSCRIPT_MAX_ITEMS) return null;
-        const next = optInt(o.next, 0, Number.MAX_SAFE_INTEGER);
-        if (next === false) return null;
-        // Optional paging fields of the real agent: relayed only when sent.
-        if (o.more !== undefined && typeof o.more !== 'boolean') return null;
-        const first = o.first === undefined ? undefined : optInt(o.first, 0, Number.MAX_SAFE_INTEGER);
-        if (first === false) return null;
-        const items: TranscriptItem[] = [];
-        for (const it of o.items) {
-          const item = parseItem(it);
-          if (!item) return null;
-          items.push(item);
-        }
-        const res: TranscriptRes = { ok: true, found: o.found, items, next };
-        if (o.more !== undefined) res.more = o.more as boolean;
-        if (first !== undefined) res.first = first;
-        return { t: 'res', id: o.id, res };
+        const res = parseTranscriptOk(o);
+        return res ? { t: 'res', id: o.id, res } : null;
       }
       if (!isObj(o.error)) return null;
       return { t: 'res', id: o.id, res: { ok: false, code: cleanCode(o.error.code, 'agent_error') } };
+    }
+    case 'launch': {
+      if (!str(o.launch, 64, 1) || typeof o.state !== 'string' || !(LAUNCH_STATES as readonly string[]).includes(o.state)) return null;
+      if (o.code !== undefined && o.code !== null && typeof o.code !== 'string') return null;
+      return { t: 'launch', launch: o.launch, state: o.state as LaunchState, code: o.code == null ? null : cleanCode(o.code, 'failed') };
     }
     case 'term.opened': {
       if (!str(o.term, TERM_ID_MAX, 1) || !str(o.pane, 32, 1)) return null;

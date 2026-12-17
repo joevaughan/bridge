@@ -873,3 +873,41 @@ only; host tokens get 403.
    a prompt when idle, working, and with a dialog open (refused); interrupt;
    end with and without running work; each mode reached and read back; a
    dimmed suggestion read as an empty box.
+
+## 19. As built (where 2.3 goes beyond the text above)
+
+Found while building; all are tests now.
+
+- **tmux expands `#(…)` in `new-session -c`**: a folder named `a#(touch x)b`
+  ran `touch`. The agent doubles every `#` in the folder and checks
+  `#{pane_current_path}` after starting. **An argument ending in `;` splits a
+  tmux command**: such arguments are refused, and the folder is given a
+  trailing `/`. tmux ignores a missing target silently for some commands, so
+  every read checks the ids it gets back. All tmux calls go through one
+  function that refuses any `-t` that is not `%N`, `$N` or `=name`.
+- More agent codes: `too_soon` (a second Esc within 3 s), `busy`,
+  `state_changed`, `tmux_too_old` (below 3.2), `claude_not_found`, and launch
+  failures `trust_failed`, `bypass`, `exited`, `timeout`, `agent_stopped`.
+  A socket that is not the agent's own server answers `not_claude`.
+- Shapes: `session.end` → `{"ok":true,"outcome":"ended"}` (`"how":"killed"`
+  when the agent killed its own session); modes are ids everywhere
+  (`default` is the pane's "manual"; the agent starts Claude Code with
+  `--permission-mode manual` for it); `dialog_open` carries `state`; the hub
+  relays only `stops`, `mode`, `state` from an error. `hello` also carries
+  `"steer":{"modes"}`.
+- Launch frames are queued while the hub is away; an open trust question is
+  re-sent on reconnect. The hub also sets `running` when the session's first
+  hook event arrives. A launch whose host goes away is `unknown` after two
+  minutes.
+- Text rules: TAB is refused; U+00AD, U+180E, U+200B, U+200C, U+200D, U+2060
+  and U+FEFF are stripped before the first-character check.
+- `can`, `launch`, and a session's `steer` go to signed-in persons only. An
+  interrupted session reads `interrupted` to a person and `done` to a host
+  token. `GET /api/steer-log` lists Bridge actions (no text).
+- Screen: a launch waiting for trust is also a card in Needs you; the card's
+  copyable attach hint now uses an exact target (`tmux attach -t '=name'`).
+- Checked together off-host: the real hub, the real agent 0.3.0 and real
+  tmux, with the agent test kit's stand-in for Claude Code (launch into a
+  folder named `new proj; $(touch X) #(touch Y)` with trust answered from a
+  signed-in session, first prompt, steering prompt, mode change, refusals,
+  end). Not yet with real Claude Code: that is the proof on pyra.

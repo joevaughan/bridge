@@ -6,6 +6,8 @@ export type Status =
   | 'needs_permission'
   | 'needs_input'
   | 'done'
+  /** 2.3: interrupted from the Bridge (Esc raises no hook event); your turn; the next event clears it. */
+  | 'interrupted'
   | 'ended';
 
 export interface Session {
@@ -418,7 +420,7 @@ export function waitingSessions(all: Iterable<Session>, nowMs: number): ApiSessi
   for (const s of all) {
     if (isDropped(s, nowMs)) continue;
     if (isStale(s, nowMs)) continue;
-    if (s.status === 'needs_permission' || s.status === 'needs_input' || s.status === 'done') {
+    if (s.status === 'needs_permission' || s.status === 'needs_input' || s.status === 'done' || s.status === 'interrupted') {
       out.push(toApi(s, nowMs));
     }
   }
@@ -437,8 +439,22 @@ export function countSessions(list: ApiSession[]): Counts {
   for (const s of list) {
     if (s.stale) continue;
     if (isBlocking(s)) c.blocking++;
-    else if (s.status === 'done') c.yourTurn++;
+    else if (s.status === 'done' || s.status === 'interrupted') c.yourTurn++;
     else if (s.status === 'working') c.working++;
   }
   return c;
+}
+
+export const INTERRUPTED_DETAIL = 'Interrupted from the Bridge';
+
+/** 2.3 (section 16): after the agent's `interrupted`. Ready for you; the next hook event replaces it. */
+export function interruptSession(prev: Session, nowIso: string): Session {
+  const s: Session = { ...prev };
+  setStatus(s, 'interrupted', nowIso);
+  s.detail = INTERRUPTED_DETAIL;
+  s.need_kind = '';
+  s.need_tool = '';
+  s.need_agent = '';
+  s.need_options = [];
+  return s;
 }

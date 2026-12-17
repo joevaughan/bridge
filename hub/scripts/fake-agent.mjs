@@ -17,6 +17,18 @@
 //
 // The hub must list the host in BRIDGE_HOST_TOKENS. Give a --tmux name equal to a
 // session's label (X-Bridge-Label) to see the Terminal button on that card.
+//
+// 2.3 (docs/PHASE2.md sections 13 and 14): --launch and --steer advertise those
+// caps (with --roots, --modes and --default-mode for hello's `launch`). Launches
+// answer as the real agent would, then --launch-behavior run|trust|fail|silent
+// (--launch-fail-code, --launch-delay-ms); a launched session posts its
+// SessionStart (with its pane) to the hub, so its card can be steered.
+// --steer-session <session id>:<pane> posts a SessionStart in that pane (idle) so a
+// card exists to steer. Steering ops answer from each pane's pretend state, which
+// you change on stdin:   pane %7 working | pane %7 idle plan | pane %7 idle default some-typed-text
+// (states: idle working permission question trust bypass exit_dialog overlay unknown).
+// --op-delay-ms slows steering answers (to see "busy"); --mode-stuck makes mode
+// changes fail with mode_not_set.
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import * as path from 'node:path';
@@ -30,7 +42,9 @@ if (!fs.existsSync(built)) {
   console.error('dist/fake-agent.js is missing: run `npm run build` first.');
   process.exit(1);
 }
-const { FakeAgent, DEFAULT_TRANSCRIPT } = createRequire(import.meta.url)(built);
+const { FakeAgent, DEFAULT_TRANSCRIPT, FAKE_SOCKET } = createRequire(import.meta.url)(built);
+/** Pane states set on stdin (kept across reconnections). */
+const panes = new Map();
 
 const { values } = parseArgs({
   options: {
@@ -42,8 +56,25 @@ const { values } = parseArgs({
     'tick-ms': { type: 'string', default: '1000' },
     'refuse-keys': { type: 'boolean', default: false },
     'token-file': { type: 'string', default: '' },
+    launch: { type: 'boolean', default: false },
+    steer: { type: 'boolean', default: false },
+    roots: { type: 'string', default: '/' },
+    modes: { type: 'string', default: 'default,acceptEdits,plan,auto' },
+    'default-mode': { type: 'string', default: 'default' },
+    'launch-behavior': { type: 'string', default: 'run' },
+    'launch-fail-code': { type: 'string', default: 'exited' },
+    'launch-delay-ms': { type: 'string', default: '1500' },
+    'op-delay-ms': { type: 'string', default: '0' },
+    'mode-stuck': { type: 'boolean', default: false },
+    'steer-session': { type: 'string', default: '' },
   },
 });
+if (!['run', 'trust', 'fail', 'silent'].includes(values['launch-behavior'])) {
+  console.error('--launch-behavior must be run, trust, fail or silent');
+  process.exit(1);
+}
+const caps = ['inventory', 'transcripts', 'terminals', 'keys', ...(values.launch ? ['launch'] : []), ...(values.steer ? ['steer'] : [])];
+const split = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
 let token = process.env.BRIDGE_AGENT_TOKEN ?? '';
 if (values['token-file']) {
@@ -82,7 +113,27 @@ async function connect() {
         tickMs,
         refuseKeys: values['refuse-keys'],
         log,
+        caps,
+        launch: { modes: split(values.modes), default_mode: values['default-mode'], roots: split(values.roots) },
+        launchBehavior: values['launch-behavior'],
+        launchFailCode: values['launch-fail-code'],
+        launchDelayMs: Number(values['launch-delay-ms']),
+        opDelayMs: Number(values['op-delay-ms']) || 0,
+        modeSticks: !values['mode-stuck'],
+        hookEvents: true,
       });
+      // Pane states survive a reconnection.
+      for (const [k, v] of panes) agent.setPane(k, v);
+      if (values['steer-session']) {
+        const [sid, pane] = values['steer-session'].split(':');
+        if (!panes.has(pane)) agent.setPane(pane, { state: 'idle', mode: 'default', input: '' });
+        const r = await fetch(values.hub.replace(/\/+$/, '') + '/hooks/claude', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'X-Bridge-Host': values.host, 'X-Bridge-Label': 'demo', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, hook_event_name: 'SessionStart', cwd: values.cwd, tmux_pane: pane, tmux_socket: FAKE_SOCKET }),
+        });
+        log(`fake-agent: session ${sid} in pane ${pane} reported (${r.status})`);
+      }
       attempt = 0;
       log(`fake-agent: connected to ${values.hub} as ${values.host} (pid ${process.pid}); tmux: ${names.join(', ')}`);
       await agent.closed();
@@ -105,4 +156,16 @@ const stop = () => {
 };
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);
+// stdin: `pane %7 <state> [mode] [input text…]` sets what a pane pretends to show.
+import('node:readline').then(({ createInterface }) => {
+  const rl = createInterface({ input: process.stdin });
+  rl.on('line', (line) => {
+    const m = /^pane\s+(%\d+)\s+(\w+)(?:\s+(\w+))?(?:\s+(.*))?$/.exec(line.trim());
+    if (!m) return log('fake-agent: stdin: pane %N <state> [mode] [input]');
+    const st = { state: m[2], mode: m[3] ?? (m[2] === 'idle' || m[2] === 'working' ? 'default' : null), input: m[4] ?? '' };
+    panes.set(m[1], st);
+    agent?.setPane(m[1], st);
+    log(`fake-agent: pane ${m[1]} now ${JSON.stringify(st)}`);
+  });
+});
 connect();

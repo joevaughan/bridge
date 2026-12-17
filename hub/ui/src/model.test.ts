@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agentNote, nodeNote, terminalKindTitle, attachCommand, cardDomId, fmtElapsed, headline, hostDots, lanes, mergeTimeline, ribbonItems, ribbonPhrase, shq, waitingLine } from './model';
+import { rowWhat, agentNote, nodeNote, terminalKindTitle, attachCommand, cardDomId, fmtElapsed, headline, hostDots, lanes, mergeTimeline, ribbonItems, ribbonPhrase, shq, waitingLine } from './model';
 import type { Session, TimelineItem } from './types';
 
 const NOW = Date.parse('2026-12-16T12:00:00Z');
@@ -87,7 +87,7 @@ describe('small helpers', () => {
   });
   it('quotes the attach hint and skips fyre', () => {
     expect(shq("it's")).toBe("'it'\\''s'");
-    expect(attachCommand(S({ label: 'tintean/lead-dev', host: 'pyra' }))).toBe("tmux attach -t 'tintean/lead-dev'");
+    expect(attachCommand(S({ label: 'tintean/lead-dev', host: 'pyra' }))).toBe("tmux attach -t '=tintean/lead-dev'");
     expect(attachCommand(S({ label: 'x/y', host: 'fyre' }))).toBe('');
     expect(attachCommand(S({ label: '', host: 'pyra' }))).toBe('');
   });
@@ -173,5 +173,15 @@ describe('questions and blocked reports wait on you (2.2)', () => {
     expect(new Set(l.needs.map((s) => s.id))).toEqual(new Set(['a', 'b']));
     expect(l.turn.map((s) => s.id)).toEqual(['c']);
     expect(l.working.map((s) => s.id)).toEqual(['d']);
+  });
+});
+
+describe('interrupted from the Bridge (2.3)', () => {
+  it('counts as your turn (as the hub counts it), worded as interrupted', () => {
+    const l = lanes([S({ id: 'i', status: 'interrupted' }), S({ id: 'w', status: 'working' })]);
+    expect(l.turn.map((s) => s.id)).toEqual(['i']);
+    expect(l.working.map((s) => s.id)).toEqual(['w']);
+    expect([l.counts.working, l.counts.yourTurn, l.counts.blocking]).toEqual([1, 1, 0]);
+    expect(rowWhat(S({ status: 'interrupted', last_prompt: 'x' }))).toBe('Interrupted from the Bridge');
   });
 });

@@ -8,6 +8,8 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { Decide, inFlight, RequestView } from './RequestCard';
 import { AskPanel, asksInFlight, UndeliveredLine } from './Ask';
 import type { Undelivered } from './reports';
+import type { HostCaps } from './types';
+import { CardMenu, PromptBox, SteerControls } from './Steer';
 import { ReportLine } from './Reports';
 import { waitsOnYou } from './reports';
 
@@ -83,6 +85,22 @@ interface Common {
   /** 2.2: answers that were never delivered, by session id, and how to hide one for this visit. */
   undelivered: Map<string, Undelivered[]>;
   onDismissUndelivered: (id: string) => void;
+  /** 2.3: what each host lets the Bridge do (null: an older hub). */
+  caps: Record<string, HostCaps> | null;
+}
+
+/** 2.3: the steering foot: mode chip and Interrupt, then the menu with End… and Dismiss. */
+function SteerFoot({ s, c }: { s: Session; c: Common }) {
+  const term = (x: Session, el: HTMLElement) => c.onOpen('terminal', x, el);
+  return (
+    <>
+      <SteerControls s={s} caps={c.caps?.[s.host] ?? null} onOpenTerminal={term} />
+      <span class="grow" />
+      <CardMenu s={s} onOpenTerminal={term}>
+        <DismissButton id={s.id} who={who(s)} host={s.host} />
+      </CardMenu>
+    </>
+  );
 }
 
 function Undelivereds({ s, c }: { s: Session; c: Common }) {
@@ -191,7 +209,9 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
         </div>
       )}
       {sub && <p class="sub">{sub}</p>}
-      <div class="foot">
+      {/* 2.3: no prompt box while a request, a question or a terminal dialog is open: it would be refused. */}
+      {s.steer && !s.request && !s.ask && !req && !ask && !permission && s.status !== 'needs_input' && <PromptBox s={s} onOpenTerminal={(x, el) => c.onOpen('terminal', x, el)} />}
+      <div class={'foot' + (s.steer ? ' steer' : '')}>
         {s.terminal ? (
           <OpenButton kind="terminal" s={s} onOpen={c.onOpen} />
         ) : cmd ? (
@@ -203,7 +223,7 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
           <span class="foot-note">{`Answer in its terminal on ${s.host}`}</span>
         )}
         {s.transcript && <OpenButton kind="transcript" s={s} onOpen={c.onOpen} />}
-        <DismissButton id={s.id} who={who(s)} host={s.host} />
+        {s.steer ? <SteerFoot s={s} c={c} /> : <DismissButton id={s.id} who={who(s)} host={s.host} />}
       </div>
     </article>
   );
@@ -211,26 +231,27 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
 
 export function TurnCard({ s, ...c }: { s: Session } & Common) {
   const cmd = attachCommand(s);
-  const foot = !!cmd || !!s.terminal || !!s.transcript;
+  const foot = !!cmd || !!s.terminal || !!s.transcript || !!s.steer;
   return (
-    <article class={'card turn' + (c.hoverId === s.id ? ' linked' : '')} aria-label={`Finished: ${who(s)} on ${s.host}`} {...linkProps(s, c)}>
+    <article class={'card turn' + (s.status === 'interrupted' ? ' interrupted' : '') + (c.hoverId === s.id ? ' linked' : '')} aria-label={`${s.status === 'interrupted' ? 'Interrupted from the Bridge' : 'Finished'}: ${who(s)} on ${s.host}`} {...linkProps(s, c)}>
       <Meta
         s={s}
-        pill={'finished · ' + elapsedSince(s.status_since, c.now)}
-        pillClass="calm"
+        pill={(s.status === 'interrupted' ? 'interrupted · ' : 'finished · ') + elapsedSince(s.status_since, c.now)}
+        pillClass={s.status === 'interrupted' ? 'calm intr' : 'calm'}
         extra={s.idle ? <span class="idle-tag">idle</span> : undefined}
       />
       {s.report && <ReportLine r={s.report} onOpen={(id, el) => c.onReport(id, s, el)} />}
       <Undelivereds s={s} c={c} />
       <div class="turn-body">
-        <p class="detail turn-detail">{s.detail || s.last_prompt || 'Finished.'}</p>
+        <p class="detail turn-detail">{s.status === 'interrupted' ? 'Interrupted from the Bridge.' + (s.last_prompt ? ` It was on: ${s.last_prompt}` : '') : s.detail || s.last_prompt || 'Finished.'}</p>
         {!foot && <DismissButton id={s.id} who={who(s)} host={s.host} />}
       </div>
+      {s.steer && <PromptBox s={s} onOpenTerminal={(x, el) => c.onOpen('terminal', x, el)} />}
       {foot && (
-        <div class="foot">
+        <div class={'foot' + (s.steer ? ' steer' : '')}>
           {s.terminal ? <OpenButton kind="terminal" s={s} onOpen={c.onOpen} /> : cmd ? <CopyHint cmd={cmd} /> : null}
           {s.transcript && <OpenButton kind="transcript" s={s} onOpen={c.onOpen} />}
-          <DismissButton id={s.id} who={who(s)} host={s.host} />
+          {s.steer ? <SteerFoot s={s} c={c} /> : <DismissButton id={s.id} who={who(s)} host={s.host} />}
         </div>
       )}
     </article>
@@ -238,8 +259,9 @@ export function TurnCard({ s, ...c }: { s: Session } & Common) {
 }
 
 export function WorkRow({ s, ...c }: { s: Session } & Common) {
+  const [steering, setSteering] = useState(false);
   const what = rowWhat(s);
-  const label = s.stale ? 'stale' : s.status === 'ready' ? 'ready' : 'working';
+  const label = s.stale ? 'stale' : s.status === 'ready' ? 'ready' : s.status === 'interrupted' ? 'interrupted' : 'working';
   const since = s.stale ? s.last_event_at : s.status_since;
   const agents = s.status === 'working' && !s.stale && s.subagents > 0 ? ` · +${s.subagents} agent${s.subagents > 1 ? 's' : ''}` : '';
   return (
@@ -256,14 +278,41 @@ export function WorkRow({ s, ...c }: { s: Session } & Common) {
         {label} {elapsedSince(since, c.now)}
         {agents}
       </span>
-      {s.terminal || s.transcript ? (
+      {s.terminal || s.transcript || s.steer ? (
         <span class="racts">
+          {s.steer && (
+            <button
+              type="button"
+              class={'open compact o-steer' + (steering ? ' on' : '')}
+              aria-expanded={steering}
+              aria-label={`Steer ${who(s)} on ${s.host}`}
+              title="Steer: prompt, interrupt, mode, end"
+              data-steer-toggle=""
+              onClick={(e) => {
+                e.stopPropagation();
+                setSteering(!steering);
+              }}
+            >
+              <svg class="ic" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+                <path d="M2.5 11.5 6 8 2.5 4.5M7.5 12h6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                <circle cx="12.5" cy="5" r="1.6" fill="currentColor" />
+              </svg>
+            </button>
+          )}
           {s.terminal ? <OpenButton kind="terminal" s={s} onOpen={c.onOpen} compact /> : <span class="open-ph" aria-hidden="true" />}
           {s.transcript ? <OpenButton kind="transcript" s={s} onOpen={c.onOpen} compact /> : <span class="open-ph" aria-hidden="true" />}
           <DismissButton id={s.id} who={who(s)} host={s.host} />
         </span>
       ) : (
         <DismissButton id={s.id} who={who(s)} host={s.host} />
+      )}
+      {steering && s.steer && (
+        <div class="row-steer" onClick={(e) => e.stopPropagation()}>
+          <PromptBox s={s} startOpen onOpenTerminal={(x, el) => c.onOpen('terminal', x, el)} />
+          <div class="foot steer">
+            <SteerFoot s={s} c={c} />
+          </div>
+        </div>
       )}
       {c.undelivered.get(s.id)?.length ? (
         <div class="row-undl">
