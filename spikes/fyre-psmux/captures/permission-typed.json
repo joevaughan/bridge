@@ -1,0 +1,11 @@
+{
+ "name": "permission-typed",
+ "said": {
+  "state": "permission",
+  "mode": null,
+  "inputEmpty": false,
+  "detail": "permission: Do you want … ? + numbered options + Send or clear (text typed under it)"
+ },
+ "right": true,
+ "should_be": null
+}

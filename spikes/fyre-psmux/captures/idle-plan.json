@@ -1,0 +1,15 @@
+{
+ "name": "idle-plan",
+ "said": {
+  "state": "unknown",
+  "mode": null,
+  "inputEmpty": false,
+  "detail": "input box without a status line naming one mode"
+ },
+ "right": false,
+ "should_be": {
+  "state": "idle",
+  "mode": "plan",
+  "inputEmpty": true
+ }
+}
