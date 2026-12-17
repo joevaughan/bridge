@@ -3,12 +3,15 @@ import type { Mode, TerminalHandle, TerminalInfo, TerminalProvider } from "../pr
 import { tmuxInventory } from "../inventory";
 import { defaultTmux, tmuxSupported, tmuxVersion, type Tmux } from "./runner";
 import { Terminal } from "./terminal";
+import { TmuxSessions, type TmuxSessionsOptions } from "./sessions";
 
 export interface TmuxProviderOptions {
   /** tmux binary; default "tmux" on PATH. */
   bin?: string;
   /** Arguments before every subcommand, e.g. ["-L", "socket"] for a private server. */
   args?: string[];
+  /** 2.3: launch/steer settings (the agent's allow.launch / allow.steer decide whether they are used). */
+  sessions?: TmuxSessionsOptions;
 }
 
 type Held = { snap: boolean; b: Buffer };
@@ -157,10 +160,13 @@ class TmuxHandle implements TerminalHandle {
 export class TmuxProvider implements TerminalProvider {
   readonly kind = "tmux";
   readonly tmux: Tmux;
+  /** 2.3: start and steer sessions (section 14). */
+  readonly sessions: TmuxSessions;
   private ids = new Map<string, string>();
 
   constructor(options: TmuxProviderOptions = {}) {
     this.tmux = { bin: options.bin ?? defaultTmux.bin, args: [...(options.args ?? defaultTmux.args)] };
+    this.sessions = new TmuxSessions(this.tmux, options.sessions);
   }
 
   async list(): Promise<TerminalInfo[]> {

@@ -70,6 +70,48 @@ export interface TerminalProvider {
   available?(): Promise<boolean>;
   /** Optional: the version of the terminal software, reported as `tmux` in hello when kind is "tmux". */
   version?(): Promise<string | null>;
+  /**
+   * Optional (2.3): starting and steering Claude Code sessions. A provider
+   * without it never gets the launch/steer caps, and those ops answer
+   * not_allowed. The agent only calls it when the host's allow.launch /
+   * allow.steer is on.
+   */
+  readonly sessions?: SessionOps;
+}
+
+/** What hello says about launching (section 13.1). */
+export interface LaunchInfo {
+  modes: string[];
+  default_mode: string;
+  roots: string[];
+}
+
+/** The body of a `res` frame (without t and id). */
+export type OpResult = { ok: true; [k: string]: unknown } | { ok: false; error: { code: string; message?: string; [k: string]: unknown } };
+
+/** A launch's progress: sent to the hub as {"t":"launch", ...event}. */
+export interface LaunchEvent {
+  launch: string;
+  state: "needs_trust" | "running" | "declined" | "failed";
+  [k: string]: unknown;
+}
+
+export const LAUNCH_OPS = ["session.launch", "launch.trust", "fs.dirs"] as const;
+export const STEER_OPS = ["session.prompt", "session.interrupt", "session.end", "session.mode"] as const;
+
+export interface SessionOps {
+  /** null when launching cannot work here (e.g. tmux older than 3.2). Asked once per connection. */
+  launchInfo(): Promise<LaunchInfo | null>;
+  /** false when steering cannot work here. Asked once per connection. */
+  canSteer(): Promise<boolean>;
+  /** Optional: the modes the Bridge may set (sent in hello as "steer":{"modes"}). */
+  steerModes?(): string[];
+  /** One of LAUNCH_OPS or STEER_OPS. Must never throw; refusals are {ok:false,error:{code}}. */
+  request(op: string, req: Record<string, unknown>): Promise<OpResult>;
+  /** Launch progress. Called whether or not a hub is connected; the agent queues. */
+  onLaunchEvent(cb: (e: LaunchEvent) => void): void;
+  /** The agent is stopping: cancel watchers and clean up what they started. */
+  stop(): Promise<void>;
 }
 
 /** The codes the agent may send in term.error. A provider's open() may reject with an Error carrying one of these as `code`. */

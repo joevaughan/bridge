@@ -580,5 +580,7 @@ function errExtra(e: Obj): Obj {
   if (Array.isArray(e.stops) && e.stops.length <= 20 && e.stops.every((x) => str(x, 300))) out.stops = (e.stops as string[]).map((x) => x.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '));
   if (typeof e.mode === 'string' && (ALL_MODES as readonly string[]).includes(e.mode)) out.mode = e.mode;
   if (typeof e.state === 'string' && (PANE_STATES as readonly string[]).includes(e.state)) out.state = e.state;
+  // `cleared`: the agent cleared the terminal's input box (a prompt sent with clear) and then could not send.
+  if (e.cleared === true) out.cleared = true;
   return out;
 }

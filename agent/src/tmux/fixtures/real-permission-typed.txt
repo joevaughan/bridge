@@ -1,0 +1,50 @@
+  The working harbour has its own rhythm and its own beauty. At dawn the fishing boats go out, and by afternoon they return trailing gulls. Nets are mended on the quay, and ice, diesel and salt hang
+  in the air. Cranes stand like patient herons over container ships, and a single vessel may hold thousands of tonnes of goods that will end up in shops hundreds of miles away. Pilots, tug crews,
+  customs officers, chandlers and dockers all play parts in a choreography most of us never see. The harbour is one of the few places where the physical machinery of the global economy remains
+  visible. Elsewhere, much of it is hidden behind screens and sealed boxes.
+
+  Harbours are also places of emotion. They are where departures and returns are staged. Families have waved from piers as emigrant ships pulled away, uncertain whether they would meet again. Soldiers
+  have embarked from them, and sometimes their names were later carved on memorials nearby. Others came home to them with relief. The lighthouse at the harbour mouth is a symbol for good reason. It
+  marks the line between danger and safety, and it promises that someone is keeping watch. It is no accident that "harbour" has become a verb for sheltering, as in harbouring a hope, a grudge or a
+  fugitive. The word carries the idea of protection at its core.
+
+  Today, harbours face new pressures. Rising seas and fiercer storms threaten the walls that once seemed permanent. Ships have grown so large that old ports must be dredged and rebuilt or lose their
+  trade. In many cities, industrial waterfronts have been reborn as promenades, galleries and apartments, which raises hard questions about what is gained and lost when working docks become scenery.
+  Some communities have found a balance, keeping a fishing fleet alongside the cafes. Others have watched the working life drain away.
+
+  Even so, the essential idea endures. A harbour is a human answer to an old problem, which is how to meet the sea without being broken by it. It is built from cooperation, patience and a willingness
+  to look outward. Standing at the end of a quay as the light fades and the masts clink in the dark water, it is easy to feel why people have loved such places for thousands of years.
+
+[38;5;248m✻ Churned for 12s · done 15:26[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with the single word QUEUEDX[39m
+
+[38;5;231m[49m● [39mQUEUEDX
+
+[38;5;248m✻ Churned for 0s · done 15:26[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun this exact command: date > /tmp/bridge-proof23/d.txt[39m
+
+[49m  Writing current date to d.txt
+  [38;5;248m⎿  $ date > /tmp/bridge-proof23/d.txt[39m
+
+[38;5;153m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ [1mBash command[0m
+[1m[38;5;153m [0m[38;5;248mWrite current date to d.txt[39m
+
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [39mdate > /tmp/bridge-proof23/d.txt
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to proceed?
+   [38;5;248m1. Yes[39m
+   [38;5;248m2. Yes, and always allow access to [1m/tmp/bridge-proof23 [0m[38;5;248mfrom this project[39m
+[38;5;248m   3. Yes, and switch to auto mode · auto mode handles these prompts for you[39m
+   [38;5;248m4. No[39m
+
+  [38;5;248mSend or clear your message to answer · ctrl+s to stash[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m❯ [39mtyped under dialog
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [38;5;248m⏸ manual mode on[39m [38;5;248m· [38;5;44m1 shell[39m

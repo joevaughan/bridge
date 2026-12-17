@@ -1,0 +1,15 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T15:26:42.615Z",
+  "verified": true,
+  "expected": {
+    "state": "working",
+    "mode": "default",
+    "inputEmpty": true
+  },
+  "got": {
+    "state": "working",
+    "mode": "default",
+    "inputEmpty": true,
+    "detail": "working: esc to interrupt on the last line, input box above"
+  }
+}

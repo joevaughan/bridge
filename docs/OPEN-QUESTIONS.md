@@ -287,8 +287,8 @@ Facts below marked *tested* were established on tmux 3.4 here; version notes com
 Agent 0.3.0. Tested against real tmux 3.4 and a stand-in program that draws each pane state. **Not yet run against real Claude Code**: that happens in the proof on pyra.
 
 1. **Unsafe in tmux, found by experiment (3.4; the same code in the 3.2, 3.3a and 3.5a source):**
-   - `new-session -c <folder>` expands tmux formats, so a folder named `a#(touch x)b` ran `touch` in a shell. The agent doubles every `#` in the folder (tested: no command runs and the pane starts in the right folder). After starting, it checks `#{pane_current_path}` against the folder, and kills the session and refuses on a mismatch.
-   - Any argv element ending in `;` splits the tmux command there. The agent refuses such arguments and passes the folder with a trailing `/`.
+   - `new-session -c <folder>` expands tmux formats, so a folder named `a#(touch x)b` ran `touch` in a shell. The agent does not use `-c`: it runs `new-session` with the folder as tmux's own working directory, which a detached session takes with no expansion (tested on tmux 3.2a, 3.4, 3.5a and 3.6 built from source). After starting, it re-reads `#{pane_current_path}` for up to 2 s, comparing real paths. If the folder still does not match, it kills the session and refuses with `bad_cwd`. On CI's tmux 3.6 a single read 46 ms after the fork saw the old directory.
+   - Any argv element ending in `;` splits the tmux command there. The agent refuses such arguments; the folder is no longer an argument at all.
    - `display-message` and `show-options` silently succeed when their `-t` target does not exist (`-t '$99'` printed the format anyway), and `show-options -t =name` printed nothing for an existing session. Every read therefore checks the pane id and session id it got back. Ownership is read with `show-options -qv -t $N @bridge-launch` (the session's own value; a global `@bridge-launch` does not count; tested).
 2. **Exact targets are enforced in one place.** `runTmux` (and the control-mode client) throws before running tmux unless every `-t` is `%N`, `$N` or `=name`. A test scans the build to prove that only `runner.js` and `client.js` start tmux, and that both check first.
 3. **No seam was needed for "a claude process in that pane".** The stand-in sets its process title to `claude` (as Claude Code's process name appears), so the agent's real `/proc` inventory finds it. A copy named `notclaude` is refused with `not_claude`. The only injection point is the constructor-only `procs` option that existed in 1.3; neither config nor the hub can reach it.
@@ -318,3 +318,26 @@ Agent 0.3.0. Tested against real tmux 3.4 and a stand-in program that draws each
    - **`session.end` with force on the exit dialog** stops background work by design.
 7. **The screen has no words yet** for `too_soon`, `busy`, `state_changed`, `tmux_too_old`, `claude_not_found` and `trust_failed`.
 8. **Not verified:** real Claude Code screens (above all the working, slash-menu and exit-dialog footers), macOS, and tmux 3.2/3.3 (source reading only).
+
+## phase 2.3 agent, after the pyra proof
+
+1. **How a dialog is recognised now.** Claude Code draws its live area (dialogs, the input box, the status line) below everything it has printed, and every finished turn prints a `✻ … for Ns · done HH:MM` line. So the classifier treats the lines after the last such line (or the bottom 40 when there is none) as live. Any dialog sign there makes the state that dialog, or `unknown` when the signs do not make up one known dialog, even when an input box and a status line sit under it. The signs are: `Do you want … ?` with numbered options, a key-hint footer, `Send or clear your message to answer`, and the trust / bypass / exit / Rewind texts.
+2. **The four failing real captures:**
+   - `permission-typed` reads `permission`.
+   - `idle-after-quotes-lines` reads `idle` (the quoted lines are above a turn-done line).
+   - `idle-after-clear` reads `idle` (`ctrl+y to paste deleted text` is a known hint).
+   - `pasted-long-unsent` reads `idle`, mode null, box not empty (only with `[Pasted text #N]` in the box).
+3. **Corrected reconstructed fixture:** `contradiction-dialog-and-mode` now expects `permission`. The real capture shows that layout is a permission dialog with text typed under it, not a contradiction.
+4. **Ops:**
+   - **`--clear`:** everything is checked before the Ctrl-U; a refusal after it carries `"cleared": true`.
+   - **Failed post-paste check:** always Ctrl-U on the same pane, and the error says `"pasted_removed": true|false`.
+   - **`queued`** is read from the live area, with one more look after the box empties.
+   - **`work_running` without force** omits `stops`.
+5. **Not safe enough to be anything but `unknown`:**
+   - Dialog-looking text printed by the model in a turn that has not finished (no done line yet), e.g. after an interrupt. It refuses until the next turn ends.
+   - A dialog with typed text under it of any kind other than permission. I could not capture one, so it is `unknown`.
+6. **Surprising in the captures:**
+   - The box's `❯` is followed by a no-break space.
+   - The permission dialog has dashed rules (`╌`) around the command.
+   - The exit dialog and help panel are drawn under an upper-block rule (`▔`).
+   - The trust text carries an OSC 8 hyperlink.

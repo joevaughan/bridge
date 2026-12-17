@@ -1,0 +1,40 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;174m╭───────────────────────────────────────────────────╮[39m
+[38;5;174m│[39m [1m✻ Welcome to Claude Code![22m                          [38;5;174m│[39m
+[38;5;174m│[39m   cwd: /home/joe/src/bridge                        [38;5;174m│[39m
+[38;5;174m╰───────────────────────────────────────────────────╯[39m
+
+[38;5;246m> [39mReply with the single word READY
+
+⏺ READY
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+ Rewind
+
+ Restore the code and/or conversation to the point before…
+
+ ❯ Reply with the single word READY
+   (current)
+
+ enter to continue · esc to cancel

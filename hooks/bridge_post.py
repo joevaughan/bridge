@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -71,6 +72,46 @@ def post(opts, body: bytes, env) -> int:
     with opener.open(req, timeout=float(opts["--timeout"])) as resp:
         resp.read()
         return resp.status
+
+
+_PANE_RE = re.compile(r"%[0-9]{1,6}")
+
+
+def tmux_pair(env):
+    """(pane, socket) from TMUX_PANE and TMUX, or None unless both are present and valid.
+
+    TMUX is "<socket path>,<server pid>,<session>": the socket is the part before the first comma,
+    kept only as an absolute path of at most 255 characters with no control characters."""
+    pane, tmux = env.get("TMUX_PANE"), env.get("TMUX")
+    if not isinstance(pane, str) or not _PANE_RE.fullmatch(pane) or not isinstance(tmux, str) or "," not in tmux:
+        return None
+    sock = tmux.split(",", 1)[0]
+    if not sock.startswith("/") or len(sock) > 255 or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in sock):
+        return None
+    return pane, sock
+
+
+def with_tmux(body: bytes, env) -> bytes:
+    """The event with "tmux_pane" and "tmux_socket" added at the end of the top-level object.
+
+    Spliced into the original bytes, so everything Claude Code sent is unchanged; the body is
+    returned as it was when there is no valid pair, it is not a JSON object, or it has the keys."""
+    pair = tmux_pair(env)
+    if not pair:
+        return body
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body
+    if not isinstance(obj, dict) or "tmux_pane" in obj or "tmux_socket" in obj:
+        return body
+    head = body.rstrip()
+    if not head.endswith(b"}"):
+        return body
+    head = head[:-1]
+    sep = b"," if obj else b""
+    extra = '"tmux_pane":%s,"tmux_socket":%s}' % (json.dumps(pair[0]), json.dumps(pair[1]))
+    return head + sep + extra.encode("utf-8")
 
 
 def reason_of(exc: BaseException) -> str:
@@ -123,7 +164,7 @@ def main(argv=None, stdin=None, env=None, log_path=None) -> int:
     body = b""
     try:
         body = (stdin or sys.stdin.buffer).read()
-        post(opts, body, env)
+        post(opts, with_tmux(body, env), env)
     except Exception as exc:  # unreachable hub, bad token, timeout ...: log, stay silent
         log_failure(event_name(body), reason_of(exc), log_path)
     return 0

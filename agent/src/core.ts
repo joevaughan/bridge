@@ -6,8 +6,8 @@ import WebSocket from "ws";
 import { agentEndpoint, checkUrl, ConfigError, HOST_RE, type Allow } from "./config";
 import { AGENT_VERSION, claudeVersion, systemNodeVersion, type HostVersions } from "./meta";
 import { claudeProcs, link, type ClaudeProc, type RawProc } from "./procs";
-import type { Mode, PaneInfo, TerminalHandle, TerminalInfo, TerminalProvider } from "./provider";
-import { TERM_ERROR_CODES } from "./provider";
+import type { LaunchEvent, LaunchInfo, Mode, OpResult, PaneInfo, TerminalHandle, TerminalInfo, TerminalProvider } from "./provider";
+import { LAUNCH_OPS, STEER_OPS, TERM_ERROR_CODES } from "./provider";
 import { defaultProjectsRoot, MAX_ITEMS, readTranscript, SESSION_ID_RE } from "./transcript";
 
 export const SUBPROTOCOL = "bridge-agent.v1";
@@ -224,6 +224,14 @@ export class AgentCore {
   private versions: HostVersions | null = null;
   private systemNode: string | null = null;
   private terminalsReady = false;
+  /** This connection's launch facts (null: no launch cap). */
+  private launchInfo: LaunchInfo | null = null;
+  private steerReady = false;
+  private steerInfo: { modes: string[] } | null = null;
+  /** Launch frames not yet sent (no hub connected), oldest first. */
+  private launchQueue: Record<string, unknown>[] = [];
+  /** Launches waiting for a trust answer: their needs_trust frame, re-sent to every new connection. */
+  private trustPending = new Map<string, Record<string, unknown>>();
   private terms = new Map<string, TermSession>();
   private connSeq = 0;
   private listeners: ((s: AgentState) => void)[] = [];
@@ -243,13 +251,22 @@ export class AgentCore {
     if (typeof opt.token !== "function") throw new ConfigError("token must be a function returning the token");
     this.host = opt.host;
     const a = opt.allow ?? {};
-    this.allow = { transcripts: a.transcripts !== false, terminals: a.terminals !== false, keys: a.keys !== false };
+    // launch and steer are off unless set to true (section 13.1).
+    this.allow = { transcripts: a.transcripts !== false, terminals: a.terminals !== false, keys: a.keys !== false, launch: a.launch === true, steer: a.steer === true };
     this.provider = opt.terminals ?? null;
     this.projectsRoot = opt.transcripts === false ? null : (opt.transcripts?.projectsRoot ?? defaultProjectsRoot());
     const rt = opt.runtime;
     this.runtime = rt && isStr(rt.name, 32, 1) && isStr(rt.version, 64, 1) ? { name: rt.name, version: rt.version } : { name: "node", version: process.versions.node };
     this.openMs = opt.openTimeoutMs ?? 10_000;
     this.callMs = opt.providerTimeoutMs ?? 10_000;
+    const ops = this.provider?.sessions;
+    if (ops && typeof ops.onLaunchEvent === "function") {
+      try {
+        ops.onLaunchEvent((e) => this.onLaunchEvent(e));
+      } catch {
+        /* a provider without working events simply has none */
+      }
+    }
   }
 
   // ---------- state ----------
@@ -300,6 +317,14 @@ export class AgentCore {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    const ops = this.provider?.sessions;
+    if (ops && typeof ops.stop === "function") {
+      try {
+        await within(() => ops.stop(), 15_000);
+      } catch {
+        /* ignore */
+      }
+    }
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.closeAllTerminals();
@@ -353,6 +378,8 @@ export class AgentCore {
       c.push("terminals");
       if (this.allow.keys) c.push("keys");
     }
+    if (this.launchInfo) c.push("launch");
+    if (this.steerReady) c.push("steer");
     return c;
   }
 
@@ -413,6 +440,7 @@ export class AgentCore {
     this.versions = versions;
     this.systemNode = isStr(sysNode, 64, 1) ? sysNode : null;
     this.terminalsReady = await this.readiness(versions);
+    await this.sessionReadiness();
     if (this.stopped || seq !== this.connSeq) return;
     let url: string;
     try {
@@ -469,6 +497,9 @@ export class AgentCore {
         runtime: this.runtime,
         system_node: this.systemNode,
         terminal_kind: this.terminalKind(),
+        // 2.3: only when the launch cap is advertised, so hello is unchanged otherwise.
+        ...(this.launchInfo ? { launch: this.launchInfo } : {}),
+        ...(this.steerInfo ? { steer: this.steerInfo } : {}),
       });
     });
     ws.on("ping", () => (this.lastHeard = Date.now()));
@@ -585,6 +616,7 @@ export class AgentCore {
       this.emit({ connected: true, lastError: null });
       if (this.invTimer) clearTimeout(this.invTimer);
       void this.inventoryLoop();
+      this.flushLaunchFrames();
     }
   }
 
@@ -628,6 +660,7 @@ export class AgentCore {
     const id = f.id;
     if (typeof id !== "string" && typeof id !== "number") return;
     const err = (code: string, message: string) => this.send({ t: "res", id, ok: false, error: { code, message } });
+    if ((LAUNCH_OPS as readonly unknown[]).includes(f.op) || (STEER_OPS as readonly unknown[]).includes(f.op)) return void this.onSessionOp(id, f);
     if (f.op !== "transcript.read") return void err("bad_request", "unknown op");
     if (!this.allow.transcripts || this.projectsRoot === null || !this.features.transcripts) return void err("not_allowed", "transcripts are off");
     if (typeof f.session_id !== "string" || !SESSION_ID_RE.test(f.session_id)) return void err("bad_request", "bad session_id");
@@ -649,6 +682,80 @@ export class AgentCore {
     } catch {
       err("not_found", "transcript could not be read");
     }
+  }
+
+  // ---------- 2.3: launch and steer ----------
+
+  private async sessionReadiness(): Promise<void> {
+    this.launchInfo = null;
+    this.steerReady = false;
+    this.steerInfo = null;
+    const ops = this.provider?.sessions;
+    if (!ops) return;
+    if (this.allow.launch) {
+      try {
+        const li = await within(() => ops.launchInfo(), this.callMs);
+        if (
+          li &&
+          Array.isArray(li.modes) &&
+          li.modes.every((m) => isStr(m, 32, 1)) &&
+          isStr(li.default_mode, 32, 1) &&
+          Array.isArray(li.roots) &&
+          li.roots.every((r) => isStr(r, 4096, 1))
+        )
+          this.launchInfo = { modes: [...li.modes], default_mode: li.default_mode, roots: [...li.roots] };
+      } catch {
+        this.launchInfo = null;
+      }
+    }
+    if (this.allow.steer) {
+      try {
+        this.steerReady = (await within(() => ops.canSteer(), this.callMs)) === true;
+        const m = typeof ops.steerModes === "function" ? ops.steerModes() : [];
+        if (this.steerReady) this.steerInfo = { modes: Array.isArray(m) ? m.filter((x) => isStr(x, 32, 1)) : [] };
+      } catch {
+        this.steerReady = false;
+      }
+    }
+  }
+
+  private async onSessionOp(id: string | number, f: Record<string, unknown>): Promise<void> {
+    const op = f.op as string;
+    const ops = this.provider?.sessions;
+    const isLaunch = (LAUNCH_OPS as readonly string[]).includes(op);
+    // The host's own switches, whatever the hub asks.
+    const on = isLaunch ? this.allow.launch && this.launchInfo !== null : this.allow.steer && this.steerReady;
+    if (!ops || !on) return void this.send({ t: "res", id, ok: false, error: { code: "not_allowed", message: isLaunch ? "launching is off on this host" : "steering is off on this host" } });
+    let r: OpResult;
+    try {
+      r = await within(() => ops.request(op, f), 60_000);
+    } catch {
+      r = { ok: false, error: { code: "tmux_failed" } };
+    }
+    this.send({ t: "res", id, ...cleanResult(r) });
+  }
+
+  private onLaunchEvent(e: LaunchEvent): void {
+    if (!e || typeof e !== "object" || typeof e.launch !== "string" || typeof e.state !== "string") return;
+    const frame: Record<string, unknown> = { t: "launch", ...e };
+    if (e.state === "needs_trust") this.trustPending.set(e.launch, frame);
+    else this.trustPending.delete(e.launch);
+    if (this.welcomed && this.send(frame)) return;
+    // No hub right now: kept (at most 200) and sent after the next welcome.
+    this.launchQueue.push(frame);
+    if (this.launchQueue.length > 200) this.launchQueue.shift();
+  }
+
+  private flushLaunchFrames(): void {
+    const q = this.launchQueue;
+    this.launchQueue = [];
+    const sent = new Set<string>();
+    for (const f of q) {
+      if (!this.send(f)) this.launchQueue.push(f);
+      else if (f.state === "needs_trust") sent.add(String(f.launch));
+    }
+    // A question still open is asked again of the new connection (the hub may have restarted).
+    for (const [launch, f] of this.trustPending) if (!sent.has(launch)) this.send(f);
   }
 
   // ---------- terminals ----------
@@ -971,6 +1078,22 @@ export class AgentCore {
   private closeAllTerminals(): void {
     for (const ts of [...this.terms.values()]) this.closeTerminal(ts.id, null);
   }
+}
+
+/** A provider's op result made safe for the wire: ok boolean, error code one lower-case word. */
+function cleanResult(r: unknown): OpResult {
+  if (!r || typeof r !== "object") return { ok: false, error: { code: "tmux_failed" } };
+  const o = r as Record<string, unknown>;
+  if (o.ok === true) {
+    const { ok: _ok, t: _t, id: _id, ...rest } = o;
+    void _ok;
+    void _t;
+    void _id;
+    return { ok: true, ...rest };
+  }
+  const e = (o.error && typeof o.error === "object" ? o.error : {}) as Record<string, unknown>;
+  const code = typeof e.code === "string" && /^[a-z][a-z0-9_]{0,39}$/.test(e.code) ? e.code : "tmux_failed";
+  return { ok: false, error: { ...e, code } };
 }
 
 /** The public face of the agent for embedders (section 15.1). */

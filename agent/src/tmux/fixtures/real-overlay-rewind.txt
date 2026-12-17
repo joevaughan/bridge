@@ -1,0 +1,50 @@
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with the single word QUEUEDX[39m
+
+[38;5;231m[49m● [39mQUEUEDX
+
+[38;5;248m✻ Churned for 0s · done 15:26[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun this exact command: date > /tmp/bridge-proof23/d.txt[39m
+
+[49m  [38;5;248mDid not run [1m1 [0m[38;5;248mcall[39m
+  [38;5;248m⎿  $ date > /tmp/bridge-proof23/d.txt[39m
+  [38;5;248m⎿  Interrupted · What should Claude do instead?[39m
+
+[38;5;114m● [39mBackground command "Sleep for 60 seconds" completed (exit code 0)
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the AskUserQuestion tool to ask me 'Which word?' with exactly two options: apple and pear. Do nothing else.[39m
+
+[38;5;248m[49m● [39mDeclined to answer Claude's questions:
+  [38;5;248m⎿  · Which word? (apple / pear)[39m
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mRewind[0m
+
+  Restore the code and/or conversation to the point before…
+
+    List the files in the current folder using the Bash tool, then tell me how many there are.
+    [38;5;248mNo code changes[39m
+
+    Run this exact command: sleep 60
+[38;5;248m    No code changes[39m
+
+    Reply with the single word BG
+[38;5;248m    ⚠ No code restore[39m
+
+    Write a 500 word essay about harbours. No tools.
+[38;5;248m    No code changes[39m
+
+    Reply with the single word QUEUEDX
+[38;5;248m    No code changes[39m
+
+    Run this exact command: date > /tmp/bridge-proof23/d.txt
+[38;5;248m    No code changes[39m
+
+    Use the AskUserQuestion tool to ask me 'Which word?' with exactly two options: apple and pear. Do nothing else.
+[38;5;248m    No code changes[39m
+
+  [38;5;153m❯ [3m(current)[0m
+
+
+
+  [38;5;248m↑/↓ to navigate · enter to continue · esc to cancel[39m

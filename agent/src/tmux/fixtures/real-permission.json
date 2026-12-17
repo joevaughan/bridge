@@ -1,0 +1,15 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T15:27:13.797Z",
+  "verified": true,
+  "expected": {
+    "state": "permission",
+    "mode": null,
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "permission",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "permission: Do you want \u2026 ? + \u276f 1. option + esc to cancel"
+  }
+}

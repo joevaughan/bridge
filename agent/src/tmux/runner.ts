@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 
 /**
  * How to call tmux. `args` go before every subcommand (tests use
@@ -20,20 +20,79 @@ export function tmuxEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * The only target forms the agent ever passes to tmux: a pane id (%N), a
+ * session id ($N), or an exact session name (=name, letters, digits, . _ -).
+ * A bare name would be matched by prefix; anything else is refused before
+ * tmux is run.
+ */
+export const EXACT_TARGET = /^(?:%\d{1,9}|\$\d{1,9}|=[A-Za-z0-9._-]{1,64})$/;
+
+export class TargetError extends Error {}
+
+/**
+ * Throws unless every `-t` in argv is followed by an exact target. Flag
+ * clusters that carry a t (`-pt`, `-t%1`) are refused outright, as is an
+ * argument ending in ";" (tmux would split the command there); only a lone
+ * ";" (a separator the agent writes itself) passes.
+ */
+export function checkTargets(argv: readonly string[]): void {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (typeof a !== "string") throw new TargetError("tmux argument is not a string");
+    if (a === "-t") {
+      const v = argv[i + 1];
+      if (typeof v !== "string" || !EXACT_TARGET.test(v)) throw new TargetError("tmux target is not exact (%N, $N or =name)");
+      i++;
+      continue;
+    }
+    if (/^-[A-Za-z]*t/.test(a)) throw new TargetError(`tmux flag cluster with -t refused: ${a.slice(0, 8)}`);
+    // A lone ";" is the agent's own separator between two commands in one call.
+    if (a !== ";" && a.endsWith(";")) throw new TargetError("tmux argument ending in ; refused (it would split the command)");
+  }
+}
+
+/**
+ * The same rule for a command line written to a control-mode client
+ * (space-separated words; quoted format strings may follow -p/-F).
+ */
+export function checkCommandTargets(cmd: string): void {
+  for (const part of cmd.split(" ; ")) {
+    const words = part.split(" ");
+    for (let i = 0; i < words.length; i++) {
+      if (words[i] === "-t") {
+        if (!EXACT_TARGET.test(words[i + 1] ?? "")) throw new TargetError("tmux target is not exact (%N, $N or =name)");
+        i++;
+      } else if (/^-[A-Za-z]*t/.test(words[i])) throw new TargetError("tmux flag cluster with -t refused");
+    }
+  }
+}
+
 export interface RunResult {
   code: number | null;
   stdout: string;
   stderr: string;
-  /** spawn failed (e.g. ENOENT) */
+  /** spawn failed (e.g. ENOENT), or "bad_target" when refused before running */
   error?: string;
+  detail?: string;
 }
 
-export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000): Promise<RunResult> {
+/**
+ * Every tmux command the agent runs (apart from control-mode clients) goes
+ * through here: argv only, no shell, exact targets checked first. `input`
+ * is written to tmux's stdin (load-buffer -b <name> -).
+ */
+export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000, input?: string, cwd?: string): Promise<RunResult> {
+  try {
+    checkTargets(argv);
+  } catch (e) {
+    return Promise.resolve({ code: null, stdout: "", stderr: "", error: "bad_target", detail: (e as Error).message });
+  }
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       t.bin,
       [...t.args, ...argv],
-      { env: tmuxEnv(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+      { env: tmuxEnv(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", ...(cwd ? { cwd } : {}) },
       (err, stdout, stderr) => {
         if (err && typeof (err as NodeJS.ErrnoException).code === "string") {
           resolve({ code: null, stdout: "", stderr: String(stderr ?? ""), error: (err as NodeJS.ErrnoException).code as string });
@@ -43,7 +102,21 @@ export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000): Promise<Ru
         resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
       },
     );
+    child.stdin?.on("error", () => {});
+    if (input !== undefined) child.stdin?.end(input);
+    else child.stdin?.end();
   });
+}
+
+/** Synchronous variant for clean-up on a signal (doctor). Same checks. Never throws. */
+export function runTmuxSync(t: Tmux, argv: string[], timeoutMs = 5000): boolean {
+  try {
+    checkTargets(argv);
+    execFileSync(t.bin, [...t.args, ...argv], { env: tmuxEnv(), stdio: "ignore", timeout: timeoutMs });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** "tmux 3.4" -> "3.4"; also "tmux 3.3a", "tmux next-3.6", "tmux 3.2-rc3", "tmux master". */

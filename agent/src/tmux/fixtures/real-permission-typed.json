@@ -1,0 +1,16 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T15:27:14.928Z",
+  "verified": true,
+  "expected": {
+    "state": "permission",
+    "mode": null,
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "idle",
+    "mode": "default",
+    "inputEmpty": false,
+    "detail": "idle: \u276f input line between rules, last line names one mode"
+  },
+  "_corrected": true
+}

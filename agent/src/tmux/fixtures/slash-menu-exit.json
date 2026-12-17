@@ -1,0 +1,7 @@
+{
+  "state": "unknown",
+  "slashMenu": true,
+  "inputText": "/exit",
+  "inputEmpty": false,
+  "_source": "RECONSTRUCTED from the lines quoted in docs/SPIKE-2.3.md (guess: typing / opens a command list below the box (to be confirmed on pyra)); not a real capture"
+}
