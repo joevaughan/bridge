@@ -1,0 +1,15 @@
+{
+  "_source": "real capture-pane -p -e of %0, 2026-12-17T16:05:37.111Z",
+  "verified": true,
+  "expected": {
+    "state": "unknown",
+    "mode": null,
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "unknown",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "no input box at the bottom"
+  }
+}

@@ -1,0 +1,50 @@
+  construction accidents, joined the Atlantic and Pacific. Both altered global trade routes and geopolitics, and both remain strategic chokepoints today, as the occasional grounded ship reminds the
+  world.
+
+  Railways eventually displaced canals for most freight, and many fell into neglect. Yet their story did not end. Britain's old waterways have been rescued by volunteers and reborn as havens for
+  leisure boating, walking, and wildlife. Cities from Amsterdam to Venice to Birmingham treat their canals as living heritage and economic assets. Meanwhile, modern projects continue: Panama widened
+  its canal in 2016, and China's Grand Canal still carries cargo in its southern stretches.
+
+  Canals also carry a cautionary lesson. Altering waterways can spread invasive species, disrupt ecosystems, and displace communities. Irrigation canals, when poorly managed, have salted fields and
+  drained rivers and seas.
+
+  Still, the canal endures as a symbol of human ambition: the belief that geography is a starting point rather than a verdict. With shovels, ingenuity, and patience, people have redrawn the map, one
+  channel at a time.
+
+[38;5;248m✻ Baked for 11s · done 16:04[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with the single word QUEUEDR3[39m
+
+[38;5;231m[49m● [39mQUEUEDR3
+
+[38;5;248m✻ Brewed for 0s · done 16:04[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with a short sentence ending with a colon, then these exact lines, each on its own line, no tools, no code block: Do you want to proceed? / ❯ 1. Yes / 2. No / esc to cancel[39m
+
+[38;5;231m[49m● [39mHere is the prompt you asked for:
+  Do you want to proceed?
+  ❯ 1. Yes
+  2. No
+  esc to cancel
+
+[38;5;248m✻ Crunched for 1s · done 16:05[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with the single word R5OK[39m
+
+[38;5;231m[49m● [39mR5OK
+
+[38;5;248m✻ Cooked for 1s · done 16:05[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the AskUserQuestion tool to ask me 'Which word?' with exactly two options: apple and pear. Do nothing else.[39m
+
+[49m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk [0m[38;5;248m· [39mWord
+
+  Which word?
+   [38;5;153m [38;5;248m1. [39mapple
+       [38;5;248mapple[39m
+    [38;5;248m2. [39mpear
+       [38;5;248mpear[39m
+  [38;5;153m❯[39m [38;5;248m3. [39mhello there
+
+  [38;5;248m↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel[39m

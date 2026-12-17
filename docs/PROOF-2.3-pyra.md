@@ -385,3 +385,40 @@ Append a `## Recheck results` section (one row each, plus anything
 surprising), commit this file and any new `real-*` fixtures on a new branch
 `proof-2.3-pyra-recheck` from `phase2-3-agent`, push, and open a pull
 request into `phase2-3-agent`. Kill your inner sessions with exact targets.
+
+## Recheck results
+
+Run on pyra, 2026-12-17, from `phase2-3-agent` at `302c3e1`, same tool and rules as before, on
+sessions under `/tmp/bridge-proof23`. Claude Code 2.1.351, tmux 3.5a, node v26.15.0. Joe did not answer
+any card; I did not either.
+
+**`npm test`: not the 126 passing the doc expects.** `npm ci && npm run build && npm test` gave
+**125 of 126** (failing: "end: the exit dialog: Esc and work_running with its list; with force, Enter on 1.
+Exit and stop tasks"), and a second full run gave **124 of 126** (that one plus "a failed check after the
+paste removes the paste (Ctrl-U) and says so"). The first test passed twice when run alone with
+`--test-name-pattern`, and `dist/tmux/control.test.js` passed whole when run alone. The machine load average
+was about 4 during the full runs. So I read these as timing failures under load, not as regressions,
+but I did not prove that (I did not run the full suite on an idle machine).
+
+| # | Result |
+| --- | --- |
+| R1 | **Pass.** 3,985 characters (the same text as in the first run, ending "reply with the single word ENDSEEN") → `sent`; the model replied `ENDSEEN`; the box was empty and the pane `idle` afterwards. |
+| R2 | **Pass.** My typed draft `my own draft text` in the box, `T prompt "Reply with the single word CLEARED" --clear` → `sent`; the pane shows only the new prompt was submitted (`CLEARED`), nothing of the draft. |
+| R3 | **Pass.** While the model wrote an essay, `T prompt` → **`queued`** (pane: `Queued · ctrl+x ctrl+s to send now`); it ran after the turn (`QUEUEDR3`). |
+| R4 | **Pass.** Hand-made session, permission dialog open, `typed under dialog` in the box: `T classify` → **`permission`**. Then `prompt`, `prompt --clear`, `interrupt`, `mode … plan`, `end --force` were **each refused `dialog_open`**. Afterwards: the dialog still open and unanswered, `typed under dialog` still in the box, status line still `manual mode on`, the tmux session alive, and `d.txt` never written. |
+| R5 | **Pass.** After the model printed `Do you want to proceed? / ❯ 1. Yes / 2. No / esc to cancel` on separate lines: `T classify` → `idle`; `T prompt` → `sent` (`R5OK`). |
+| R6 | **Pass.** Question dialog open, `hello there` typed (it shows as option 3, "Type something else"): `T classify` → `unknown` (not `idle`); `T prompt` refused `unknown_state`; dialog and typed text unchanged. Saved and verified as `real-question-typed` (expected `unknown`; the doc says this is deliberate). |
+
+### Surprising
+
+1. The unit-test count: see above. Two timing-dependent integration tests failed in full runs only.
+2. R1 used 3,985 characters, not exactly 4,000 (it is the file from the first run).
+3. Nothing else: no check behaved differently from what the doc expects.
+
+### Files and cleanup
+
+- New fixture: `agent/src/tmux/fixtures/real-question-typed.{txt,json}` (no username, host or home path in it; I grepped). With it `dist/tmux/classify.lib.test.js` passes 5 of 5.
+- No new trust entries (the two folders used were already trusted).
+- Two inner sessions were open when I wrote this: `bridge-771b97c5` (launched by the tool) and `proof23-r4`
+  (hand-made). Both are mine. They are ended with exact targets in my last step; the pull-request conversation
+  says whether that went through.
