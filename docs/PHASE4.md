@@ -364,7 +364,14 @@ Where the hub is more exact than sections 2 to 4, or differs, and why.
   {"error":"controller_refused"}`. 4.1 off: `/control/*` is `404`.
 - **Hello.** `cwd` and `version` may be absent or null. The mark, the last
   `/control/*` time and the pause live in the database (table
-  `controller_state`), so all survive a restart.
+  `controller_state`), so all survive a restart. A `hello` row is recorded
+  only when the hello changes the mark (another session, or none was held); a
+  hello that confirms the mark only renews the last-seen time. A refused
+  hello (`wrong_host`) is always recorded.
+- **The marked session on the Bridge** is in the persons' session list, with
+  its live status, as soon as the hub has had a hook event from it (a hello
+  alone does not create a session), until the hub drops it 30 minutes after
+  it ends.
 - **Needs.** The same sources as the screen's Needs you, computed on the hub:
   pending permission requests; a session blocked by its hook status with no
   request (`kind:"permission"`, `id:null`); pending questions; pending reviews;
@@ -375,10 +382,11 @@ Where the hub is more exact than sections 2 to 4, or differs, and why.
 - **Ended sessions** are listed while the hub still shows them (30 minutes
   after the end, as everywhere on the hub), not 24 hours.
 - **Limits.** `limits` and `used` both use the keys `launches`, `prompts`,
-  `answers`, `open_sessions`. Interrupts count with prompts. An act counts once
-  it passes the pause, its own checks (`self`, `mode_not_allowed`,
-  `not_pending`, the open-session cap) and the hourly limit, whatever the host
-  then answers. `open_sessions` over the cap answers `retry_after_s: 60` (there
+  `answers`, `open_sessions`. Interrupts count with prompts. An act counts only
+  when it reached a host (a 2xx answer) or its outcome is unknown (a relay
+  time-out, `504`). No refusal counts, the hub's own or the agent's
+  (`bad_role`, `not_allowed`, `bad_text`, `host_offline`, `not_steerable`,
+  `busy`…); every attempt is still recorded with its outcome. `open_sessions` over the cap answers `retry_after_s: 60` (there
   is no time at which it frees). Open sessions: the controller's launches whose
   session has not ended, plus those not yet linked to a session (less than 24
   hours old, not failed or declined).
@@ -388,23 +396,43 @@ Where the hub is more exact than sections 2 to 4, or differs, and why.
   in `/api/launches`.
 - **Prompt and interrupt** go through the person routes' code with username
   `controller` (the steer log says so). `by:"controller"` is on the `working`
-  timeline item the prompt causes (the next one, within 2 minutes). The hub
-  records no timeline item for an interrupt (not for a person's either); the
-  activity list and the steer log show it.
+  timeline item the prompt causes (the next one, within 2 minutes). An
+  interrupt from the Bridge that takes is a timeline item `kind:"interrupted"`
+  (`to_status` `interrupted`) with `by`: `controller`, or the person's
+  username.
 - **Answer.** Stored with `answered_by` `controller` and `answered_actor`
   `controller`. The asking session's poll gets `<the line>\n<text>` (with an
-  option and no text: the line and `\n`). `GET /api/asks` gains `answered`
+  option and no text: the line and `\n`), and `answer` carries `"by":
+  "controller"` (`"by":"joe"` for a person's answer) so a tool server can word
+  the result itself and drop the line. `GET /api/asks` gains `answered`
   (the last 24 hours, newest first, 50) and both `answered` and `undelivered`
   items carry `"by":"controller"` when it was the controller.
   `GET /control/questions/<id>` answers any state, with `answer.by`
-  `controller` or `joe` once answered.
-- **Record.** `control_log` also keeps `counted` and `by` (the person for
-  `pause`, `resume`, `chat_in`). `chat_in`/`chat_out` carry no text (the
-  messages table has it). Refusals are recorded with their code.
+  `controller` or `joe` once answered. Each session (persons only, while 4.1
+  is on) carries `answered_by_controller`: `{"id","question" (at most 280),
+  "answer":{"text","option","option_label"},"at"}` for its latest question
+  the controller answered in the last 24 hours, else `null`.
+- **Reading.** `GET /control/sessions/<id>` and `/control/questions/<id>` give
+  `age_s` beside `since`/`at`/`ts` on requests, questions, reports, reviews
+  and timeline items. `GET /control/places`: `{"hosts":[{"host","online",
+  "can":{"launch","steer"},"launch":{"modes" (default and plan the host
+  offers),"default_mode","roots"}|null}],"projects":[{"id","name",
+  "hosts":[{"host" (null: any host),"folder"}]}]}`.
+- **Record.** `control_log` also keeps `counted`, `by` (the person for
+  `pause`, `resume`, `chat_in`) and `extra`. `chat_in`/`chat_out` carry no
+  text (the messages table has it) and are left out of
+  `/api/controller/activity` (chat has its own list). Refusals are recorded
+  with their code. Activity items: `{"id","at","action","host","session_id",
+  "target","outcome","text","by"}` plus, where known: `limit` (when the
+  outcome is `limit`), `project`, `role`, `label`, `cwd` (a launch: from the
+  request; a session act or an answer: from the session or question at the
+  time), and for `answer` `option` (index or null) and `option_label` (when
+  the question has options).
 - **Chat.**
-  - Text is 1 to 7,973 characters (8,000 minus the prefix), so the typed
-    prompt fits the 8,000 a prompt may have; it must also pass the prompt text
-    rules (`400 bad_text`).
+  - Text is 1 to 7,974 characters (the prompt limit of 8,000 minus the
+    26-character prefix, computed in the code), so the typed prompt fits; it
+    must also pass the prompt text rules (`400 bad_text`). `GET
+    /api/controller` gives the limit as `chat_max`.
   - `POST` answers `201` with `sent` at once; the prompt goes through the 2.3
     code under Joe's username. Any refusal on the way (the agent's code, or the
     hub's own `busy`, `not_steerable`, `host_offline`, `timeout`) makes the
