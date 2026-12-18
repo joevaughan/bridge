@@ -137,6 +137,9 @@ TOOLS = [
          "required": ["question"], "additionalProperties": False}},
 ]
 TOOL_NAMES = tuple(t["name"] for t in TOOLS)
+# For the installer's --allow (permission entries in the agent folder): the read-only tools, and the acts.
+READ_TOOLS = ("bridge_status", "bridge_session", "bridge_places")
+ACT_TOOLS = tuple(n for n in TOOL_NAMES if n not in READ_TOOLS)
 
 
 _MODS = {}
