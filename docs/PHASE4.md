@@ -347,3 +347,68 @@ To build:
    answered and how it reads in the asking session; each refusal in rule 2
    tried once; pause; a chat message from the Bridge and its reply; one
    speak-up.
+
+## 10. As built (tool server)
+
+`hooks/bridge_control.py` (server `bridge-control`, version 4.1.0), installer `bridge_hooks.py
+controller install|status|uninstall`. Where section 5 was silent:
+
+1. **Arguments.** `--url` must pass the decide hook's rule (https, or http only for localhost), so
+   the controller token never crosses the network in the clear. Without `--url`, the
+   `decide_url` of `--config` is used. There is no `--token`: only `--token-file`, read at every
+   request (a new token takes effect without a restart). Requests carry `Authorization: Bearer`
+   and `X-Bridge-Host`.
+2. **Hello** after `notifications/initialized`, in the background. Again before the first tool
+   call if it failed, and again (at most once a minute) when a call's status shows no session
+   marked `"self"` while this server has a session id, or the last hello failed. A failed hello
+   does not stop the tools.
+3. **Session resolution** (all tools that take `session`): exact id; else a unique prefix of 8 or
+   more characters; else `project/role` (or the label) among open sessions; else `project` among
+   open sessions. "Open" = status not `ended`/`gone`/`closed`. The session marked `self` is never a
+   match (refused, nothing sent). Several matches: the candidates are listed and nothing is sent.
+   An id of 16+ id-like characters that the status does not list is passed to the hub, which decides.
+4. **`answer_question`**: `question` is the full id or a unique 8+ character prefix of a waiting
+   question in the status. `option` is **1-based** as `bridge_session` lists the options
+   ("Option 1: …"); the server sends `option - 1` to the hub.
+5. **`start_session`** with `project` and no `cwd`: the folder comes from `/control/places` (the
+   project's single folder on that host; otherwise the tool asks for `cwd`). Body sent:
+   `{"host","cwd","mode","project":<id or null>,"role":<or null>,"prompt":<or null>}`; mode other
+   than `default`/`plan` is refused before sending. 201 and 200 are both success.
+6. **Shapes read leniently** (the hub was not built yet): `/control/sessions/<id>` may wrap the
+   session in `"session"`; it uses `questions[].{id,question,context,options[{label,description}],age_s}`,
+   `requests[].{tool,input}`, `reports[].{kind,title,summary,next,age_s}`, `reviews[].{title,ask}`,
+   `timeline[].{age_s,kind,text|summary|title|detail,by}`. `/control/places`: `hosts[].{host,online,
+   launch{modes,roots}}` and `projects[].{id,name, hosts[{host,folder|cwd|path}] or folders{host:folder}}`.
+7. **Result layout**: the server's own lines (counts, statuses, hosts), then the `ids:` line with
+   full ids, then the framing line, then every piece of session-written text (need titles, session
+   details, questions, options, context, reports, review asks, permission request inputs, timeline
+   text). The `ids:` line therefore comes before the framing line, not last, so that nothing of the
+   server's follows agent text. A line of agent text that would read as framing (the framing line,
+   `ids:`, `[From Joe`, "Answer from the Bridge's controller", "Joe has paused the controller") is
+   replaced by `(a line that imitated the Bridge's own framing was removed)`; control and bidi
+   characters are removed; each piece is cut (280 for titles/details, 2,000 otherwise, 4,000 for
+   context). Project, role, host and status are treated as hub data (not framed).
+8. **Errors.** 404 on a resource is "no such …" unless `GET /control/status` also answers 404, then
+   "The Bridge's controller is switched off on the hub." 401: token not accepted. 504 and any
+   failure after the request may have reached the hub (time-out, reset, garbled answer): "it is not
+   known whether the … arrived. It was not sent again. Check with bridge_session". Only a refused
+   connection or an unresolvable name counts as "Nothing was sent". Act time-out 25 s (the hub's
+   relay has 20 s); reads 15 s. 429 names the limit and says when the next is allowed, using the
+   numbers from the hello's `limits` when they are keyed `launches`/`prompts`/`answers`/
+   `open_sessions` (or `<name>_per_hour`).
+9. **Cancellation** drops the result; an act already sent is not undone.
+10. **Installer.** Copies `bridge_control.py`, `bridge_mcp.py` and `bridge_decide.py` into
+    `~/.claude/bridge/`, runs `claude mcp remove --scope local bridge-control` then `claude mcp
+    add-json --scope local bridge-control '<entry>'` with the agent folder as working folder, and
+    records the folder, host, URL and token file path in `bridge/controller.json` for `status` and
+    `uninstall`. The entry runs the hooks' Python with `--url --host --token-file`. The token file
+    must hold one token of 32+ characters. `status` uses `GET /control/status`, not a hello (a hello
+    from the installer would replace the running session's mark), and checks that `claude mcp get
+    bridge-control` finds the server in the agent folder (scope local) and not in a fresh empty
+    folder (user scope would leak it to every session). `uninstall` leaves `bridge_mcp.py` and
+    `bridge_decide.py` (the other tools may use them) and the token file. `install`, `status`,
+    `uninstall` of the hooks are unchanged.
+11. **Not done, for the fyre session to decide:** no entry is added to `permissions.allow` for
+    `mcp__bridge-control`: the first use in the agent folder will ask once (answer "don't ask
+    again", or add it to the agent folder's `.claude/settings.local.json`). Voice through
+    backtalk's SDK client may not be able to answer that prompt (spike question 2).

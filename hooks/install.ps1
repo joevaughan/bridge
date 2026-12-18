@@ -4,9 +4,11 @@
 #   .\install.ps1 install ... -Decisions on -SessionRules on -DecideUrl https://bridge.8ty20.net -DecideTimeout 43200
 #   .\install.ps1 install ... --decisions on --session-rules on --decide-url https://bridge.8ty20.net
 # Tools (docs/PHASE2.md 8.1): -Tools on|off (same as --tools on|off)
+# Controller (docs/PHASE4.md 5): .\install.ps1 controller install -Dir C:\path\to\agent --host fyre --url https://bridge.8ty20.net --token-file $HOME\.bridge-controller-token
+#   then: .\install.ps1 controller status   /   .\install.ps1 controller uninstall
 $script = Join-Path $PSScriptRoot 'bridge_hooks.py'
 # PowerShell-style names for the decisions flags; everything else is passed through unchanged.
-$map = @{ '-Decisions' = '--decisions'; '-SessionRules' = '--session-rules'; '-DecideUrl' = '--decide-url'; '-DecideTimeout' = '--decide-timeout'; '-Tools' = '--tools' }
+$map = @{ '-Decisions' = '--decisions'; '-SessionRules' = '--session-rules'; '-DecideUrl' = '--decide-url'; '-DecideTimeout' = '--decide-timeout'; '-Tools' = '--tools'; '-Dir' = '--dir' }
 $pass = @()
 foreach ($a in $args) {
     $s = [string]$a
