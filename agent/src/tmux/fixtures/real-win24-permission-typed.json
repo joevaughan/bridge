@@ -1,0 +1,15 @@
+{
+  "_source": "real capture-pane -p -e of proof24-s1 %1 (psmux 3.4.0, win32), 2026-12-17T21:34:50.253Z",
+  "verified": true,
+  "expected": {
+    "state": "permission",
+    "mode": null,
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "permission",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "permission: Do you want … ? + numbered options + esc to cancel"
+  }
+}

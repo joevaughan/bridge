@@ -102,13 +102,25 @@ test("steer-proof: save writes both files; the fixture check skips them until ve
     assert.equal(meta.verified, false);
     assert.deepEqual(meta.expected, { state: "permission", mode: null, inputEmpty: false });
     assert.match(fs.readFileSync(path.join(fx, "real-permission-date.txt"), "utf8"), /Do you want to proceed\?/);
-    assert.equal((await r.tool("save", pane, "permission-date", "--fixtures", fx)).code, 1, "no overwrite");
+    // An unverified capture (a failed attempt) is replaced by the next save of that name.
+    const again = await r.tool("save", pane, "permission-date", "--fixtures", fx);
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.err, /replacing .*\(unverified\)/);
     let rep = checkFixtures(fx);
     assert.deepEqual([rep.checked, rep.unverified, rep.failures], [[], ["real-permission-date"], []]);
     meta.verified = true;
     fs.writeFileSync(path.join(fx, "real-permission-date.json"), JSON.stringify(meta));
     rep = checkFixtures(fx);
     assert.deepEqual([rep.checked, rep.failures], [["real-permission-date"], []]);
+    // A verified one is kept unless --force.
+    const keep = await r.tool("save", pane, "permission-date", "--fixtures", fx);
+    assert.equal(keep.code, 1);
+    assert.match(keep.err, /exists and is verified.*--force/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fx, "real-permission-date.json"), "utf8")).verified, true);
+    assert.equal((await r.tool("save", pane, "permission-date", "--fixtures", fx, "--force")).code, 0);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fx, "real-permission-date.json"), "utf8")).verified, false, "replaced: to be checked again");
+    meta.verified = true;
+    fs.writeFileSync(path.join(fx, "real-permission-date.json"), JSON.stringify(meta));
     // The operator corrects "expected": a classification that disagrees now fails.
     meta.expected.state = "question";
     fs.writeFileSync(path.join(fx, "real-permission-date.json"), JSON.stringify(meta));
@@ -145,6 +157,68 @@ test("steer-proof: launch with the trust question answered on stdin, and by a se
       r.tm("kill-session", "-t", `=${done.tmux}`);
     }
   } finally {
+    r.done();
+  }
+});
+
+test("steer-proof on the psmux path (forced, real tmux): --ns required; panes as <session> %N; doctor, list, prompt, refusals, save, launch", { skip: TMUX_MISSING }, async () => {
+  const r = setup();
+  const ns = `bridgeproof-${process.pid}`;
+  const tmN = (...a: string[]) => r.tm("-L", ns, ...a);
+  try {
+    const no = await r.tool("--test-force-psmux", "list");
+    assert.equal(no.code, 1);
+    assert.match(no.err, /psmux needs --ns <namespace>/);
+    const P = (...a: string[]) => r.tool("--test-force-psmux", "--ns", ns, ...a);
+    const pane = tmN("new-session", "-d", "-s", "work-a", "-x", "100", "-y", "40", "-P", "-F", "#{pane_id}", r.s.claude, "--standin-key", "px", "--standin-state", "idle").trim();
+    tmN("new-session", "-d", "-s", "other", "cat");
+    await waitFor(() => fs.existsSync(path.join(r.s.dir, "px", "events.jsonl")), 5000);
+    await new Promise((res) => setTimeout(res, 400));
+    const doc = await P("doctor");
+    // doctor reports what the binary is (tmux here; the psmux lines are tested in factory.test.ts with a fake psmux).
+    assert.match(doc.out, /^ok {6}tmux \S+ \(tmux, namespace bridgeproof-\d+\)$/m);
+    assert.match(doc.out, /^ok {6}NO_COLOR: not in the server's global environment$/m);
+    assert.match(doc.err, /on psmux \S+ \(tmux\), namespace bridgeproof-/);
+    const list = await P("list");
+    assert.equal(list.code, 0, list.err);
+    assert.deepEqual(
+      JSON.parse(list.out).map((x: { pane: string; session: string; state: string; how: string; cwd: unknown }) => [x.session, x.pane, x.state, x.how, x.cwd]),
+      [["work-a", pane, "idle", "root", null]],
+      "decided from the process table; the folder is not known on psmux (shown as null, never a wrong one)",
+    );
+    assert.equal((await P("classify", pane)).code, 1, "a pane alone is not enough on psmux");
+    const c = await P("classify", "work-a", pane);
+    assert.equal(json(c.out).state, "idle");
+    const p = await P("prompt", "work-a", pane, "hello from psmux");
+    assert.deepEqual(json(p.out), { ok: true, outcome: "sent" });
+    const stale = await P("--socket", `/tmp/psmux-1/${ns}`, "prompt", "work-a", pane, "not this one");
+    assert.equal(stale.code, 2);
+    assert.equal(json(stale.out).error.code, "not_steerable");
+    const wrongNs = await P("--socket", `/tmp/psmux-1/elsewhere`, "prompt", "work-a", pane, "not this one");
+    assert.equal(json(wrongNs.out).error.code, "not_claude");
+    const fx = path.join(r.work, "fixtures");
+    fs.mkdirSync(fx);
+    assert.equal((await P("save", "work-a", pane, "win-idle", "--fixtures", fx)).code, 0);
+    assert.match(JSON.parse(fs.readFileSync(path.join(fx, "real-win-idle.json"), "utf8"))._source, /of work-a %\d+ \(psmux /);
+    assert.equal(r.s.received("px").toString(), "\x1b[200~hello from psmux\x1b[201~\r");
+    // Launch into a trusted folder: the session's name is printed for steering.
+    const dir = path.join(r.work, "proj");
+    fs.mkdirSync(dir);
+    r.s.trust(dir);
+    const l = await P("launch", "--cwd", dir, "--mode", "plan", "--prompt", "say READY");
+    assert.equal(l.code, 0, l.err);
+    const done = JSON.parse(l.out.slice(l.out.lastIndexOf('{\n  "done"')));
+    assert.equal(done.session, done.tmux);
+    assert.match(l.err, new RegExp(`steer it as: ${done.tmux} %\\d+`));
+    assert.equal(r.s.received(done.session_id).toString(), "\x1b[200~say READY\x1b[201~\r");
+    assert.deepEqual(tmN("list-sessions", "-F", "#{session_name}").trim().split("\n").sort(), [done.tmux, "other", "work-a"].sort());
+    assert.throws(() => r.tm("list-sessions", "-F", "#{session_name}"), "no default server was started: everything stayed in the namespace");
+  } finally {
+    try {
+      tmN("kill-server");
+    } catch {
+      /* gone */
+    }
     r.done();
   }
 });

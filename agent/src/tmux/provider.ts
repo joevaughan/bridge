@@ -1,7 +1,8 @@
 // The 1.3 tmux terminals behind the TerminalProvider interface.
 import type { Mode, TerminalHandle, TerminalInfo, TerminalProvider } from "../provider";
 import { tmuxInventory } from "../inventory";
-import { defaultTmux, tmuxSupported, tmuxVersion, type Tmux } from "./runner";
+import { parseFlavour } from "./psmux";
+import { defaultTmux, runTmux, tmuxSupported, tmuxVersion, type Tmux } from "./runner";
 import { Terminal } from "./terminal";
 import { TmuxSessions, type TmuxSessionsOptions } from "./sessions";
 
@@ -195,8 +196,15 @@ export class TmuxProvider implements TerminalProvider {
     return h;
   }
 
+  /**
+   * Terminals need real tmux >= 3.2. psmux is refused here: its control mode
+   * differs and a bare pane id reaches its newest session (section 21.5).
+   */
   async available(): Promise<boolean> {
-    return tmuxSupported(await tmuxVersion(this.tmux));
+    const r = await runTmux(this.tmux, ["-V"], 5000);
+    if (r.code !== 0) return false;
+    const f = parseFlavour(r.stdout);
+    return f.flavour === "tmux" && tmuxSupported(f.version);
   }
 
   version(): Promise<string | null> {

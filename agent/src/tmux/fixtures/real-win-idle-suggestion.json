@@ -1,0 +1,16 @@
+{
+  "_source": "real capture on fyre (Windows 11, psmux 3.4.0, Claude Code 2.1.351), spikes/fyre-psmux/captures/idle-suggestion.txt; docs/SPIKE-fyre-psmux.md section 3",
+  "verified": true,
+  "expected": {
+    "state": "idle",
+    "mode": "default",
+    "inputEmpty": true
+  },
+  "got": {
+    "state": "unknown",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "input box without a status line naming one mode"
+  },
+  "_note": "'got' (unknown) came from the user's statusLine setting: two lines under the input box. Read since the status-area change."
+}

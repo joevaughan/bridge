@@ -16,6 +16,13 @@ export interface ScreenOpts {
   pastedLabel?: string;
   /** The right-aligned "ctrl+y to paste deleted text" hint above the box (after Ctrl-U). */
   yankHint?: boolean;
+  /**
+   * A `statusLine` setting's output: drawn under the box, ABOVE Claude Code's
+   * own bottom line, as on fyre (docs/SPIKE-fyre-psmux.md, real-win-*).
+   */
+  statusLines?: string[];
+  /** The folder the trust dialog names (default: the stand-in's working directory, as Claude Code does). */
+  trustFolder?: string;
 }
 
 const E = "\x1b";
@@ -37,7 +44,8 @@ export function render(o: ScreenOpts): string[] {
   const shown = o.pastedLabel ?? o.box;
   const boxLines = shown ? shown.split("\n").map((l, i) => (i === 0 ? "❯\u00a0" : "  ") + l) : ["❯\u00a0" + (o.suggestion ? E + "[2m" + o.suggestion + E + "[22m" : "")];
   const hint = o.yankHint ? [" ".repeat(Math.max(0, Math.min(o.cols, 200) - 30)) + GREY + "ctrl+y to paste deleted text" + FG] : [];
-  const box = [...hint, rule, ...boxLines, rule];
+  const custom = (o.statusLines ?? []).map((l) => "  " + E + "[0;1;36m" + l + E + "[0m");
+  const box = [...hint, rule, ...boxLines, rule, ...custom];
   const status = (s: string) => (o.pastedLabel ? "  paste again to expand" : s);
   switch (o.state) {
     case "idle":
@@ -62,7 +70,7 @@ export function render(o: ScreenOpts): string[] {
     case "question":
       return [...head, rule, " ☐ Word", "", " Which word?", "", " ❯ 1. hello", "   2. world", "   3. Type something else", "", " ↑/↓ to navigate · enter to select · esc to cancel"];
     case "trust":
-      return [rule, " Accessing workspace:", "", " " + process.cwd(), "", " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team).", "", (o.trustYes ? "   " : " ❯ ") + "No, exit", (o.trustYes ? " ❯ " : "   ") + "Yes, I trust this folder", "", " enter to confirm · esc to cancel"];
+      return [rule, " Accessing workspace:", "", " " + (o.trustFolder ?? process.cwd()), "", " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team).", "", (o.trustYes ? "   " : " ❯ ") + "No, exit", (o.trustYes ? " ❯ " : "   ") + "Yes, I trust this folder", "", " enter to confirm · esc to cancel"];
     case "bypass":
       return [rule, " WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ No, exit", "   Yes, I accept", "", " enter to confirm · esc to cancel"];
     case "exit_dialog":

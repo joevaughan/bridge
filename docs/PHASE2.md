@@ -890,7 +890,8 @@ Found while building; all are tests now.
   failures `trust_failed`, `bypass`, `exited`, `timeout`, `agent_stopped`.
   A socket that is not the agent's own server answers `not_claude`.
 - Shapes: `session.end` → `{"ok":true,"outcome":"ended"}` (`"how":"killed"`
-  when the agent killed its own session); modes are ids everywhere
+  when the agent killed its own session, `"how":"exited_to_shell"` when
+  Claude Code exited and left the shell it was typed into, and its session); modes are ids everywhere
   (`default` is the pane's "manual"; the agent starts Claude Code with
   `--permission-mode manual` for it); `dialog_open` carries `state`; the hub
   relays only `stops`, `mode`, `state` from an error. `hello` also carries
@@ -911,3 +912,116 @@ Found while building; all are tests now.
   folder named `new proj; $(touch X) #(touch Y)` with trust answered from a
   signed-in session, first prompt, steering prompt, mode change, refusals,
   end). Not yet with real Claude Code: that is the proof on pyra.
+
+---
+
+# Increment 2.4: fyre, through psmux
+
+## 20. What psmux does (measured on fyre, 17 December 2026)
+
+psmux 3.4.0 on Windows 11, Claude Code 2.1.351 (`docs/SPIKE-fyre-psmux.md`,
+`spikes/fyre-psmux/`; the multi-session run is quoted in section 23).
+
+Like tmux: named keys and `send-keys -H` arrive as the right bytes;
+`paste-buffer -p` brackets a paste (also a one-character one); `=name` is
+exact (a name without `=` does not prefix-match at all); a missing target is
+an error; `capture-pane -p -e` keeps SGR 2 (dim); user options mark one
+session; `kill-session -t =name` ends one session and its program; a session
+goes when its program exits; `-e NAME=value` reaches the program unchanged;
+the program starts in the working directory of the command that ran
+`new-session`. Claude Code's screens on Windows are the Linux ones.
+
+Unlike tmux:
+
+- **Every session has its own server process, its own window `@1` and its
+  own pane `%1`.** Three sessions: three panes all called `%1`. **A bare
+  `-t %1` always reached the newest session**, whichever session was meant
+  (keys, captures and `display-message` alike).
+- Session-qualified targets reach the right session: `=S:`, `=S:.%N`,
+  `=S:0.0`, `=S:@1.%N`, `$N`, `$N:`. (`=S:%N` is refused: "can't find
+  window".) Session ids `$N` are unique in a namespace.
+- **Paste buffers belong to one session's server, and `load-buffer` cannot be
+  aimed**: it always loaded into the newest session, so `paste-buffer -t =S:`
+  said "no buffer" for the others.
+- **`new-session … <program> <args>` joins the arguments into one line and
+  parses it again.** An argument with a space is split; quotes inside one are
+  dropped; with `;`, `$( )`, `#( )`, `&` or `%…%` the line is run by `pwsh`
+  (an injected `New-Item` ran when started from PowerShell).
+- `TMUX` in a pane is `/tmp/psmux-<server pid>/<namespace>,<port>,0`;
+  `#{socket_path}` is `<home>\.psmux/<namespace>`; `#{pid}` asked of a
+  session is that session's server pid, the one in `TMUX`.
+  `PSMUX_SESSION` holds the session's name.
+- `#{pane_current_command}` is the executable's name (`claude`, `node`) and
+  `#{pane_pid}` is the program, when it was started from plain arguments.
+- The server keeps the environment of whatever started it (`NO_COLOR=1` from
+  a Claude Code tool shell removed all dim from every pane).
+- Control mode will not attach by session id, echoes each command, and
+  answers a `send-keys` that arrived with `%error … timed out`.
+
+## 21. The agent on psmux (`bridge-agent` 0.4.0)
+
+The operations of section 14, with these differences when the multiplexer
+is psmux (`-V` prints a line beginning `psmux `; 3.4.0 or newer, else the
+caps are not advertised). Nothing changes on real tmux.
+
+1. **A pane is (session name, pane id), never a pane id alone.** Every
+   command addresses `=<session>:.<%N>` (or `=<session>:` / `=<session>` where
+   a session is meant). The one function all tmux calls go through refuses a
+   bare `%N` on psmux. Session names must match
+   `[A-Za-z0-9][A-Za-z0-9_/+-]{0,127}`.
+2. **Steering ops need `session`** (the hook's `tmux_session`, relayed by the
+   hub); without it: `not_steerable`. Before any key, in place of check 1 of
+   14.3:
+   - the namespace (last part of the hook's `socket`) is the agent's own;
+   - `display-message -p -t =S:.%N` answers with session `S` and pane `%N`;
+   - **that session's `#{pid}` is the server pid in the hook's `socket`**
+     (`/tmp/psmux-<pid>/…`), so a session that was closed and started again
+     under the same name is not steered on an old report (`not_steerable`);
+   - `#{pane_current_command}` is Claude Code's executable (`not_claude`).
+3. **A prompt is sent as bytes, not through a buffer:** `send-keys -t <target>
+   -H` with `ESC[200~`, the text (UTF-8, line ends as CR), `ESC[201~`, in
+   pieces of at most 1,000 bytes, in order, with the pane's lock held. If a
+   piece fails, the agent still sends `ESC[201~`, then Ctrl-U, and answers
+   `state_changed` with `"pasted_removed"`. Everything before and after the
+   paste (the reads, the checks, Enter as its own call) is as on tmux.
+4. **Starting:** only a fixed program and arguments that match
+   `[A-Za-z0-9._:\\/=+-]+` are ever passed: `claude`, `--permission-mode`,
+   the mode, `--session-id`, the id, and `-e` values that match the same
+   rule. `launch.claude` must itself match it (a name on `PATH`, or a path
+   without spaces), or launching is off with a message. The folder is never
+   an argument. After starting, the agent checks `#{pane_start_command}` is
+   exactly the line it expects, `#{pane_current_command}` is Claude Code and
+   `#{pane_current_path}` is the folder (native real paths, case ignored);
+   otherwise it kills its own session: `tmux_failed`.
+5. Not in 2.4: the Bridge's Terminal view of psmux sessions (control mode
+   differs); agent teams' split panes are steerable only as far as rule 2
+   passes. A psmux server started with `NO_COLOR` makes every suggestion
+   read as typed text: prompts are refused with `input_not_empty` until
+   "Send anyway" (fails safe); doctor says so.
+6. `fs.dirs` and folder checks work on drive paths; UNC is refused.
+
+fyre has one connection to the hub, held by agent-shell. So the psmux
+operations run **inside agent-shell**, beside its own terminals: the library
+exports the session operations on their own, and a helper that adds them to
+another terminal provider.
+
+## 22. Hook, hub and screen
+
+- `bridge_post.py` adds `"tmux_session"` (from `PSMUX_SESSION`, same name
+  rule) beside a valid pane and socket. Real tmux sets no such variable.
+- The hub stores it and passes it as `"session"` in steering ops; accepts
+  drive paths for a Windows host (UNC refused); gives the screen the host's
+  platform. The screen's New session form completes Windows folders.
+
+## 23. Delivery for 2.4
+
+1. One pull request: everything above, plus the reader's tolerance of a
+   custom status line (all hosts), the macOS installer fix and the clearer
+   hooks status line. **Not merged until the agent's psmux operations are
+   proven on fyre** with real Claude Code, using `agent/scripts/steer-proof.mjs`
+   in a private namespace (`docs/PROOF-2.4-fyre.md`).
+2. Then agent-shell (`joevaughan/agent-core`, built on fyre): vendor the new
+   library, add the psmux operations to its provider, a release.
+
+The multi-session run on fyre, in full, is
+`spikes/fyre-psmux/report-multi-fyre.md`.

@@ -1,0 +1,17 @@
+[0m
+[0m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m Accessing workspace:[0m
+[0m
+[0m C:\Users\USER~1\AppData\Local\Temp\bridge-probe\p2[0m
+[0m
+[0m Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this[0m
+[0m folder first.[0m
+[0m
+[0m Claude Code'll be able to read, edit, and execute files here.[0m
+[0m
+[0m Files here can run code and change settings without asking. Security guide: https://code.claude.com/docs/en/security[0m
+[0m
+[0m ❯ No, exit[0m
+[0m   Yes, I trust this folder[0m
+[0m
+[0m enter to confirm · esc to cancel[0m

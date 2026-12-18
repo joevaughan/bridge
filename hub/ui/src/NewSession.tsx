@@ -9,7 +9,12 @@ import { Exact } from './RequestCard';
 import type { LaunchesState } from './useLaunches';
 import {
   completions,
+  folderProblem,
+  hostPlatform,
   joinPath,
+  middle,
+  pathKind,
+  tidyPath,
   labelOf,
   launchBody,
   launchProblems,
@@ -97,6 +102,10 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
   const [foldersErr, setFoldersErr] = useState('');
 
   const modes = offeredModes(caps[f.host]?.launch?.modes);
+  // Windows or not: the hub's word, else the host's launch roots, else its folders.
+  const plat = hostPlatform(caps[f.host]?.platform, caps[f.host]?.launch?.roots, folders.map((x) => x.path));
+  const typedKind = pathKind(f.cwd.trim());
+  const liveProblem = f.cwd.trim() && typedKind !== null ? folderProblem(f.cwd, plat.win) : null;
   useEffect(() => {
     let live = true;
     setFolders([]);
@@ -130,13 +139,16 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
 
   const submit = async () => {
     if (sending.current) return;
-    const probs = launchProblems({ ...f, cwd: tidy(f.cwd), modes });
+    const cwd = tidyPath(f.cwd);
+    // What is sent is what is shown: the field takes the tidied path before sending.
+    if (cwd !== f.cwd) set({ cwd });
+    const probs = launchProblems({ ...f, cwd, modes, win: plat.win });
     setShown(probs);
     setRefused('');
     if (Object.keys(probs).length) return;
     sending.current = true;
     setBusy(true);
-    const r = await launches.start(launchBody({ ...f, cwd: tidy(f.cwd) }));
+    const r = await launches.start(launchBody({ ...f, cwd }));
     sending.current = false;
     setBusy(false);
     if ('launch' in r) {
@@ -197,14 +209,15 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
         </label>
         <FolderField
           host={f.host}
+          win={plat.win}
           value={f.cwd}
           folders={folders}
           onChange={(cwd) => {
             const pf = projectFolders.find((x) => x.p.id === f.project);
-            set({ cwd, project: pf && tidy(cwd) === pf.path ? f.project : null });
+            set({ cwd, project: pf && tidyPath(cwd) === pf.path ? f.project : null });
           }}
         />
-        {shown.cwd && <p class="ns-err">{shown.cwd}</p>}
+        {shown.cwd ? <p class="ns-err">{shown.cwd}</p> : liveProblem ? <p class="ns-err" data-path-problem="">{liveProblem}</p> : null}
       </div>
 
       <div class="ns-field ns-role">
@@ -276,13 +289,8 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
   );
 }
 
-const tidy = (p: string) => {
-  const t = p.trim();
-  return t.length > 1 ? t.replace(/\/+$/, '') : t;
-};
-
 /** A folder box with suggestions: recent and registry folders, then sub-folders one level at a time. */
-function FolderField({ host, value, folders, onChange }: { host: string; value: string; folders: Folder[]; onChange: (v: string) => void }) {
+function FolderField({ host, win, value, folders, onChange }: { host: string; win: boolean; value: string; folders: Folder[]; onChange: (v: string) => void }) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<{ value: string; label: string; hint: string }[]>([]);
   const [active, setActive] = useState(-1);
@@ -294,7 +302,7 @@ function FolderField({ host, value, folders, onChange }: { host: string; value: 
 
   useEffect(() => {
     cache.current.clear();
-  }, [host]);
+  }, [host, win]);
   useEffect(() => () => {
     clearTimeout(timer.current);
     ctl.current?.abort();
@@ -303,18 +311,20 @@ function FolderField({ host, value, folders, onChange }: { host: string; value: 
   const suggest = (v: string) => {
     clearTimeout(timer.current);
     ctl.current?.abort();
-    const sp = splitPath(v);
+    const sp = splitPath(v, win);
     if (!sp) {
-      // Not a path yet: the known folders that contain what is typed.
+      // Not a path yet: the known folders that contain what is typed (shortened in the middle,
+      // so the last folder name stays readable).
       const q = v.toLowerCase();
-      setItems(folders.filter((x) => x.path.toLowerCase().includes(q)).slice(0, 12).map((x) => ({ value: x.path, label: x.path, hint: x.kind === 'registry' ? 'project' : 'recent' })));
+      setItems(folders.filter((x) => x.path.toLowerCase().includes(q)).slice(0, 12).map((x) => ({ value: x.path, label: middle(x.path, 72), hint: x.kind === 'registry' ? 'project' : 'recent' })));
       setNote('');
       setActive(-1);
       return;
     }
     const show = (dirs: string[]) => {
       const c = completions(dirs, sp.partial);
-      setItems(c.map((d) => ({ value: joinPath(sp.parent, d) + '/', label: d + '/', hint: '' })));
+      // Keep the separator he typed (on Windows `\` unless he uses `/`).
+      setItems(c.map((d) => ({ value: joinPath(sp.parent, d, sp.sep) + sp.sep, label: d + sp.sep, hint: '' })));
       setNote(c.length ? '' : dirs.length ? 'No matching folder here.' : 'No sub-folders here.');
       setActive(c.length ? 0 : -1);
     };
@@ -373,7 +383,7 @@ function FolderField({ host, value, folders, onChange }: { host: string; value: 
         aria-autocomplete="list"
         autocomplete="off"
         spellcheck={false}
-        placeholder="/home/joe/src/…"
+        placeholder={win ? 'E:\\src\\…' : '/home/joe/src/…'}
         value={value}
         onFocus={() => {
           setOpen(true);
@@ -409,6 +419,7 @@ function FolderField({ host, value, folders, onChange }: { host: string; value: 
           {items.map((it, i) => (
             <li
               key={it.value}
+              title={it.value}
               id={'ff-' + i}
               role="option"
               aria-selected={i === active}

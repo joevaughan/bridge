@@ -599,7 +599,7 @@ class Status(Base):
         self.install(url=base, token="WRONG-TOKEN-1234")
         code, out = run("status", "--settings", str(self.path))
         self.assertIn("end-to-end: failed: HTTP 401 (token does not match", out)
-        self.assertTrue(out.rstrip().endswith("RESULT: PROBLEM. See the end-to-end and PROBLEM lines above."), out)
+        self.assertTrue(out.rstrip().endswith("RESULT: PROBLEM. failed: HTTP 401 (token does not match what the hub has for this host)"), out)
         self.assertNotIn("WRONG-TOKEN-1234", out)
 
     def test_missing_script_and_logged_failures_are_reported(self):

@@ -1,0 +1,5 @@
+{
+  "_source": "reconstructed: a 'Do you want to proceed?' whose own options are missing, with '\u276f 1. Yes' in the history above: not a permission dialog the agent can name",
+  "state": "unknown",
+  "inputEmpty": false
+}

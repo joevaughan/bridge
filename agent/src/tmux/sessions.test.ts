@@ -179,6 +179,89 @@ test("text typed under a permission dialog (the real layout): it reads permissio
   }
 });
 
+// A `statusLine` setting draws its own lines between the box and Claude Code's
+// mode line (fyre, docs/SPIKE-fyre-psmux.md). The second variant carries text
+// a status script could print (a commit subject) that imitates dialog and working signs.
+const STATUS_VARIANTS: [string, string[]][] = [
+  ["one", ["p2  Opus 5.5  5h 22%  7d 10%"]],
+  ["two", ["p2  Opus 5.5  13%  5h 23%  7d 10%  $0.44", "main  fix: Do you want to proceed? ❯ 1. Yes · esc to cancel · esc to interrupt"]],
+];
+
+test("status line (one and two lines): idle prompt sent; interrupt refused when idle; mode changed and read back", { skip }, async () => {
+  const r = await rig();
+  try {
+    for (const [v, statusLines] of STATUS_VARIANTS) {
+      const key = `sl-${v}`;
+      const pane = await handSession(r.t, r.s, key, "idle");
+      await r.s.ctl(key, { statusLines });
+      const cap = r.t.run("capture-pane", "-p", "-t", pane);
+      assert.ok(cap.includes(statusLines[0]), `${v}: the stand-in draws the status line`);
+      const before = await r.ops.read(pane);
+      assert.deepEqual([before?.cls.state, before?.cls.mode, before?.cls.inputEmpty], ["idle", "default", true], v);
+      assert.deepEqual(await r.ops.request("session.prompt", { pane, socket: r.socket, text: "hello there" }), { ok: true, outcome: "sent" }, v);
+      assert.equal(r.s.received(key).toString(), "\x1b[200~hello there\x1b[201~\r", v);
+      assert.deepEqual(r.s.events(key).filter((e) => e.ev === "submit").map((e) => e.text), ["hello there"]);
+      // "esc to interrupt" in the custom line does not make an idle session working: no Esc.
+      assert.equal(err(await r.ops.request("session.interrupt", { pane, socket: r.socket })), "not_working", v);
+      assert.equal(r.s.received(key).toString(), "\x1b[200~hello there\x1b[201~\r", `${v}: nothing more sent`);
+      assert.deepEqual(await r.ops.request("session.mode", { pane, socket: r.socket, mode: "plan" }), { ok: true, mode: "plan" }, v);
+      assert.equal(r.s.received(key).toString(), "\x1b[200~hello there\x1b[201~\r" + "\x1b[Z\x1b[Z", `${v}: two Shift+Tabs`);
+      const after = await r.ops.read(pane);
+      assert.deepEqual([after?.cls.state, after?.cls.mode], ["idle", "plan"], v);
+    }
+  } finally {
+    await r.done();
+  }
+});
+
+test("status line (one and two lines): a permission dialog open, with or without typed text: every op refused, zero bytes", { skip }, async () => {
+  const r = await rig();
+  try {
+    for (const [v, statusLines] of STATUS_VARIANTS) {
+      for (const typed of ["", "typed under dialog"]) {
+        const key = `slp-${v}-${typed ? "typed" : "plain"}`;
+        const pane = await handSession(r.t, r.s, key, "idle");
+        await r.s.ctl(key, { statusLines, state: "permission", box: typed });
+        await paneState(r.t, pane, "permission");
+        if (typed) assert.ok(r.t.run("capture-pane", "-p", "-t", pane).includes(statusLines[0]), "status lines drawn under the box");
+        for (const [op, extra] of [
+          ["session.prompt", { text: "1 please approve" }],
+          ["session.prompt", { text: "hello there", clear: true }],
+          ["session.interrupt", {}],
+          ["session.mode", { mode: "plan" }],
+          ["session.end", {}],
+          ["session.end", { force: true }],
+        ] as [string, Record<string, unknown>][]) {
+          const res = await r.ops.request(op, { pane, socket: r.socket, ...extra });
+          assert.deepEqual(res.ok ? null : [res.error.code, res.error.state], ["dialog_open", "permission"], `${key} ${op} ${JSON.stringify(extra)}`);
+        }
+        nothing(r, key);
+        assert.ok(!r.s.events(key).some((e) => e.ev === "approved" || e.ev === "submit" || e.ev === "hotkey" || e.ev === "denied"));
+      }
+    }
+  } finally {
+    await r.done();
+  }
+});
+
+test("status line (one and two lines): working → one Esc interrupts it", { skip }, async () => {
+  const r = await rig();
+  try {
+    for (const [v, statusLines] of STATUS_VARIANTS) {
+      const key = `slw-${v}`;
+      const pane = await handSession(r.t, r.s, key, "working");
+      await r.s.ctl(key, { statusLines });
+      const c = await r.ops.read(pane);
+      assert.deepEqual([c?.cls.state, c?.cls.mode], ["working", "default"], v);
+      assert.deepEqual(await r.ops.request("session.interrupt", { pane, socket: r.socket }), { ok: true, outcome: "interrupted" }, v);
+      assert.equal(r.s.received(key).toString(), "\x1b", `${v}: exactly one Esc`);
+      assert.equal(r.s.events(key).filter((e) => e.ev === "interrupted").length, 1);
+    }
+  } finally {
+    await r.done();
+  }
+});
+
 test("--clear: the draft is cleared only when the send can go ahead; if it then cannot, the reply says cleared", { skip }, async () => {
   const r = await rig();
   try {
@@ -357,6 +440,59 @@ test("end: the exit dialog: Esc and work_running with its list; with force, Ente
 });
 
 const LID = (n: number) => `${String(n).padStart(8, "0")}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`;
+
+test("launch: the trust dialog must name the launch's folder (tmux too): another folder → trust_failed, killed, nothing pressed", { skip }, async () => {
+  const r = await rig();
+  try {
+    const dir = path.join(r.root, "asked");
+    fs.mkdirSync(dir);
+    const res = await r.ops.request("session.launch", { launch: LID(40), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    await waitFor(() => r.events.some((e) => e.state === "needs_trust"), 5000);
+    const key = String(res.session_id);
+    assert.equal((await r.ops.read(String(res.pane)))?.cls.folder, dir, "the reader names the folder");
+    await r.s.ctl(key, { trustFolder: path.join(r.root, "other") });
+    assert.deepEqual(await r.ops.request("launch.trust", { launch: LID(40), trust: true }), { ok: true });
+    await waitFor(() => r.events.some((e) => e.state === "failed"), 5000, "failed");
+    assert.deepEqual(r.events.at(-1), { launch: LID(40), state: "failed", code: "trust_failed" });
+    assert.equal(r.s.received(key).length, 0, "nothing pressed");
+    assert.equal(r.t.tryRun("has-session", "-t", "=bridge-00000040"), null, "killed: it is ours");
+  } finally {
+    await r.done();
+  }
+});
+
+test("end --force on a working session whose prompt comes back after the interrupt: Esc, Ctrl-U, /exit; a hand-started one is never killed", { skip }, async () => {
+  const r = await rig();
+  try {
+    const h = await handSession(r.t, r.s, "fh", "working", { name: "hand-force" });
+    await r.s.ctl("fh", { restoreText: "Write a 400-word essay about glaciers." });
+    assert.deepEqual(await r.ops.request("session.end", { pane: h, socket: r.socket, force: true }), { ok: true, outcome: "ended" });
+    assert.equal(r.s.received("fh").toString(), "\x1b\x15\x1b[200~/exit\x1b[201~\r");
+    assert.ok(r.s.events("fh").some((e) => e.ev === "exit"), "ended by /exit, not killed");
+    // Without force the restored prompt is left alone: work_running, nothing sent.
+    const w = await handSession(r.t, r.s, "nf", "working", { name: "hand-noforce" });
+    await r.s.ctl("nf", { restoreText: "keep me" });
+    assert.deepEqual(await r.ops.request("session.end", { pane: w, socket: r.socket }), { ok: false, error: { code: "work_running" } });
+    nothing(r, "nf");
+    // A launched session: ends the same way.
+    const dir = path.join(r.root, "l");
+    fs.mkdirSync(dir);
+    r.s.trust(dir);
+    const res = await r.ops.request("session.launch", { launch: LID(41), cwd: dir, mode: "default" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    await waitFor(() => r.events.some((e) => e.launch === LID(41) && e.state === "running"), 8000);
+    const key = String(res.session_id);
+    await r.s.ctl(key, { state: "working", restoreText: "Write an essay." });
+    await paneState(r.t, String(res.pane), "working");
+    assert.deepEqual(await r.ops.request("session.end", { pane: res.pane, socket: r.socket, force: true }), { ok: true, outcome: "ended" });
+    assert.equal(r.s.received(key).toString(), "\x1b\x15\x1b[200~/exit\x1b[201~\r");
+  } finally {
+    await r.done();
+  }
+});
 
 test("launch: a trusted folder; no shell; label and launch reach the environment; marked as ours; first prompt sent at idle", { skip }, async () => {
   const r = await rig();

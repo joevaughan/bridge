@@ -1,0 +1,50 @@
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mBrewed for 1s · done 21:32[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mFiller sentence number 0 for the long paste test é please ignore. Filler sentence number 1 for the long paste test ñ please ignore. Filler sentence number 2 for the long paste test ✓ please ignore.[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mFiller sentence number 3 for the long paste test 漢 please ignore. Filler sentence number 4 for the long paste test é please ignore. Filler sentence number 5 for the long paste test ñ please[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mignore. Filler sentence number 6 for the long paste test ✓ please ignore. Filler sentence number 7 for the long paste test 漢 please ignore. Filler sentence number 8 for the long paste test é[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mplease ignore. Filler sentence number 9 for the long paste test ñ please ignore. Filler sentence number 10 for the long paste test ✓ please ignore. Filler sentence number 11 for the long paste test[0m
+[0;48;5;236m  [0;38;5;231;48;5;236m漢 please ignore. Filler sentence number 12 for the long paste test é please ignore. Filler sentence number 13 for the long paste test ñ please ignore. Filler sentence number 14 for the long paste[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mtest ✓ please ignore. Filler sentence number 15 for the long paste test 漢 please ignore. Filler sentence number 16 for the long paste test é please ignore. Filler sentence number 17 for the long[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mpaste test ñ please ignore. Filler sentence number 18 for the long paste test ✓ please ignore. Filler sentence number 19 for the long paste test 漢 please ignore. Filler sentence number 20 for the[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mlong paste test é please ignore. Filler sentence number 21 for the long paste test ñ please ignore. Filler sentence number 22 for the long paste test ✓ please ignore. Filler sentence number 23 for[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mthe long paste test 漢 please ignore. Filler sentence number 24 for the long paste test é please ignore. Filler sentence number 25 for the long paste test ñ please ignore. Filler sentence number 26[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mfor the long paste test ✓ please ignore. Filler sentence number 27 for the long paste test 漢 please ignore. Filler sentence number 28 for the long paste test é please ignore. Filler sentence[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mnumber 29 for the long paste test ñ please ignore. Filler sentence number 30 for the long paste test ✓ please ignore. Filler sentence number 31 for the long paste test 漢 please ignore. Filler[0m
+[0;48;5;236m  [0;38;5;231;48;5;236msentence number 32 for the long paste test é please ignore. Filler sentence number 33 for the long paste test ñ please ignore. Filler sentence number 34 for the long paste test ✓ please ignore.[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mFiller sentence number 35 for the long paste test 漢 please ignore. Filler sentence number 36 for the long paste test é please ignore. Filler sentence number 37 for the long paste test ñ please[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mignore. Filler sentence number 38 for the long paste test ✓ please ignore. Filler sentence number 39 for the long paste test 漢 please ignore. Filler sentence number 40 for the long paste test é[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mplease ignore. Filler sentence number 41 for the long paste test ñ please ignore. Filler sentence number 42 for the long paste test ✓ please ignore. Filler sentence number 43 for the long paste[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mtest 漢 please ignore. Filler sentence number 44 for the long paste test é please ignore. Filler sentence number 45 for the long paste test ñ please ignore. Filler sentence number 46 for the long[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mpaste test ✓ please ignore. Filler sentence number 47 for the long paste test 漢 please ignore. Filler sentence number 48 for the long paste test é please ignore. Filler sentence number 49 for the[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mlong paste test ñ please ignore. Filler sentence number 50 for the long paste test ✓ please ignore. Filler sentence number 51 for the long paste test 漢 please ignore. Filler sentence number 52 for[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mthe long paste test é please ignore. Filler sentence number 53 for the long paste test ñ please ignore. Filler sentence number 54 for the long paste test ✓ please ignore. Filler sentence number 55[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mfor the long paste test 漢 please ignore. Filler sentence number 56 for the long paste test é please ignore. Filler sentence number 57 for the long paste test ñ please ignore. Filler sentence[0m
+[0;48;5;236m  [0;38;5;231;48;5;236mnumber 58 for the long paste test ✓ please ignore. The last non-ASCII word is: naïveté. Now reply with the single word ENDSEEN[0m
+[0m
+[0;38;5;231m●[0m ENDSEEN[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mWorked for 1s · done 21:32[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mIn my previous message: list each distinct non-ASCII character that appeared, and repeat the last non-ASCII word exactly. Also: did any character look garbled or replaced? One line each.[0m
+[0m
+[0;38;5;231m●[0m Distinct non-ASCII characters: é, ñ, ✓, 漢, ï[0m
+[0m [0;38;5;231m [0mLast non-ASCII word: naïveté[0m
+[0m  Garbled or replaced characters: none, they all came through intact.[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mChurned for 2s · done 21:32[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mWrite a 400-word essay about tides.[0m
+[0m
+[0;38;5;248;48;5;236m❯ After that, reply with the single word QUEUED[0m
+[0;38;5;248m  ⎿  Queued · ctrl+x ctrl+s to send now[0m
+[0m
+[0;38;5;174m✢[0m [0;38;5;174mGesticulating… [0;38;5;248m(6s · ↓ 544 tokens)[0m
+[0;38;5;248m  ⎿  Tip: Run /install-slack-app to use Claude in Slack[0m
+[0m
+[0;38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0;38;5;248m❯ [0;2mPress up to edit queued messages[0m
+[0;38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m  [0;1;36mwork[0;2;38;5;248m  Opus 5.5  14%  5h 1%  7d 14%  $0.35[0m
+[0m  [0;38;5;248m⏸ manual mode on · esc to interrupt · ← 1 agent[0m

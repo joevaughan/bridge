@@ -122,14 +122,28 @@ export function asCaps(h: HostSeen): HostCaps | null {
     can: { launch: c.launch === true, steer: c.steer === true },
     launch: l ? { modes: strs(l.modes), default_mode: typeof l.default_mode === 'string' ? l.default_mode : 'default', roots: strs(l.roots) } : null,
     steer: st ? { modes: strs(st.modes) } : null,
+    platform: declaredPlatform(h),
   };
+}
+
+/** The platform the hub states for a host, wherever it puts it; null when it says nothing. */
+function declaredPlatform(h: HostSeen): string | null {
+  const o = h as unknown as Record<string, unknown>;
+  const pick = (v: unknown): string | null => {
+    if (typeof v === 'string' && v) return v;
+    if (v && typeof v === 'object' && typeof (v as Record<string, unknown>).platform === 'string') return (v as Record<string, string>).platform || null;
+    return null;
+  };
+  const agent = o.agent && typeof o.agent === 'object' ? (o.agent as Record<string, unknown>) : {};
+  return pick(o.platform) ?? pick(o.os) ?? pick(agent.platform) ?? pick(agent.os);
 }
 
 function capsOf(hosts: HostSeen[], old: Record<string, HostCaps> | null): Record<string, HostCaps> | null {
   let out: Record<string, HostCaps> | null = null;
   for (const h of hosts) {
     const c = asCaps(h);
-    if (c) (out ??= { ...(old ?? {}) })[h.host] = c;
+    // The state event's hosts may lack the agent object: keep a platform already known.
+    if (c) (out ??= { ...(old ?? {}) })[h.host] = { ...c, platform: c.platform ?? old?.[h.host]?.platform ?? null };
   }
   return out ?? old;
 }

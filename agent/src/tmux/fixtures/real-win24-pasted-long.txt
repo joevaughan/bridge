@@ -1,0 +1,50 @@
+[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mBaked for 8s · done 21:33[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mAfter that, reply with the single word QUEUED[0m
+[0m
+[0;38;5;231m●[0m QUEUED[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mBaked for 1s · done 21:33[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mRun this exact command: Get-Date > d.txt[0m
+[0m
+[0m  [0;38;5;248mDid not run [0;1;38;5;248m1[0;38;5;248m call[0m
+[0;38;5;248m  ⎿  $ Get-Date > d.txt[0m
+[0;38;5;248m  ⎿  Interrupted · What should Claude do instead?[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mReply with the single word CLEARED[0m
+[0m
+[0;38;5;231m●[0m CLEARED[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mSautéed for 1s · done 21:35[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mRun this exact command: echo "TMUX=$env:TMUX BL=$env:BRIDGE_LABEL"[0m
+[0m
+[0m  [0;38;5;248mRan [0;1;38;5;248m1[0;38;5;248m shell command[0m
+[0m
+[0;38;5;231m●[0m The command printed:[0m
+[0m
+[0m  [0;38;5;153mTMUX=/tmp/psmux-25712/bridgeproof24,57129,0 BL=[0m
+[0m
+[0m  [0;38;5;153mTMUX[0m is set, and [0;38;5;153mBRIDGE_LABEL[0m is empty, so it's either unset or blank in this session.[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mCooked for 4s · done 21:41[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mReply with the single word FRESH[0m
+[0m
+[0;38;5;231m●[0m FRESH[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mSautéed for 1s · done 21:41[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mUse your AskUserQuestion tool to ask me one question: tea or coffee? Two options.[0m
+[0m
+[0;38;5;248m●[0m Declined to answer Claude's questions:[0m
+[0;38;5;248m  ⎿  · Tea or coffee? (Tea / Coffee)[0m
+[0m
+[0;38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m❯ [Pasted text #2][0m
+[0;38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m  [0;1;36mwork[0;2;38;5;248m  Opus 5.5  14%  5h 2%  7d 14%  $0.55[0m
+[0m  [0;38;5;248m⏸ manual mode on[0m

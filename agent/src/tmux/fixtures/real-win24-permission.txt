@@ -1,0 +1,50 @@
+[0m
+[0m
+[0;38;5;231m●[0m [0;1;3;4mThe Breathing of the Sea[0m
+[0m
+[0m  Twice a day, almost everywhere[0;38;5;248m [0mon[0;38;5;248m [0mEarth's[0;38;5;248m [0mcoasts,[0;38;5;248m [0mthe[0;38;5;248m [0msea[0;38;5;248m [0mrises[0;38;5;248m [0mand[0;38;5;248m [0mthen[0;38;5;248m [0mfalls[0;38;5;248m [0mback.[0;38;5;248m [0mFishermen[0;38;5;248m [0mplan[0;38;5;248m [0maround[0;38;5;248m [0mit,[0;38;5;248m [0msailors[0;38;5;248m [0mcheck[0;38;5;248m [0mtables[0;38;5;248m [0mfor[0;38;5;248m [0mit,[0;38;5;248m [0mand[0;38;5;248m [0mchildren[0;38;5;248m [0mbuilding[0;38;5;248m [0msandcastles[0;38;5;248m [0mlearn[0;38;5;248m [0mabout[0;38;5;248m [0mit[0;38;5;248m [0mthe[0;38;5;248m [0mhard[0m
+[0m  way. Tides are so regular that we take them for granted. But they come from one of the most elegant interactions in our solar system, a slow tug-of-war between the Earth, the Moon and the Sun.[0m
+[0m
+[0m  The main driver is the Moon. Its gravity pulls on the whole Earth, but it pulls hardest on the side nearest to it and least on the far side. That difference stretches the oceans into two bulges, one[0m
+[0m  facing the Moon and one pointing away from it. As the Earth turns beneath these bulges, a given coastline passes through both of them each day. That is why most places see two high tides and two[0m
+[0m  low tides roughly every twenty-four hours and fifty minutes. The extra fifty minutes come from the Moon moving along its orbit while the Earth turns.[0m
+[0m
+[0m [0;38;5;231m [0mThe Sun plays a supporting role. It is far more massive than the Moon but also far more distant, so its tidal pull is a bit less than half as strong. When the Sun and Moon line up, at new moon and[0m
+[0m  full moon, their effects add together and produce spring tides, with especially high highs and low lows. When they sit at right angles, at the quarter moons, they partly cancel and produce the[0m
+[0m  gentler neap tides. The name "spring" has nothing to do with the season. It comes from the old sense of water springing up.[0m
+[0m
+[0m  Geography shapes the rest. The open ocean might rise only a meter or so, but coastlines can funnel and amplify that motion. In Canada's Bay of Fundy, the shape and length of the bay resonate with[0m
+[0m  the tidal rhythm, and the water can rise more than fifteen meters. Some enclosed seas, like the Mediterranean, barely notice the tide at all.[0m
+[0m
+[0m  Tides matter far beyond the beach. They mix nutrients through coastal waters, sustain rich intertidal ecosystems and carve estuaries over thousands of years. They are also slowly braking the Earth's[0m
+[0m [0;38;5;231m [0mspin, lengthening our days by a tiny fraction each century, while pushing the Moon a few centimeters farther away each year.[0m
+[0m
+[0m  To watch the tide come in is to see the sky act on the sea. The rhythm is ancient, steady and mostly invisible, and it never stops.[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mBaked for 8s · done 21:33[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mAfter that, reply with the single word QUEUED[0m
+[0m
+[0;38;5;231m●[0m QUEUED[0m
+[0m
+[0;38;5;248m✻[0m [0;38;5;248mBaked for 1s · done 21:33[0m
+[0m
+[0;38;5;248;48;5;236m❯ [0;38;5;231;48;5;236mRun this exact command: Get-Date > d.txt[0m
+[0m
+[0;38;5;248m [0m Writing current date to d.txt[0m
+[0;38;5;248m  ⎿  $ Get-Date > d.txt[0m
+[0m
+[0;38;5;153m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m [0;1;38;5;153mPowerShell command[0m
+[0m [0;38;5;248mWrite current date to d.txt[0m
+[0m
+[0;38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+[0m Get-Date > d.txt[0m
+[0;38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+[0m
+[0m Do you want to proceed?[0m
+[0m [0;38;5;153m❯ [0;38;5;248m1. [0;38;5;153mYes[0m
+[0m  [0;38;5;248m 2. [0mYes,[0;38;5;248m [0mand[0;38;5;248m [0malways[0;38;5;248m [0mallow[0;38;5;248m [0maccess[0;38;5;248m [0mto[0;38;5;248m [0;1mC:\Users\user\AppData\Local\bridge-proof24\work[0;38;5;248m [0mfrom[0;38;5;248m [0mthis[0;38;5;248m [0mproject[0m
+[0m   [0;38;5;248m3. [0mNo[0m
+[0m
+[0m [0;38;5;248mtab to amend · ctrl+x r to report unwanted prompt · esc to cancel[0m

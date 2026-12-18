@@ -909,7 +909,7 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
 .ff-hint { font: 10.5px var(--font-mono); color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .ff-note { padding: 6px 10px; font: 12px var(--font-mono); color: var(--muted); }
 .ns-what { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13px; color: var(--text2); }
-.ns-what code { font: 13px var(--font-mono); color: var(--text); overflow-wrap: anywhere; }
+.ns-what code { font: 13px var(--font-mono); color: var(--text); overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
 .ns-host-chip { font: 600 12px var(--font-mono); padding: 2px 9px; border-radius: 999px; background: var(--card-hi); border: 1px solid #46549A; color: var(--text); }
 .ns-lab { font: 12px var(--font-mono); color: var(--muted); }
 .ns-lab code { font-size: 12px; }

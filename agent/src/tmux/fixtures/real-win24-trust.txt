@@ -1,0 +1,17 @@
+[0m
+[0;38;5;220m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[0m [0;1;38;5;220mAccessing[0m [0;1;38;5;220mworkspace:[0m
+[0m
+[0m [0;1mC:\Users\user\AppData\Local\bridge-proof24\new1[0m
+[0m
+[0m Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this[0m
+[0m folder first.[0m
+[0m
+[0m Claude Code'll be able to read, edit, and execute files here.[0m
+[0m
+[0m Files here can run code and change settings without asking. [0;38;5;248mSecurity guide: https://code.claude.com/docs/en/security[0m
+[0m
+[0m [0;38;5;153m❯[0m [0;38;5;153mNo,[0m [0;38;5;153mexit[0m
+[0m   Yes, I trust this folder[0m
+[0m
+[0m [0;38;5;248menter[0m [0;38;5;248mto[0m [0;38;5;248mconfirm[0m [0;38;5;248m·[0m [0;38;5;248mesc[0m [0;38;5;248mto[0m [0;38;5;248mcancel[0m

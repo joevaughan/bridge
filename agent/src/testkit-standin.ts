@@ -10,8 +10,11 @@
 //   events.jsonl what it did with them (submit, approved, exit, ...)
 //   ctl.json     written by tests: {"seq":n, "state"?, "mode"?, "box"?,
 //                "afterPaste"?, "afterEnter"?, "workOnSubmit"?, "exitDialog"?,
-//                "ignoreExit"?} applied when seq changes
+//                "ignoreExit"?, "statusLines"?, "trustFolder"?, "restoreText"?,
+//                "childShell"?} applied when seq changes
+//                (statusLines, like state/mode/box, stays until changed)
 // $STANDIN_DIR/trusted.json: folders that start without the trust dialog.
+import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { render, type StandinState } from "./testkit-screens";
@@ -51,6 +54,7 @@ let pasteCount = 0;
 let yankUntil = 0;
 let queued = false;
 let trustYes = false;
+let statusLines: string[] = [];
 const transcript: string[] = [];
 let ctl: Record<string, unknown> = {};
 let ctlSeq = -1;
@@ -68,11 +72,14 @@ const RING = ["default", "acceptEdits", "plan", "auto"];
 
 function draw(): void {
   const cols = process.stdout.columns || 100;
-  const lines = render({ state, mode, box, cols, transcript, queued, trustYes, suggestion: ctl.suggestion as string | undefined, pastedLabel, yankHint: Date.now() < yankUntil });
+  const lines = render({ state, mode, box, cols, transcript, queued, trustYes, suggestion: ctl.suggestion as string | undefined, pastedLabel, yankHint: Date.now() < yankUntil, statusLines, trustFolder: ctl.trustFolder as string | undefined });
   process.stdout.write("\x1b[H\x1b[2J" + lines.join("\r\n"));
 }
 
+let child: ChildProcess | null = null;
+
 function exit(): void {
+  child?.kill();
   ev({ ev: "exit", state });
   process.stdout.write("\x1b[?2004l");
   process.exit(0);
@@ -87,6 +94,9 @@ function readCtl(): void {
     if (typeof c.state === "string") state = c.state;
     if (typeof c.mode === "string") mode = c.mode;
     if (typeof c.box === "string") box = c.box;
+    if (Array.isArray(c.statusLines)) statusLines = c.statusLines.map(String);
+    // A pending command: a shell running under "Claude Code" (what psmux's pane_current_command then shows on fyre).
+    if (c.childShell === true && !child) child = spawn("sh", ["-c", "sleep 600"], { stdio: "ignore" });
     draw();
     ev({ ev: "ctl", seq: c.seq });
   } catch {
@@ -157,6 +167,8 @@ function key(k: string, raw: string): void {
           state = "idle";
           queued = false;
           transcript.push("  ⎿  Interrupted · What should Claude do instead?");
+          // Claude Code puts the interrupted prompt back in the box when nothing was answered yet (real-win24-interrupted).
+          if (typeof ctl.restoreText === "string") box = ctl.restoreText;
           ev({ ev: "interrupted" });
         } else {
           if (Date.now() - lastEsc < 800) state = "overlay";
@@ -253,6 +265,15 @@ process.stdin.on("data", (b: Buffer) => {
     else if (c >= " ") key("char", c);
     else ev({ ev: "control", code: c.charCodeAt(0) });
   }
+});
+
+process.on("SIGHUP", () => {
+  child?.kill();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  child?.kill();
+  process.exit(0);
 });
 
 process.stdin.setRawMode?.(true);

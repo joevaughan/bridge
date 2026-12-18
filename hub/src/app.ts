@@ -364,9 +364,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (!live.everConnected) return withAuth;
     return withAuth.map((h) => {
       const agent = live.agentInfo(h.host);
-      // 2.3, for a person only: `can` and `launch` when the host's connected agent has the launch or steer cap.
+      // 2.3, for a person only: `can` and `launch` when the host's connected agent has the launch or steer cap,
+      // and then also `agent.platform` (fyre: so the screen need not guess Windows from the roots).
       const extra = person ? steering.hostFields(h.host) : {};
-      return agent ? { ...h, agent, ...extra } : h;
+      if (!agent) return h;
+      const platform = extra.can ? steering.platformOf(h.host) : undefined;
+      return { ...h, agent: platform ? { ...agent, platform } : agent, ...extra };
     });
   }
 

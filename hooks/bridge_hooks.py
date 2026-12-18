@@ -1137,6 +1137,8 @@ def _status_command_hooks(handlers, out):
         except (OSError, subprocess.SubprocessError) as exc:
             result = "failed: could not run the hook (%s)" % exc
     verdict = None if problems else result.startswith("ok")
+    # Kept for the RESULT line: a reader who skips to the end must find the reason there.
+    _status_command_hooks.why = "; ".join(problems) if problems else ("" if verdict else result)
     # The log first, the verdict last: old failures must not read as the answer.
     if poster:
         log = Path(poster).with_name(LOG_NAME)
@@ -1192,7 +1194,9 @@ def cmd_status(args, out) -> int:
     if ours and verdict is True:
         out.write("RESULT: OK. This host's events reach the hub.\n")
     elif ours and verdict is False:
-        out.write("RESULT: PROBLEM. See the end-to-end and PROBLEM lines above.\n")
+        why = getattr(_status_command_hooks, "why", "")
+        # One line, last, with the reason in it: "see above" sent a reader hunting (fawkes, 17 December 2026).
+        out.write("RESULT: PROBLEM. %s\n" % (why or "See the end-to-end and PROBLEM lines above."))
     return EXIT_OK
 
 

@@ -61,6 +61,8 @@ export interface HostCaps {
   launch: { modes: string[]; default_mode: string; roots: string[] } | null;
   /** Not in the contract: a hub may add the agent's steer.modes; else the launch modes are used. */
   steer: { modes: string[] } | null;
+  /** fyre: the host's platform as the hub states it (`platform`, or the agent's `os.platform`), else null. */
+  platform: string | null;
 }
 
 export interface TerminalRef {

@@ -88,6 +88,18 @@ export interface FakeAgentOptions {
   launchDelayMs?: number;
   /** `launch.max` (13.1). */
   launchMax?: number;
+  /** The server socket this agent owns (psmux: `/tmp/psmux-<pid>/<namespace>`). Default FAKE_SOCKET. */
+  socket?: string;
+  /** psmux: the hook events of launched sessions carry `tmux_session` (the tmux session name). */
+  sendSessionName?: boolean;
+  /** fyre: answer `session.launch` with `"folder":"unverified"` (psmux cannot tell). */
+  launchFolderUnverified?: boolean;
+  /** The cwd a launched session's hook events report (default: the launch's cwd, unchanged). */
+  hookCwd?: (launchCwd: string) => string;
+  /** Post the launched session's first hook event before the `running` frame (default after). */
+  hookBeforeRunning?: boolean;
+  /** What `fs.dirs` answers (default docs, src, tests). */
+  dirs?: string[];
   /** Steering ops answer after this long (to exercise `busy`). */
   opDelayMs?: number;
   /** Ops never answered (to exercise the hub's time-out). */
@@ -251,7 +263,13 @@ export class FakeAgent {
       await fetch(base + '/hooks/claude', {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.opts.token}`, 'X-Bridge-Host': this.opts.host, ...(label ? { 'X-Bridge-Label': label } : {}), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sessionId, hook_event_name: name, cwd, ...(pane ? { tmux_pane: pane, tmux_socket: FAKE_SOCKET } : {}) }),
+        body: JSON.stringify({
+          session_id: sessionId,
+          hook_event_name: name,
+          cwd,
+          ...(pane ? { tmux_pane: pane, tmux_socket: this.opts.socket ?? FAKE_SOCKET } : {}),
+          ...(pane && this.opts.sendSessionName ? { tmux_session: label || `bridge-${sessionId.slice(0, 8)}` } : {}),
+        }),
       });
     } catch {
       /* the hub is gone */
@@ -270,8 +288,23 @@ export class FakeAgent {
     else send();
   }
 
+  private get win(): boolean {
+    return (this.opts.platform ?? process.platform) === 'win32';
+  }
+
+  /** As the agent: absolute for its own platform (a drive path on Windows; UNC refused). */
+  private absolute(p: unknown): p is string {
+    if (typeof p !== 'string') return false;
+    return this.win ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/');
+  }
+
   private inRoots(p: string): boolean {
-    const roots = this.opts.launch?.roots ?? ['/'];
+    const roots = this.opts.launch?.roots ?? [this.win ? 'C:\\' : '/'];
+    if (this.win) {
+      // Windows: case-insensitive, either slash.
+      const n = (x: string) => x.replace(/\//g, '\\').toLowerCase().replace(/\\+$/, '');
+      return roots.some((r) => n(p) === n(r) || n(p).startsWith(n(r) + '\\'));
+    }
     return roots.some((r) => r === '/' || p === r || p.startsWith(r.endsWith('/') ? r : r + '/'));
   }
 
@@ -299,9 +332,9 @@ export class FakeAgent {
       }
       case 'fs.dirs':
         if (!this.has('launch')) return this.refuse(f, 'not_allowed');
-        if (typeof f.path !== 'string' || !f.path.startsWith('/')) return this.refuse(f, 'bad_request');
+        if (!this.absolute(f.path)) return this.refuse(f, 'bad_request');
         if (!this.inRoots(f.path)) return this.refuse(f, 'outside_roots');
-        return this.reply(f, { path: f.path, dirs: ['docs', 'src', 'tests'], truncated: false });
+        return this.reply(f, { path: f.path, dirs: this.opts.dirs ?? ['docs', 'src', 'tests'], truncated: false });
       case 'session.prompt':
       case 'session.interrupt':
       case 'session.end':
@@ -316,7 +349,7 @@ export class FakeAgent {
     if (!this.has('launch')) return this.refuse(f, 'not_allowed');
     const alive = [...this.launches.values()].filter((l) => l.alive).length;
     if (alive >= (this.opts.launchMax ?? 8)) return this.refuse(f, 'too_many');
-    if (typeof f.cwd !== 'string' || !f.cwd.startsWith('/')) return this.refuse(f, 'bad_cwd');
+    if (!this.absolute(f.cwd)) return this.refuse(f, 'bad_cwd');
     if (!this.inRoots(f.cwd)) return this.refuse(f, 'outside_roots');
     const modes = (this.opts.launch?.modes ?? RING).filter((m) => m !== 'bypassPermissions' && m !== 'dontAsk');
     if (!modes.includes(f.mode)) return this.refuse(f, 'bad_mode');
@@ -329,7 +362,7 @@ export class FakeAgent {
     const tmux = `bridge-${String(f.launch).slice(0, 8)}`;
     const pane = `%${++this.paneSeq}`;
     this.launches.set(f.launch, { session_id, tmux, pane, label: f.label, cwd: f.cwd, prompt: f.prompt, waitingTrust: false, alive: true });
-    this.reply(f, { session_id, tmux, pane });
+    this.reply(f, { session_id, tmux, pane, ...(this.opts.launchFolderUnverified ? { folder: 'unverified' } : {}) });
     const go = () => {
       const b = this.opts.launchBehavior ?? 'run';
       if (b === 'silent') return;
@@ -350,14 +383,19 @@ export class FakeAgent {
   private started(launch: string): void {
     const l = this.launches.get(launch)!;
     this.setPane(l.pane, { state: l.prompt ? 'working' : 'idle', mode: 'default', input: '', ours: true });
+    const cwd = this.opts.hookCwd ? this.opts.hookCwd(l.cwd) : l.cwd;
+    if (this.opts.hookBeforeRunning) {
+      void this.hook('SessionStart', l.session_id, l.label, cwd, l.pane).then(() => this.launchFrame(launch, 'running'));
+      return;
+    }
     this.launchFrame(launch, 'running');
-    void this.hook('SessionStart', l.session_id, l.label, l.cwd, l.pane);
+    void this.hook('SessionStart', l.session_id, l.label, cwd, l.pane);
   }
 
   private opSteer(f: any): void {
     // Check 1 of 14.3.
     if (!this.has('steer')) return this.refuse(f, 'not_allowed');
-    if (f.socket !== FAKE_SOCKET) return this.refuse(f, 'not_claude');
+    if (f.socket !== (this.opts.socket ?? FAKE_SOCKET)) return this.refuse(f, 'not_claude');
     const p = this.panes.get(f.pane);
     if (!p) return this.refuse(f, 'not_claude');
     const dialog = () => (p.state === 'unknown' ? this.refuse(f, 'unknown_state') : this.refuse(f, 'dialog_open', { state: p.state }));

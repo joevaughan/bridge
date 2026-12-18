@@ -59,4 +59,5 @@ if (argv.includes("--draw")) {
   ];
   process.stdout.write("\x1b[2J\x1b[H" + lines.join("\r\n") + "\r\n");
 }
+if (arg("--tag")) process.stdout.write("TAG=" + arg("--tag") + "\r\n");
 process.stdout.write("RECORDER-READY\r\n");

@@ -1,0 +1,18 @@
+{
+  "_source": "real capture on fyre (Windows 11, psmux 3.4.0, Claude Code 2.1.351), spikes/fyre-psmux/captures/trust.txt; docs/SPIKE-fyre-psmux.md section 3",
+  "verified": true,
+  "expected": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "pointer": "no",
+    "folder": "C:\\Users\\USER~1\\AppData\\Local\\Temp\\bridge-probe\\p2"
+  },
+  "got": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "trust: Quick safety check + enter to confirm",
+    "pointer": "no"
+  }
+}

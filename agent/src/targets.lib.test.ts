@@ -55,7 +55,7 @@ test("targets: every place that starts a process is known, and tmux is started o
   const client = fs.readFileSync(path.join(dist, "tmux", "client.js"), "utf8");
   // In runner.js each exec call is preceded, in its function, by checkTargets(argv).
   const runnerCalls = [...runner.matchAll(/\.(execFile|execFileSync)\)\(/g)].length;
-  const runnerChecked = [...runner.matchAll(/checkTargets\(argv\);[^]*?\.(execFile|execFileSync)\)\(/g)].length;
+  const runnerChecked = [...runner.matchAll(/checkTargets\(argv, t\.flavour\);[^]*?\.(execFile|execFileSync)\)\(/g)].length;
   assert.equal(runnerCalls, 2);
   assert.equal(runnerChecked, 2);
   assert.match(client, /checkTargets\)?\(\["-C", "attach-session", "-t", target\]\);[^]*?\.spawn\)\(/);

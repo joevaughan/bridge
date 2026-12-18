@@ -29,6 +29,12 @@
 // (states: idle working permission question trust bypass exit_dialog overlay unknown).
 // --op-delay-ms slows steering answers (to see "busy"); --mode-stuck makes mode
 // changes fail with mode_not_set.
+//
+// fyre (Windows, psmux): --platform win32 says so in hello; then the defaults are
+// Windows-looking (roots E:\src,C:\Users\joev.8TY20; folder E:\src\demo; folder
+// names with spaces and & ; $ ( ) # '), the socket is psmux's made-up
+// /tmp/psmux-38308/bridgeprobe, and hook events also carry tmux_session (psmux pane
+// ids are not unique). --socket and --dirs override; --roots and --cwd as before.
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import * as path from 'node:path';
@@ -67,14 +73,25 @@ const { values } = parseArgs({
     'op-delay-ms': { type: 'string', default: '0' },
     'mode-stuck': { type: 'boolean', default: false },
     'steer-session': { type: 'string', default: '' },
+    platform: { type: 'string', default: '' },
+    socket: { type: 'string', default: '' },
+    dirs: { type: 'string', default: '' },
   },
 });
+const split = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
+const win = values.platform === 'win32';
+if (win) {
+  // Windows-looking defaults, unless given.
+  if (values.roots === '/') values.roots = 'E:\\src,C:\\Users\\joev.8TY20';
+  if (values.cwd === '/home/dev/demo') values.cwd = 'E:\\src\\demo';
+}
+const socket = values.socket || (win ? '/tmp/psmux-38308/bridgeprobe' : FAKE_SOCKET);
+const dirs = values.dirs ? split(values.dirs) : win ? ['My Projects', 'quills-and-swoon', 'a&b', "joe's stuff", 'x (1)', '#scratch'] : undefined;
 if (!['run', 'trust', 'fail', 'silent'].includes(values['launch-behavior'])) {
   console.error('--launch-behavior must be run, trust, fail or silent');
   process.exit(1);
 }
 const caps = ['inventory', 'transcripts', 'terminals', 'keys', ...(values.launch ? ['launch'] : []), ...(values.steer ? ['steer'] : [])];
-const split = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
 let token = process.env.BRIDGE_AGENT_TOKEN ?? '';
 if (values['token-file']) {
@@ -121,6 +138,10 @@ async function connect() {
         opDelayMs: Number(values['op-delay-ms']) || 0,
         modeSticks: !values['mode-stuck'],
         hookEvents: true,
+        ...(values.platform ? { platform: values.platform } : {}),
+        socket,
+        sendSessionName: win,
+        ...(dirs ? { dirs } : {}),
       });
       // Pane states survive a reconnection.
       for (const [k, v] of panes) agent.setPane(k, v);
@@ -130,7 +151,7 @@ async function connect() {
         const r = await fetch(values.hub.replace(/\/+$/, '') + '/hooks/claude', {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}`, 'X-Bridge-Host': values.host, 'X-Bridge-Label': 'demo', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ session_id: sid, hook_event_name: 'SessionStart', cwd: values.cwd, tmux_pane: pane, tmux_socket: FAKE_SOCKET }),
+          body: JSON.stringify({ session_id: sid, hook_event_name: 'SessionStart', cwd: values.cwd, tmux_pane: pane, tmux_socket: socket, ...(win ? { tmux_session: 'demo' } : {}) }),
         });
         log(`fake-agent: session ${sid} in pane ${pane} reported (${r.status})`);
       }

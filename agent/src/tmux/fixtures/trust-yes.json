@@ -2,5 +2,6 @@
   "state": "trust",
   "mode": null,
   "pointer": "yes",
-  "_source": "RECONSTRUCTED from the lines quoted in docs/SPIKE-2.3.md (A2 after Down); not a real capture"
+  "_source": "RECONSTRUCTED from the lines quoted in docs/SPIKE-2.3.md (A2 after Down); not a real capture",
+  "folder": "/tmp/bridge-spike23/fresh-29767"
 }

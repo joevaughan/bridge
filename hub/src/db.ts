@@ -108,6 +108,8 @@ export interface LaunchRow {
   code: string | null;
   trust_by: string | null;
   linked_at: string | null;
+  /** fyre: `unverified` (from the agent), `verified` (the hub's check at the first hook event), or null. */
+  folder: string | null;
 }
 
 /** 2.3: one row per steering request. Never the prompt's text. */
@@ -116,7 +118,7 @@ export interface SteerLogRow {
   username: string;
   host: string;
   session_id: string;
-  action: 'prompt' | 'interrupt' | 'end' | 'mode';
+  action: 'prompt' | 'interrupt' | 'end' | 'mode' | 'launch';
   outcome: string;
   detail: string;
   prompt_length: number | null;
@@ -262,6 +264,12 @@ export class Store {
     if (!cols.some((c) => c.name === 'need_options')) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN need_options TEXT NOT NULL DEFAULT '[]'");
     }
+    // fyre: whether a launch's folder was checked.
+    const lcols = this.db.prepare('PRAGMA table_info(launches)').all() as Array<{ name: string }>;
+    if (!lcols.some((c) => c.name === 'folder')) this.db.exec('ALTER TABLE launches ADD COLUMN folder TEXT');
+    // fyre (psmux): the session name beside the pane.
+    const pcols = this.db.prepare('PRAGMA table_info(session_panes)').all() as Array<{ name: string }>;
+    if (!pcols.some((c) => c.name === 'session')) this.db.exec('ALTER TABLE session_panes ADD COLUMN session TEXT');
     // 1.2: how each host's latest event was authenticated, and how often it used the shared token.
     const hcols = this.db.prepare('PRAGMA table_info(hosts)').all() as Array<{ name: string }>;
     if (!hcols.some((c) => c.name === 'token')) {
@@ -501,16 +509,24 @@ export class Store {
 
   // ---- 2.3: panes, folders, launches, steering ----
 
-  setPane(sessionId: string, host: string, pane: string, socket: string | null, at: string): void {
-    this.db.prepare('INSERT OR REPLACE INTO session_panes (session_id, host, pane, socket, updated_at) VALUES (?, ?, ?, ?, ?)').run(sessionId, host, pane, socket, at);
+  setPane(sessionId: string, host: string, pane: string, socket: string | null, at: string, session: string | null = null): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO session_panes (session_id, host, pane, socket, updated_at, session) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(sessionId, host, pane, socket, at, session);
   }
 
   clearPane(sessionId: string): void {
     this.db.prepare('DELETE FROM session_panes WHERE session_id = ?').run(sessionId);
   }
 
-  loadPanes(): Array<{ session_id: string; host: string; pane: string; socket: string | null }> {
-    return this.db.prepare('SELECT session_id, host, pane, socket FROM session_panes').all() as unknown as Array<{ session_id: string; host: string; pane: string; socket: string | null }>;
+  loadPanes(): Array<{ session_id: string; host: string; pane: string; socket: string | null; session: string | null }> {
+    return this.db.prepare('SELECT session_id, host, pane, socket, session FROM session_panes').all() as unknown as Array<{
+      session_id: string;
+      host: string;
+      pane: string;
+      socket: string | null;
+      session: string | null;
+    }>;
   }
 
   seenFolder(host: string, cwd: string, at: string): void {
@@ -539,7 +555,7 @@ export class Store {
     return (this.db.prepare('SELECT * FROM launches WHERE session_id = ?').get(sessionId) as unknown as LaunchRow | undefined) ?? null;
   }
 
-  updateLaunch(id: string, f: Partial<Pick<LaunchRow, 'session_id' | 'tmux' | 'pane' | 'state' | 'code' | 'trust_by' | 'linked_at'>>, at: string): void {
+  updateLaunch(id: string, f: Partial<Pick<LaunchRow, 'session_id' | 'tmux' | 'pane' | 'state' | 'code' | 'trust_by' | 'linked_at' | 'folder'>>, at: string): void {
     const keys = Object.keys(f) as Array<keyof typeof f>;
     if (keys.length === 0) return;
     this.db

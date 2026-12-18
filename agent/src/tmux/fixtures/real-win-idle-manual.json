@@ -1,0 +1,16 @@
+{
+  "_source": "real capture on fyre (Windows 11, psmux 3.4.0, Claude Code 2.1.351), spikes/fyre-psmux/captures/idle-manual.txt; docs/SPIKE-fyre-psmux.md section 3",
+  "verified": true,
+  "expected": {
+    "state": "idle",
+    "mode": "default",
+    "inputEmpty": false
+  },
+  "got": {
+    "state": "unknown",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "input box without a status line naming one mode"
+  },
+  "_note": "Taken with NO_COLOR=1 (the probe's shell passed it to the psmux server), so Claude Code drew its greyed suggestion without dim. The reader cannot tell it from typed text, so it reads the box as NOT empty: the capture's should_be (inputEmpty true) is what a person sees, but not what the reader can know; not empty errs on the safe side (a prompt is refused input_not_empty). Compare real-win-idle-suggestion-colour, the same screen with colour. 'got' (unknown) came from the user's statusLine setting: two lines under the input box. Read since the status-area change."
+}

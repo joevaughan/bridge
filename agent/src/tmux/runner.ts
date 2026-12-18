@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
+import { PSMUX_TARGET, type Flavour } from "./psmux";
 
 /**
  * How to call tmux. `args` go before every subcommand (tests use
@@ -8,15 +9,25 @@ import { execFile, execFileSync } from "node:child_process";
 export interface Tmux {
   bin: string;
   args: string[];
+  /**
+   * Section 21: "psmux" makes every -t target a session-qualified one
+   * (=S:.%N, =S:, =S); a bare %N would reach psmux's newest session. Absent
+   * means real tmux.
+   */
+  flavour?: Flavour;
 }
 
 export const defaultTmux: Tmux = { bin: "tmux", args: [] };
 
-/** Environment for tmux children: no TMUX/TMUX_PANE, so nesting checks never apply. */
+/**
+ * Environment for tmux children: no TMUX/TMUX_PANE, so nesting checks never
+ * apply; and no PSMUX_* (psmux's PSMUX_TARGET_SESSION redirects commands to
+ * a session, report-multi-fyre M8.e), so an agent running inside a psmux
+ * pane addresses only what its own targets say.
+ */
 export function tmuxEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
-  delete env.TMUX;
-  delete env.TMUX_PANE;
+  for (const k of Object.keys(env)) if (/^(TMUX|TMUX_PANE|PSMUX_.*)$/i.test(k)) delete env[k];
   return env;
 }
 
@@ -36,13 +47,16 @@ export class TargetError extends Error {}
  * argument ending in ";" (tmux would split the command there); only a lone
  * ";" (a separator the agent writes itself) passes.
  */
-export function checkTargets(argv: readonly string[]): void {
+export function checkTargets(argv: readonly string[], flavour: Flavour = "tmux"): void {
+  if (flavour !== "tmux" && flavour !== "psmux") throw new TargetError("unknown multiplexer flavour");
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (typeof a !== "string") throw new TargetError("tmux argument is not a string");
     if (a === "-t") {
       const v = argv[i + 1];
-      if (typeof v !== "string" || !EXACT_TARGET.test(v)) throw new TargetError("tmux target is not exact (%N, $N or =name)");
+      if (flavour === "psmux") {
+        if (typeof v !== "string" || !PSMUX_TARGET.test(v)) throw new TargetError("psmux target is not session-qualified (=S:.%N, =S: or =S)");
+      } else if (typeof v !== "string" || !EXACT_TARGET.test(v)) throw new TargetError("tmux target is not exact (%N, $N or =name)");
       i++;
       continue;
     }
@@ -84,7 +98,7 @@ export interface RunResult {
  */
 export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000, input?: string, cwd?: string): Promise<RunResult> {
   try {
-    checkTargets(argv);
+    checkTargets(argv, t.flavour);
   } catch (e) {
     return Promise.resolve({ code: null, stdout: "", stderr: "", error: "bad_target", detail: (e as Error).message });
   }
@@ -111,7 +125,7 @@ export function runTmux(t: Tmux, argv: string[], timeoutMs = 10_000, input?: str
 /** Synchronous variant for clean-up on a signal (doctor). Same checks. Never throws. */
 export function runTmuxSync(t: Tmux, argv: string[], timeoutMs = 5000): boolean {
   try {
-    checkTargets(argv);
+    checkTargets(argv, t.flavour);
     execFileSync(t.bin, [...t.args, ...argv], { env: tmuxEnv(), stdio: "ignore", timeout: timeoutMs });
     return true;
   } catch {
