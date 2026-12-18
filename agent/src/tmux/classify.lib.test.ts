@@ -217,3 +217,29 @@ test("status area: dialogs drawn without a box: text appended under them never t
     }
   }
 });
+
+test("input box: a session's name written into the right end of the TOP rule is still a box (fyre, 18 December 2026)", () => {
+  const W = 120;
+  const plain = "─".repeat(W);
+  const named = "─".repeat(W - 26) + " bridge-agent-shell-fyre ─";
+  const status = ["  my-agent  ? bridge-4.1-fyre-fixes  Sonnet 5  77%  5h 18%  7d 44%  $39.03", "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent"];
+  const hist = ["❯ hello", "", "● Hey.", "", "✻ Worked for 1s · done 20:50", ""];
+  const scr = (top: string, input: string, bottom = plain) => [...hist, top, input, bottom, ...status].join("\n");
+  // As agent-shell's Chat session showed it: read "no input box at the bottom" before 0.4.1.
+  const empty = classifyPane(scr(named, "❯\u00a0"));
+  assert.deepEqual([empty.state, empty.mode, empty.inputEmpty], ["idle", "auto", true]);
+  const typed = classifyPane(scr(named, "❯\u00a0[From Joe, on the Bridge] hi agent"));
+  assert.deepEqual([typed.state, typed.inputEmpty, typed.inputText], ["idle", false, "[From Joe, on the Bridge] hi agent"]);
+  // Names with spaces and other letters; the unnamed box reads as before.
+  assert.equal(classifyPane(scr("─".repeat(80) + " Tinteán dev 2 ──", "❯\u00a0")).state, "idle");
+  assert.equal(classifyPane(scr(plain, "❯\u00a0")).state, "idle");
+  // Not a top rule: a label on the BOTTOM rule, a label with a rule character inside it, two labels,
+  // a label longer than 80, a rule shorter than ten before the label.
+  assert.equal(classifyPane(scr(plain, "❯\u00a0", named)).state, "unknown");
+  for (const bad of ["─".repeat(60) + " a ─ b ─", "─".repeat(40) + " one ── two ─", "─".repeat(20) + " " + "x".repeat(81) + " ─", "─".repeat(9) + " name ─"]) {
+    assert.equal(classifyPane(scr(bad, "❯\u00a0")).state, "unknown", bad.slice(-30));
+  }
+  // A second named box in the live area is still "two input boxes".
+  const two = [named, "❯\u00a0fake", plain, named, "❯\u00a0", plain, ...status].join("\n");
+  assert.equal(classifyPane(two).state, "unknown");
+});
