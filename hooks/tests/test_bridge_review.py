@@ -125,7 +125,7 @@ class Reading(unittest.TestCase):
         return name
 
     def read(self, *names):
-        return bm.read_review_files([{"path": n, "label": None} for n in names], str(self.proj))
+        return bm.read_review_files([{"path": n, "label": None} for n in names], str(self.proj))[:2]
 
     def code(self, *names):
         try:
@@ -142,7 +142,7 @@ class Reading(unittest.TestCase):
         self.put("none.md", b"single line")
         self.put("cr.md", b"a\rb")
         files, total = self.read("crlf.md", "lf.md", "mixed.md", "none.md", "cr.md")
-        self.assertEqual(files[0], {"path": "crlf.md", "label": None, "sha256": hashlib.sha256(raw).hexdigest(),
+        self.assertEqual(files[0], {"kind": "text", "path": "crlf.md", "label": None, "sha256": hashlib.sha256(raw).hexdigest(),
                                     "bytes": len(raw), "eol": "crlf", "text": "One\r\nTwo\r\n"})
         self.assertEqual([f["eol"] for f in files], ["crlf", "lf", "mixed", "lf", "mixed"])
         self.assertEqual(total, len(raw) + 3 + 6 + 11 + 3)
@@ -343,14 +343,14 @@ class Stdio(Base):
         self.assertEqual({k: b[k] for k in b if k not in ("id", "files")}, {
             "v": 1, "session_id": "sess-1", "label": "proj/dev", "cwd": str(self.proj), "tool_use_id": "toolu_r1",
             "title": "Chapter 1", "ask": "Is the middle too slow?", "revises": None})
-        self.assertEqual(b["files"][0], {"path": "book/ch1.md", "label": "the chapter",
+        self.assertEqual(b["files"][0], {"kind": "text", "path": "book/ch1.md", "label": "the chapter",
                                          "sha256": hashlib.sha256(SUB.encode()).hexdigest(), "bytes": len(SUB),
                                          "eol": "crlf", "text": SUB})
         self.assertIsNone(b["files"][1]["label"])
         self.assertEqual(self.polls, ["/hooks/review/" + rid])
         self.assertTrue(text.startswith('Joe\'s verdict on review %s ("Chapter 1")' % rid))
         self.assertIn("book/ch1.md: he changed this file. Unified diff", text)
-        self.assertRegex(self.logtext(), r"submit_for_review verdict changes, 1 edited, review %s, 2 files, %d bytes\n$"
+        self.assertRegex(self.logtext(), r"submit_for_review verdict changes, 1 edited, 0 audio edits, review %s, 2 files, %d bytes\n$"
                          % (rid[:8], len(SUB) + 6))
 
     def test_changed_copy_seen_on_disk(self):

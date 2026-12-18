@@ -90,6 +90,9 @@ class FakeHub:
             def do_POST(self):
                 self._handle("POST")
 
+            def do_PUT(self):
+                self._handle("PUT")
+
             def log_message(self, *a):
                 pass
 
