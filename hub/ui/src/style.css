@@ -640,13 +640,24 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
   list-style: none; margin: 0; padding: 0; flex: 1 1 auto; min-height: 0; overflow-y: auto; border: 1px solid var(--line);
   border-radius: 12px; background: #0C1326; scrollbar-width: thin; scrollbar-color: #2A3563 transparent; outline: none;
 }
-.rp-row { border-top: 1px solid var(--line-soft); }
+.rp-row { border-top: 1px solid var(--line-soft); position: relative; }
 .rp-row:first-child { border-top: 0; }
 .rp-open {
   display: grid; grid-template-columns: 16px minmax(120px, 30%) minmax(0, 1fr) auto 7px; align-items: center; column-gap: 12px;
-  width: 100%; min-height: 34px; padding: 5px 14px 5px 12px; border: 0; background: transparent; cursor: pointer; text-align: left;
+  width: 100%; min-height: 34px; padding: 5px 44px 5px 12px; border: 0; background: transparent; cursor: pointer; text-align: left;
   color: var(--muted); font: 13px var(--font-body); position: relative;
 }
+/* Dismiss (delete) a report: quiet until pointed at; the first click arms it, the second does it. */
+.rp-dismiss {
+  position: absolute; right: 8px; top: 50%; transform: translateY(-50%); z-index: 1;
+  min-width: 24px; height: 24px; padding: 0 6px; border-radius: 6px; cursor: pointer;
+  border: 1px solid transparent; background: transparent; color: #5B6690; font: 15px/1 var(--font-mono);
+}
+.rp-row:hover .rp-dismiss, .rp-dismiss:focus-visible { color: var(--text2); border-color: var(--line); }
+.rp-dismiss:hover { color: var(--text); border-color: #3A4A85; background: var(--card-hi); }
+.rp-dismiss.armed, .rp-dismiss.armed:hover { color: #1A1206; background: var(--amber); border-color: var(--amber); font: 600 11.5px/1 var(--font-mono); padding: 0 9px; }
+.rp-dismiss.wide { position: static; transform: none; height: 26px; padding: 0 10px; border-color: var(--line); color: var(--muted); font: 12px/1 var(--font-body); }
+.rp-dismiss.wide.armed { font: 600 12px/1 var(--font-body); }
 .rp-open:hover { background: #131B36; }
 .rp-open:focus-visible { outline-offset: -2px; border-radius: 0; }
 .rp-who { display: flex; align-items: center; gap: 7px; min-width: 0; font: 11.5px var(--font-mono); color: var(--muted); }

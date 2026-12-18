@@ -265,6 +265,8 @@ export interface ToolDeps {
   changed: () => void;
   /** A report arrived: the SSE `report` event (persons only). */
   reported: (ev: { id: string; session_id: string | null; host: string; kind: Kind; title: string; at: string }) => void;
+  /** A person dismissed a report: the SSE `report_gone` event (persons only), so other open pages drop it. */
+  reportGone: (id: string) => void;
   timings?: Partial<ToolTimings>;
 }
 
@@ -551,6 +553,20 @@ export class AgentTools {
     const count = this.d.store.readAllReports(this.iso(), username);
     if (count > 0) this.afterRead();
     return { status: 200, body: { ok: true, count } };
+  }
+
+  /**
+   * `POST /api/reports/<id>/dismiss`: the report is deleted, for everyone and for good. Its session
+   * falls back to its previous report, and a blocked one stops keeping the session in "needing you".
+   * A second dismiss of the same id is a 404.
+   */
+  dismiss(id: string, username: string): { status: number; body: unknown } {
+    const r = this.d.store.getReport(id);
+    if (!r || !this.d.store.deleteReport(id)) return { status: 404, body: { error: 'not_found' } };
+    this.d.log(`report dismissed: ${logSafe(r.host)} ${id.slice(0, 8)} ${r.kind} by ${logSafe(username)}`);
+    this.d.reportGone(id);
+    this.afterRead();
+    return { status: 200, body: { ok: true } };
   }
 
   private afterRead(): void {

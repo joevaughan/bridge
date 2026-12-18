@@ -512,8 +512,16 @@ answer `{"state":"off"}` and the tools report "could not be reached".
   (`X-Bridge-Action: read`) marks one read; `POST /api/reports/read-all`.
   A `blocked` report keeps its session in **needing you** until it is read
   or the session moves on (a new prompt).
+- `POST /api/reports/<id>/dismiss` (person only, `X-Bridge-Action: dismiss`,
+  `Origin` equal to `PUBLIC_URL`; added 18 December 2026): the report is
+  deleted, for everyone and for good. `200 {"ok":true}`; `404` when there is
+  no such report (so a second dismiss is a 404); `403` for host tokens. The
+  session's card falls back to its previous report, and a dismissed `blocked`
+  report no longer keeps its session in needing you. Without a dismiss, a
+  report leaves only by the 30-day retention.
 - SSE: a `report` event `{id, session_id, host, kind, title, at}` to
-  persons only, so the screen can show it arrive.
+  persons only, so the screen can show it arrive; a `report_gone` event
+  `{id}` to persons only when one is dismissed, so every open page drops it.
 - Log lines carry ids, kinds and outcomes, never the text.
 
 **As built** (where the hub goes beyond the text above):

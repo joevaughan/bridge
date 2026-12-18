@@ -163,6 +163,7 @@ const ASK_DEFAULT = { answer: 'ok' };
 const askDev = { ...ASK_DEFAULT };
 let answerLog = [];
 let readLog = [];
+let dismissFails = false;
 function publicRequest(r) {
   if (!r) return null;
   const { decided, ...pub } = r;
@@ -418,6 +419,10 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { ok: true });
   }
   if (p === '/__dev/reads' && req.method === 'GET') return json(res, 200, { reads: readLog });
+  if (p === '/__dev/dismiss-fails' && req.method === 'POST') {
+    dismissFails = url.searchParams.get('on') === '1';
+    return json(res, 200, { ok: true, on: dismissFails });
+  }
   if (p === '/__dev/report' && req.method === 'POST') {
     // Push a report live: stored, then the SSE `report` event (persons only) and a new state.
     const w = world('rich');
@@ -491,6 +496,22 @@ const server = createServer(async (req, res) => {
       r.unread = false;
       sendState(w);
       return json(res, 200, { ok: true, changed });
+    }
+    // Dismiss a report: deleted, and every signed-in page is told.
+    // POST /__dev/dismiss-fails?on=1|0 makes it answer 500 instead (the row must come back).
+    const rd = /^\/api\/reports\/([^/]+)\/dismiss$/.exec(p);
+    if (rd && req.method === 'POST') {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const id = decodeURIComponent(rd[1]);
+      readLog.push({ ts: new Date().toISOString(), id, action: req.headers['x-bridge-action'] || null });
+      if (req.headers['x-bridge-action'] !== 'dismiss') return json(res, 403, { error: 'missing X-Bridge-Action' });
+      if (dismissFails) return json(res, 500, { error: 'dev: dismiss fails' });
+      const i = w.reports.findIndex((x) => x.id === id);
+      if (i < 0) return json(res, 404, { error: 'not_found' });
+      w.reports.splice(i, 1);
+      for (const c of w.clients) if (c.bridgeMode === 'signedin') c.write(`event: report_gone\ndata: ${JSON.stringify({ id })}\n\n`);
+      sendState(w);
+      return json(res, 200, { ok: true });
     }
     if (p === '/api/asks' && req.method === 'GET') {
       // Every pending question, including those that belong to no session the hub knows.

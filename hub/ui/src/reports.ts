@@ -223,6 +223,11 @@ export function shownReports(list: Report[], kind: ReportKind | null, keep: Read
   return list.filter((r) => (kind === null || r.kind === kind) && (keep === null || keep.has(r.id)));
 }
 
+/** The list without the dismissed reports (the same array when there are none). */
+export function withoutReports(list: Report[], gone: ReadonlySet<string>): Report[] {
+  return gone.size === 0 ? list : list.filter((r) => !gone.has(r.id));
+}
+
 /** Adds every report that is unread now to `keep` (never removes one), and returns it. */
 export function keepUnread(keep: Set<string>, list: Report[]): Set<string> {
   for (const r of list) if (r.unread) keep.add(r.id);

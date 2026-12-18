@@ -186,6 +186,7 @@ export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; ite
                 </time>
                 <i class={'unread-dot' + (r.unread ? '' : ' off')} aria-hidden="true" />
               </button>
+              <DismissReport id={r.id} title={r.title} onDismiss={() => st.dismiss(r.id)} />
             </li>
           );
         })}
@@ -209,6 +210,38 @@ export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; ite
   );
 }
 
+/**
+ * Dismiss a report: it is deleted on the hub, for good. Two clicks on the same button, so a slip
+ * of the pointer deletes nothing: the first arms it ("Dismiss?"), the second does it. It disarms
+ * after 4 seconds, or when the pointer or the focus leaves it.
+ */
+export function DismissReport({ id, title, onDismiss, wide = false }: { id: string; title: string; onDismiss: () => void; wide?: boolean }) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), 4000);
+    return () => clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      class={'rp-dismiss' + (wide ? ' wide' : '') + (armed ? ' armed' : '')}
+      data-dismiss={id}
+      aria-label={armed ? `Dismiss for good: ${title}. Press again to confirm` : `Dismiss report: ${title}`}
+      title={armed ? 'Click again to delete this report for good' : 'Dismiss this report (deletes it)'}
+      onClick={() => {
+        if (!armed) return setArmed(true);
+        setArmed(false);
+        onDismiss();
+      }}
+      onBlur={() => setArmed(false)}
+      onMouseLeave={() => setArmed(false)}
+    >
+      {armed ? 'Dismiss?' : wide ? 'Dismiss' : '×'}
+    </button>
+  );
+}
+
 /** The report in the drawer: summary, artifacts, next, and the session's Transcript / Terminal. */
 export function ReportDrawer({
   r,
@@ -216,6 +249,7 @@ export function ReportDrawer({
   colour,
   now,
   onClose,
+  onDismiss,
   onOpenSession,
 }: {
   r: Report;
@@ -223,6 +257,8 @@ export function ReportDrawer({
   colour: string;
   now: number;
   onClose: () => void;
+  /** Delete this report (the caller also closes the drawer). */
+  onDismiss: () => void;
   onOpenSession: (kind: 'terminal' | 'transcript', s: Session) => void;
 }) {
   const w = reportWho(r);
@@ -238,6 +274,7 @@ export function ReportDrawer({
             {r.at ? `${clock(r.at)} · ${ago(r.at, now)}${ago(r.at, now) === 'now' ? '' : ' ago'}` : ''}
           </span>
           <span class="grow" />
+          <DismissReport id={r.id} title={r.title} onDismiss={onDismiss} wide />
           <CloseButton onClose={onClose} what="report" />
         </div>
         <h2 class="rd-title">
