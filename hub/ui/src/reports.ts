@@ -283,8 +283,9 @@ export function reportsQuery(o: { limit: number; before?: string | null; kind?: 
  * Otherwise the hub's `needs_you` when it sends it (a pending question or an unread blocked
  * report that no new prompt has cleared), else worked out from `ask` and `report`.
  */
-export function waitsOnYou(s: { request?: unknown; ask?: unknown; report?: SessionReport | null; needs_you?: boolean }): boolean {
-  if (s.request) return true;
+export function waitsOnYou(s: { request?: unknown; ask?: unknown; report?: SessionReport | null; needs_you?: boolean; review?: unknown }): boolean {
+  // A pending request or review (3.1) waits on you whatever needs_you says.
+  if (s.request || s.review) return true;
   if (typeof s.needs_you === 'boolean') return s.needs_you;
   return !!s.ask || blockedUnread(s.report);
 }

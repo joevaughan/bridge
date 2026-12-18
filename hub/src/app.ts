@@ -38,6 +38,8 @@ import { Decisions, DecideTimings, parseHookRequest, DECIDE_BODY_MAX, DECISION_B
 import { AgentTools, ToolTimings, parseReport, parseAsk, reportItem, KINDS, TOOL_BODY_MAX, ANSWER_BODY_MAX } from './tools';
 import { isBlocking, isStale, toApi, interruptSession } from './state';
 import { Steering, SteerTimings, LAUNCH_BODY_MAX, STEER_BODY_MAX } from './steer';
+import { Reviews, ReviewTimings, parseReview, REVIEW_BODY_MAX, REVIEW_EDIT_BODY_MAX, REVIEW_SMALL_BODY_MAX } from './review';
+import { deriveProjectRole } from './state';
 
 export interface AppOptions {
   port: number;
@@ -76,6 +78,8 @@ export interface AppOptions {
   toolTimings?: Partial<ToolTimings>;
   /** Tests: the 2.3 launch time-outs (PHASE2.md section 16). */
   steerTimings?: Partial<SteerTimings>;
+  /** Tests: the 3.1 review long-poll and waiting time-outs (PHASE3.md section 3). */
+  reviewTimings?: Partial<ReviewTimings>;
 }
 
 export interface RunningApp {
@@ -89,6 +93,8 @@ export interface RunningApp {
   tools: AgentTools;
   /** 2.3: launches and steering (read by tests). */
   steering: Steering;
+  /** 3.1: text reviews (read by tests). */
+  reviews: Reviews;
 }
 
 const BODY_LIMIT = 1024 * 1024;
@@ -115,6 +121,10 @@ const REPORT_DISMISS_RE = /^\/api\/reports\/([^/]{1,100})\/dismiss$/;
 const LAUNCH_TRUST_RE = /^\/api\/launches\/([^/]{1,100})\/trust$/;
 const STEER_RE = /^\/api\/sessions\/([^/]{1,600})\/(prompt|interrupt|end|mode)$/;
 const HOST_FOLDERS_RE = /^\/api\/hosts\/([A-Za-z0-9._-]{1,64})\/(folders|dirs)$/;
+const REVIEW_HOOK_RE = /^\/hooks\/review(?:\/([A-Za-z0-9-]{1,64})(\/gone|\/file)?)?$/;
+const REVIEW_API_RE = /^\/api\/reviews\/([^/]{1,100})(?:\/(verdict|dismiss|comments|files)(?:\/([^/]{1,100}))?)?$/;
+const REVIEWS_DEFAULT = 50;
+const REVIEWS_MAX = 200;
 const REPORTS_DEFAULT = 50;
 const REPORTS_MAX = 200;
 const TERMINAL_LOG_DEFAULT = 50;
@@ -327,7 +337,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     // 2.2: a session needing you (a pending question, or an unread blocked report) carries the
     // text-free `needs_you: true` for every reader. A host token (agent-shell counts by status) also
     // sees its status as `needs_input`; the stored hook status, and `detail`, are untouched.
-    const needs = (s: ApiSession) => tools.anyNeeds && tools.needsYou(s.id, s.host);
+    const needs = (s: ApiSession) => (tools.anyNeeds && tools.needsYou(s.id, s.host)) || (reviews.anyPending && reviews.needsYou(s.id, s.host));
     if (!person) {
       // 2.3: a host token (agent-shell) sees an interrupted session as `done`: ready for you, not blocking, not working.
       return base.map((s) => {
@@ -338,14 +348,16 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     // 2.1: `request` only while one is shown, and only ever for a signed-in person (never a host token).
     // 2.2: likewise `ask` (a pending question) and `report` (the latest report).
-    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes) return base;
+    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes && !reviews.anyPending) return base;
     return base.map((s) => {
       const request = decisions.any ? decisions.requestFor(s.id, s.host) : undefined;
       const f = tools.anyFields ? tools.fieldsFor(s.id, s.host) : {};
       const n = needs(s);
       // 2.3: `steer: true` when the host can steer and the hub holds the session's pane.
       const st = steering.anyPanes && steering.sessionSteer(s);
-      return n || request || f.ask || f.report || st
+      // 3.1: `review` (the oldest pending one) and `reviews_pending`, for a person only.
+      const rv = reviews.anyPending ? reviews.fieldsFor(s.id, s.host) : {};
+      return n || request || f.ask || f.report || st || rv.review
         ? {
             ...s,
             ...(n ? { needs_you: true } : {}),
@@ -353,6 +365,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
             ...(f.ask ? { ask: f.ask } : {}),
             ...(f.report ? { report: f.report } : {}),
             ...(st ? { steer: true } : {}),
+            ...(rv.review ? { review: rv.review, reviews_pending: rv.reviews_pending } : {}),
           }
         : s;
     });
@@ -430,6 +443,21 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     timings: opts.toolTimings,
   });
 
+  // ---- 3.1: text reviews (PHASE3.md section 3) ------------------------------------------
+  const reviews = new Reviews({
+    store,
+    log,
+    now,
+    changed: () => scheduleBroadcast(),
+    // Persons only: a review's title never goes to a host-token stream.
+    event: (ev) => {
+      const data = JSON.stringify(ev);
+      for (const c of clients) if (streamOwner.has(c)) c.write(`event: review\ndata: ${data}\n\n`);
+    },
+    project: (r) => projectFields(registryState().registry, { host: r.host, label: r.label, cwd: r.cwd, project: deriveProjectRole(r.label, r.cwd).project }),
+    timings: opts.reviewTimings,
+  });
+
   // ---- 2.3: launches and steering (PHASE2.md sections 14 to 16) ----------------------
   const steering = new Steering({
     store,
@@ -461,24 +489,31 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
    * report. The same for every reader (only the count and the order; the text is for persons).
    */
   function needing(s: ApiSession): boolean {
-    return isBlocking(s) || (tools.anyNeeds && tools.needsYou(s.id, s.host));
+    return isBlocking(s) || needsYouAny(s);
+  }
+
+  /** 2.2/3.1: a pending question, an unread blocked report, or a pending review. */
+  function needsYouAny(s: { id: string; host: string }): boolean {
+    return (tools.anyNeeds && tools.needsYou(s.id, s.host)) || (reviews.anyPending && reviews.needsYou(s.id, s.host));
   }
 
   /** A pending question no session shows (no session id, or no session of its host with that id yet). */
   function orphanQuestions(): number {
     const t = now();
-    return tools.orphans((host, sid) => {
+    const has = (host: string, sid: string) => {
       const s = sessions.get(sid);
       return !!s && !isDropped(s, t) && s.host.toLowerCase() === host;
-    });
+    };
+    // 3.1: pending reviews no session shows count too.
+    return tools.orphans(has) + (reviews.anyPending ? reviews.orphans(has) : 0);
   }
 
   function counts(list: ApiSession[]): { blocking: number; yourTurn: number; working: number } {
-    if (!tools.anyNeeds) return countSessions(list);
+    if (!tools.anyNeeds && !reviews.anyPending) return countSessions(list);
     // Questions nobody could see on a card still count: "wait for my answer" must not wait unseen.
     const c = { blocking: orphanQuestions(), yourTurn: 0, working: 0 };
     for (const s of list) {
-      const n = tools.needsYou(s.id, s.host);
+      const n = needsYouAny(s);
       if (s.stale && !n) continue;
       if (isBlocking(s) || n) c.blocking++;
       else if (s.status === 'done' || s.status === 'interrupted') c.yourTurn++;
@@ -490,10 +525,10 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   function waitingList(): ApiSession[] {
     const t = now();
     const base = waitingSessions(sessions.values(), t);
-    if (!tools.anyNeeds) return base;
+    if (!tools.anyNeeds && !reviews.anyPending) return base;
     const have = new Set(base.map((s) => s.id));
     for (const s of sessions.values()) {
-      if (have.has(s.id) || isDropped(s, t) || !tools.needsYou(s.id, s.host)) continue;
+      if (have.has(s.id) || isDropped(s, t) || !needsYouAny(s)) continue;
       base.push(toApi(s, t));
     }
     return base.sort((a, b) => {
@@ -519,6 +554,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     store.pruneAsksReports(t);
     tools.reload();
     store.pruneLaunchesSteering(t);
+    // 3.1: reviews older than 90 days (never a pending one).
+    reviews.prune(t);
   }
   dropAndPrune();
 
@@ -531,7 +568,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   /** 2.1: a person's streams get `request`; host-token streams (agent-shell's tray) never do. */
   function payloads(): { person: string; other: string; key: string } {
     const other = statePayload(false);
-    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected ? statePayload(true) : other;
+    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected || reviews.anyPending ? statePayload(true) : other;
     return { person, other, key: person === other ? other : person + '\u0000' + other };
   }
 
@@ -713,6 +750,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         store.saveEvent(ts, id, host, name, raw);
         decisions.onEvent(host, id, name, typeof obj.agent_id === 'string' ? obj.agent_id.slice(0, 100) : '', typeof obj.tool_name === 'string' ? obj.tool_name : '');
         tools.onEvent(host, id, name, obj);
+        reviews.onEvent(host, id, name, obj);
         steering.onEvent(host, id, name, obj);
         recordTransition(eventTransition(prev, next, ts));
         seen(host, ts, 'event', tokenKind);
@@ -926,10 +964,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (p === '/hooks/claude') return handleIntake(req, res);
     if (p === '/hooks/decide' || p.startsWith('/hooks/decide/')) return handleDecideHook(req, res, p);
     if (p === '/hooks/report' || p === '/hooks/ask' || p.startsWith('/hooks/ask/')) return handleToolHook(req, res, p);
+    if (p === '/hooks/reviews' || p === '/hooks/review' || p.startsWith('/hooks/review/')) return handleReviewHook(req, res, p, url);
     if (mode !== 'off') return signinHandler(req, res, url, p);
     // 2.1: decisions exist only in sign-in mode.
     if (
       DECISION_RE.test(p) || ANSWER_RE.test(p) || READ_RE.test(p) || REPORT_DISMISS_RE.test(p) || p === '/api/reports/read-all' || p === '/api/reports' || p === '/api/asks' ||
+      p === '/api/reviews' || REVIEW_API_RE.test(p) ||
       p === '/api/launches' || p === '/api/steer-log' || LAUNCH_TRUST_RE.test(p) || STEER_RE.test(p) || HOST_FOLDERS_RE.test(p)
     ) {
       req.resume();
@@ -1030,6 +1070,19 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (p === '/api/reports/read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.readAll(user));
     const rdm = REPORT_DISMISS_RE.exec(p);
     if (rdm) return personAction(req, res, w, 'dismiss', 1024, (_raw, user) => tools.dismiss(rdm[1], user));
+    // 3.1: a person's writes on a review. GETs are with the other reads below.
+    const rvm = REVIEW_API_RE.exec(p);
+    if (rvm && !(method === 'GET' || method === 'HEAD') && !(rvm[2] === undefined)) {
+      const [, rid, what, sub] = rvm;
+      if (what === 'verdict' && sub === undefined) return personAction(req, res, w, 'verdict', REVIEW_SMALL_BODY_MAX, (raw, user) => reviews.verdict(rid, raw, user));
+      if (what === 'dismiss' && sub === undefined) return personAction(req, res, w, 'dismiss', 1024, (_raw, user) => reviews.dismiss(rid, user));
+      if (what === 'files' && sub !== undefined) return personAction(req, res, w, 'review', REVIEW_EDIT_BODY_MAX, (raw) => reviews.putFile(rid, sub, raw), 'PUT');
+      if (what === 'comments' && sub === undefined) return personAction(req, res, w, 'review', REVIEW_SMALL_BODY_MAX, (raw, user) => reviews.addComment(rid, raw, user));
+      if (what === 'comments' && method === 'DELETE') return personAction(req, res, w, 'review', 1024, () => reviews.deleteComment(rid, sub!), 'DELETE');
+      if (what === 'comments') return personAction(req, res, w, 'review', REVIEW_SMALL_BODY_MAX, (raw) => reviews.editComment(rid, sub!, raw), 'PUT');
+      req.resume();
+      return empty(res, 404);
+    }
     // 2.3: launching and steering.
     if (p === '/api/launches' && method === 'POST') return personAction(req, res, w, 'launch', LAUNCH_BODY_MAX, (raw, user) => steering.launch(raw, user));
     const tr = LAUNCH_TRUST_RE.exec(p);
@@ -1075,8 +1128,26 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       // 1.3, person only.
       const tm = TRANSCRIPT_RE.exec(p);
       const hf = HOST_FOLDERS_RE.exec(p);
-      if (tm || hf || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || p === '/api/reports' || p === '/api/asks' || p === '/api/launches' || p === '/api/steer-log') {
+      const rg = REVIEW_API_RE.exec(p);
+      if (tm || hf || rg || p === '/api/reviews' || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || p === '/api/reports' || p === '/api/asks' || p === '/api/launches' || p === '/api/steer-log') {
         if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
+        if (p === '/api/reviews') {
+          const limit = intParam(url, 'limit');
+          const one = (k: string) => {
+            const all = url.searchParams.getAll(k);
+            return all.length === 0 ? undefined : all.length > 1 ? null : all[0];
+          };
+          const st = one('state');
+          const before = one('before');
+          if (limit === null || st === null || before === null || (limit !== undefined && (limit < 1 || limit > REVIEWS_MAX))) return empty(res, 400);
+          const r = reviews.list(st, limit ?? REVIEWS_DEFAULT, before);
+          return json(res, r.status, r.body);
+        }
+        if (rg) {
+          if (rg[2] !== undefined) return empty(res, 405, { Allow: 'POST, PUT, DELETE' });
+          const r = reviews.get(rg[1]);
+          return json(res, r.status, r.body);
+        }
         if (p === '/api/launches') return json(res, 200, steering.launches());
         if (p === '/api/steer-log') {
           const limit = intParam(url, 'limit');
@@ -1265,6 +1336,66 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     });
   }
 
+  /**
+   * 3.1 (PHASE3.md 3.1): `POST /hooks/review`, `GET /hooks/review/<id>` (`?wait=0`),
+   * `GET /hooks/review/<id>/file?path=`, `POST /hooks/review/<id>/gone`, `GET /hooks/reviews?cwd=&undelivered=1`.
+   * As /hooks/ask: own host token, ids seen only by their host, `{"state":"off"}` outside sign-in mode.
+   * The 3 MB body limit is for `POST /hooks/review` only.
+   */
+  function handleReviewHook(req: http.IncomingMessage, res: http.ServerResponse, p: string, url: URL): void {
+    const notFound = () => {
+      req.resume();
+      json(res, 404, { error: 'not_found' });
+    };
+    const own = hookHost(req, res);
+    if (!own) return;
+    if (p === '/hooks/reviews') {
+      if (req.method !== 'GET') {
+        req.resume();
+        return empty(res, 405, { Allow: 'GET' });
+      }
+      if (mode !== 'on' || !cfg) return json(res, 200, { state: 'off' });
+      const cwds = url.searchParams.getAll('cwd');
+      const und = url.searchParams.getAll('undelivered');
+      if (cwds.length !== 1 || cwds[0].length > 4096 || und.length !== 1 || und[0] !== '1') return json(res, 400, { error: 'bad_request' });
+      const r = reviews.folder(own, cwds[0]);
+      return json(res, r.status, r.body);
+    }
+    const m = REVIEW_HOOK_RE.exec(p);
+    if (!m) return notFound();
+    const [, id, sub] = m;
+    const wantMethod = id && sub !== '/gone' ? 'GET' : 'POST';
+    if (req.method !== wantMethod) {
+      req.resume();
+      return empty(res, 405, { Allow: wantMethod });
+    }
+    if (mode !== 'on' || !cfg) {
+      req.resume();
+      return json(res, 200, { state: 'off' });
+    }
+    if (id && sub === '/gone') {
+      req.resume();
+      return reviews.gone(own, id, res, notFound);
+    }
+    if (id && sub === '/file') {
+      const paths = url.searchParams.getAll('path');
+      const r = reviews.file(own, id, paths.length === 1 ? paths[0] : null, res, notFound);
+      if (r) json(res, r.status, r.body);
+      return;
+    }
+    if (id) {
+      const waits = url.searchParams.getAll('wait');
+      if (waits.length > 1 || (waits.length === 1 && waits[0] !== '0')) return json(res, 400, { error: 'bad_request' });
+      return reviews.poll(own, id, waits.length === 0, res, notFound);
+    }
+    readBody(req, res, REVIEW_BODY_MAX).then((buf) => {
+      if (!buf) return;
+      const r = parseReview(buf.toString('utf8'));
+      if (!r.ok) return json(res, 400, { error: r.error, ...(r.path !== undefined ? { path: r.path } : {}) });
+      reviews.submit(own, r.body, res, notFound, () => json(res, 429, { error: 'rate_limited' }));
+    });
+  }
+
   /** A person's POST action on 2.2 data: session cookie, `X-Bridge-Action: <action>`, Origin exactly PUBLIC_URL (missing refused). */
   function personAction(
     req: http.IncomingMessage,
@@ -1273,10 +1404,11 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     action: string,
     max: number,
     run: (raw: string, username: string) => { status: number; body: unknown } | Promise<{ status: number; body: unknown }>,
+    httpMethod = 'POST',
   ): void {
-    if (req.method !== 'POST') {
+    if (req.method !== httpMethod) {
       req.resume();
-      return empty(res, 405, { Allow: 'POST' });
+      return empty(res, 405, { Allow: httpMethod });
     }
     if (!w) {
       req.resume();
@@ -1534,6 +1666,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     streamOwner.clear();
     decisions.close();
     tools.close();
+    reviews.close();
     steering.close();
     await live.close();
     await new Promise<void>((resolve) => {
@@ -1557,7 +1690,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
       // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
       oidc?.start();
-      resolve({ port, close, live, decisions, tools, steering });
+      resolve({ port, close, live, decisions, tools, steering, reviews });
     });
   });
 }

@@ -124,6 +124,65 @@ export interface SteerLogRow {
   prompt_length: number | null;
 }
 
+/** 3.1 (PHASE3.md 3.2): a review. Text is stored (decided); never logged. */
+export interface ReviewRow {
+  seq: number;
+  id: string;
+  thread: string;
+  version: number;
+  host: string;
+  session_id: string | null;
+  label: string;
+  cwd: string;
+  tool_use_id: string | null;
+  agent_id: string | null;
+  agent_type: string | null;
+  title: string;
+  ask: string;
+  state: 'pending' | 'answered' | 'gone';
+  reason: string | null;
+  waiting: number;
+  verdict: 'approved' | 'changes' | 'rejected' | null;
+  note: string | null;
+  created_at: string;
+  answered_at: string | null;
+  answered_by: string | null;
+  delivered_at: string | null;
+  dismissed_at: string | null;
+  dismissed_by: string | null;
+}
+
+export interface ReviewFileRow {
+  review: string;
+  position: number;
+  path: string;
+  label: string | null;
+  sha256: string;
+  bytes: number;
+  eol: 'lf' | 'crlf' | 'mixed';
+  text: string;
+  edited_text: string | null;
+  edited_at: string | null;
+}
+
+/** `start`/`end` are UTF-16 code unit offsets into the submitted text (as a JavaScript string), end exclusive. */
+export interface ReviewCommentRow {
+  id: string;
+  review: string;
+  path: string;
+  start_off: number;
+  end_off: number;
+  line: number;
+  quote: string;
+  text: string;
+  created_at: string;
+  updated_at: string;
+  by: string;
+}
+
+/** Reviews are kept 90 days from `created_at` (PHASE3.md 3.2); a pending one never goes. */
+export const REVIEW_RETAIN_MS = 90 * 24 * 60 * 60 * 1000;
+
 /** Reports and questions are kept 30 days (PHASE2.md 2.2 decisions). */
 export const ASK_REPORT_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -256,6 +315,31 @@ export class Store {
         action TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, prompt_length INTEGER
       );
       CREATE INDEX IF NOT EXISTS steer_log_ts ON steer_log (ts);
+      CREATE TABLE IF NOT EXISTS reviews (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL, version INTEGER NOT NULL,
+        host TEXT NOT NULL, session_id TEXT, label TEXT NOT NULL, cwd TEXT NOT NULL,
+        tool_use_id TEXT, agent_id TEXT, agent_type TEXT,
+        title TEXT NOT NULL, ask TEXT NOT NULL,
+        state TEXT NOT NULL, reason TEXT, waiting INTEGER NOT NULL DEFAULT 0,
+        verdict TEXT, note TEXT, created_at TEXT NOT NULL, answered_at TEXT, answered_by TEXT,
+        delivered_at TEXT, dismissed_at TEXT, dismissed_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS reviews_thread ON reviews (thread, version);
+      CREATE INDEX IF NOT EXISTS reviews_state ON reviews (state);
+      CREATE INDEX IF NOT EXISTS reviews_created ON reviews (created_at);
+      CREATE TABLE IF NOT EXISTS review_files (
+        review TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL, label TEXT,
+        sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, eol TEXT NOT NULL, text TEXT NOT NULL,
+        edited_text TEXT, edited_at TEXT,
+        PRIMARY KEY (review, position)
+      );
+      CREATE TABLE IF NOT EXISTS review_comments (
+        id TEXT PRIMARY KEY, review TEXT NOT NULL, path TEXT NOT NULL,
+        start_off INTEGER NOT NULL, end_off INTEGER NOT NULL, line INTEGER NOT NULL,
+        quote TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, by TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS review_comments_review ON review_comments (review);
     `);
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
@@ -595,6 +679,147 @@ export class Store {
     this.db.prepare('DELETE FROM launches WHERE created_at < ?').run(cutoff);
     this.db.prepare('DELETE FROM steer_log WHERE ts < ?').run(cutoff);
     this.db.prepare('DELETE FROM host_folders WHERE last_seen < ?').run(cutoff);
+  }
+
+  // ---- 3.1: reviews ----
+
+  addReview(r: Omit<ReviewRow, 'seq'>, files: Omit<ReviewFileRow, 'edited_text' | 'edited_at'>[]): void {
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          'INSERT INTO reviews (id, thread, version, host, session_id, label, cwd, tool_use_id, agent_id, agent_type, title, ask, state, reason, waiting, verdict, note, created_at, answered_at, answered_by, delivered_at, dismissed_at, dismissed_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(r.id, r.thread, r.version, r.host, r.session_id, r.label, r.cwd, r.tool_use_id, r.agent_id, r.agent_type, r.title, r.ask, r.state, r.reason, r.waiting, r.verdict, r.note, r.created_at, r.answered_at, r.answered_by, r.delivered_at, r.dismissed_at, r.dismissed_by);
+      const ins = this.db.prepare('INSERT INTO review_files (review, position, path, label, sha256, bytes, eol, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      for (const f of files) ins.run(f.review, f.position, f.path, f.label, f.sha256, f.bytes, f.eol, f.text);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  getReview(id: string): ReviewRow | null {
+    return (this.db.prepare('SELECT * FROM reviews WHERE id = ?').get(id) as unknown as ReviewRow | undefined) ?? null;
+  }
+
+  pendingReviews(): ReviewRow[] {
+    return this.db.prepare("SELECT * FROM reviews WHERE state = 'pending' ORDER BY seq").all() as unknown as ReviewRow[];
+  }
+
+  threadVersions(thread: string): ReviewRow[] {
+    return this.db.prepare('SELECT * FROM reviews WHERE thread = ? ORDER BY version, seq').all(thread) as unknown as ReviewRow[];
+  }
+
+  maxVersion(thread: string): number {
+    const r = this.db.prepare('SELECT MAX(version) AS v FROM reviews WHERE thread = ?').get(thread) as { v: number | bigint | null };
+    return Number(r.v ?? 0);
+  }
+
+  countReviewsSince(host: string, sessionId: string | null, sinceIso: string): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS n FROM reviews WHERE host = ? AND session_id IS ? AND created_at > ?').get(host, sessionId, sinceIso) as { n: number | bigint };
+    return Number(r.n);
+  }
+
+  /** Newest first, not dismissed. */
+  listReviews(o: { limit: number; beforeSeq?: number; pendingOnly: boolean }): ReviewRow[] {
+    const where = ['dismissed_at IS NULL'];
+    const args: Array<string | number> = [];
+    if (o.pendingOnly) where.push("state = 'pending'");
+    if (o.beforeSeq !== undefined) {
+      where.push('seq < ?');
+      args.push(o.beforeSeq);
+    }
+    args.push(o.limit);
+    return this.db.prepare(`SELECT * FROM reviews WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT ?`).all(...args) as unknown as ReviewRow[];
+  }
+
+  /** A host's reviews of one folder that are pending, or answered and not delivered; oldest first. */
+  undeliveredReviews(host: string, cwd: string, limit: number): ReviewRow[] {
+    return this.db
+      .prepare(
+        "SELECT * FROM reviews WHERE host = ? AND cwd = ? AND dismissed_at IS NULL AND (state = 'pending' OR (state = 'answered' AND delivered_at IS NULL)) ORDER BY seq LIMIT ?",
+      )
+      .all(host, cwd, limit) as unknown as ReviewRow[];
+  }
+
+  reviewFiles(review: string): ReviewFileRow[] {
+    return this.db.prepare('SELECT * FROM review_files WHERE review = ? ORDER BY position').all(review) as unknown as ReviewFileRow[];
+  }
+
+  setEditedText(review: string, position: number, text: string | null, at: string | null): void {
+    this.db.prepare('UPDATE review_files SET edited_text = ?, edited_at = ? WHERE review = ? AND position = ?').run(text, at, review, position);
+  }
+
+  reviewComments(review: string): ReviewCommentRow[] {
+    return this.db.prepare('SELECT * FROM review_comments WHERE review = ? ORDER BY start_off, created_at').all(review) as unknown as ReviewCommentRow[];
+  }
+
+  countReviewComments(review: string): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS n FROM review_comments WHERE review = ?').get(review) as { n: number | bigint };
+    return Number(r.n);
+  }
+
+  addReviewComment(c: ReviewCommentRow): void {
+    this.db
+      .prepare('INSERT INTO review_comments (id, review, path, start_off, end_off, line, quote, text, created_at, updated_at, by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(c.id, c.review, c.path, c.start_off, c.end_off, c.line, c.quote, c.text, c.created_at, c.updated_at, c.by);
+  }
+
+  getReviewComment(review: string, id: string): ReviewCommentRow | null {
+    return (this.db.prepare('SELECT * FROM review_comments WHERE review = ? AND id = ?').get(review, id) as unknown as ReviewCommentRow | undefined) ?? null;
+  }
+
+  updateReviewComment(id: string, text: string, at: string): void {
+    this.db.prepare('UPDATE review_comments SET text = ?, updated_at = ? WHERE id = ?').run(text, at, id);
+  }
+
+  deleteReviewComment(id: string): void {
+    this.db.prepare('DELETE FROM review_comments WHERE id = ?').run(id);
+  }
+
+  /** Pending -> answered. False when it was not pending (answered or gone meanwhile). */
+  answerReview(id: string, verdict: string, note: string, by: string, at: string): boolean {
+    return (
+      Number(
+        this.db
+          .prepare("UPDATE reviews SET state = 'answered', verdict = ?, note = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'pending'")
+          .run(verdict, note, by, at, id).changes,
+      ) > 0
+    );
+  }
+
+  endReview(id: string, reason: string): boolean {
+    return Number(this.db.prepare("UPDATE reviews SET state = 'gone', reason = ? WHERE id = ? AND state = 'pending'").run(reason, id).changes) > 0;
+  }
+
+  dismissReview(id: string, by: string, at: string): void {
+    this.db.prepare('UPDATE reviews SET dismissed_at = ?, dismissed_by = ? WHERE id = ? AND dismissed_at IS NULL').run(at, by, id);
+  }
+
+  markReviewDelivered(id: string, at: string): void {
+    this.db.prepare('UPDATE reviews SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL').run(at, id);
+  }
+
+  setReviewWaiting(id: string, waiting: boolean): void {
+    this.db.prepare('UPDATE reviews SET waiting = ? WHERE id = ?').run(waiting ? 1 : 0, id);
+  }
+
+  setReviewAgent(id: string, agentId: string, agentType: string | null): void {
+    this.db.prepare('UPDATE reviews SET agent_id = ?, agent_type = ? WHERE id = ?').run(agentId, agentType, id);
+  }
+
+  /** 90 days from created_at, with files and comments; never a pending review. */
+  pruneReviews(nowMs: number): number {
+    const cutoff = new Date(nowMs - REVIEW_RETAIN_MS).toISOString();
+    const ids = (this.db.prepare("SELECT id FROM reviews WHERE created_at < ? AND state != 'pending'").all(cutoff) as Array<{ id: string }>).map((r) => r.id);
+    for (const id of ids) {
+      this.db.prepare('DELETE FROM review_comments WHERE review = ?').run(id);
+      this.db.prepare('DELETE FROM review_files WHERE review = ?').run(id);
+      this.db.prepare('DELETE FROM reviews WHERE id = ?').run(id);
+    }
+    return ids.length;
   }
 
   /** 30 days (ASK_REPORT_RETAIN_MS). */

@@ -263,7 +263,8 @@ Exists only in sign-in mode (otherwise `{"state":"off"}`), as questions do.
 - `POST /api/reviews/<id>/dismiss` (`X-Bridge-Action: dismiss`): for a
   review nobody will answer (a test, a stale one). A pending review becomes
   `gone` with reason `dismissed`, and a waiting server is told so; its tool
-  result is `Joe dismissed this review without a verdict.` Any review can be
+  result is `Review <id> was closed on the Bridge without a verdict. Ask Joe
+  in the conversation what to do with it.` Any review can be
   dismissed; it then leaves the lists but stays stored until pruned.
 - Host tokens get `403` on all of these.
 
@@ -374,7 +375,10 @@ comments on the text are not part of a submission yet.
 
 ## 5. Delivery for 3.1
 
-One branch, `phase3-1`, three parts built side by side against this text:
+Three parts built side by side against this text, in two pull requests as
+in 2.2: the hub and the screen first (inert until a host's tool server
+submits something), then the tools, which are not merged until proven on
+fyre from their branch.
 
 1. **Hub** (`hub/src`): storage, the endpoints of section 3, sessions,
    counts, events. Tests in `hub/src/review.test.ts` with a fake tool server
@@ -398,3 +402,51 @@ real Claude Code and the Quills & Swoon folder before it is merged:
   dialog;
 - the session is closed while a review waits; Joe gives the verdict; a new
   session in the same folder collects it with `review_result` (no id).
+
+## 6. As built (where 3.1 is more exact than the text above)
+
+Checked together off-host on 18 December 2026: the real hub, the real
+`bridge_mcp.py` over stdio and the built screen in headless Chromium (submit,
+comment by mouse selection, edit, request changes, apply, resubmit with
+`revises`, changes since v1, approve; dismissed while waiting; session closed
+and the verdict collected by a new one; no text in any log; no CSP
+violation).
+
+- **Offsets.** A comment's `start` and `end` are UTF-16 code unit offsets
+  into the submitted text exactly as sent (CRLF included), end exclusive,
+  and may not split a surrogate pair. `line` counts `\n`.
+- **Files.** `position` is 0-based and every file object carries it. A
+  missing `label` is sent as `null`. The screen writes `edited_text` with
+  the file's own line endings.
+- **Answers.** Draft: `{"ok":true,"edited":bool}`. Comment: `201` with
+  `{id,path,start,end,line,quote,text,created_at,updated_at,by}`; delete
+  `{"ok":true}`. Verdict: `{"ok":true,"delivered":bool,"waiting":bool}`:
+  `delivered` says a held poll took the verdict, and the screen's sentence
+  goes by it. After a review is no longer pending: `409
+  {"error":"not_pending","state"}`; a second verdict `409
+  {"error":"already_answered"}`.
+- **Errors (400):** `bad_range`, `bad_text`, `no_such_file`, `too_many`,
+  `too_large`, `not_text`, `bad_verdict`. Too many submissions: `429
+  {"error":"rate_limited"}`, and the tool says the Bridge is not taking more
+  reviews for now.
+- **Lists and reviews** carry `label`, `cwd` and the project fields sessions
+  carry; a whole review adds `reason`, `note`, `answered_by`, `delivered`,
+  `dismissed`. `GET /hooks/review/<id>/file` reports `edited` only after the
+  verdict: before it, his edits are drafts. The SSE `review` event gains
+  `"dismissed":true` on a dismiss.
+- **Tools.** Sizes are binary (512 KiB, 2 MiB; the 3 MiB body is measured as
+  encoded JSON). A path with a backslash in its relative form, a control
+  character or more than 1,000 characters is refused as `outside_folder`.
+  On Windows a different drive, a UNC path and a `\\?\` path are refused
+  the same way, and paths compare without case. His note and comments keep
+  their line breaks. `review_result` with no id returns as many verdicts as
+  fit in 60,000 characters and says to call it again for the rest.
+  `review_file` returns whole lines, never more than 60,000 characters. The
+  server's `instructions` are 1,280 characters.
+- **Screen.** A later version opens on Changes › Since v(n-1). Earlier
+  versions' comments are listed as "On vN" and underlined only on their own
+  version. A comment whose passage his own edit changed stays listed, with a
+  line saying why it is not marked on the page. Removed text in Changes is
+  shown as its source characters. Fonts: Literata is bundled (latin,
+  latin-ext). New packages: `diff`, `@fontsource-variable/literata`.
+

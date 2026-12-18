@@ -3,6 +3,7 @@
 // The UI relies on nothing else.
 import type { DecisionRequest } from './decide';
 import type { Ask, SessionReport } from './reports';
+import type { SessionReview } from './review';
 
 export type Status = 'ready' | 'working' | 'needs_permission' | 'needs_input' | 'done' | 'ended' | 'interrupted';
 
@@ -49,6 +50,8 @@ export interface Session {
   ask?: Ask | null;
   /** Phase 2.2: the session's latest report. */
   report?: SessionReport | null;
+  /** Phase 3.1 (PHASE3.md 3.4): the oldest pending review, for a signed-in person only. */
+  review?: SessionReview | null;
   /** 2.2: the hub says this session waits on you (pending question or unread blocked report). */
   needs_you?: boolean;
   /** 2.3: the host can steer it and the hub holds its pane. */
