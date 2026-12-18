@@ -1301,8 +1301,29 @@ div.erow-go { cursor: default; }
 .ctl-mark { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 1px 7px; border-radius: 6px; font: 500 10.5px var(--font-mono); color: #C7D2FE; background: #1E1A3E; box-shadow: inset 0 0 0 1px #3B3A7A; white-space: nowrap; vertical-align: 1px; }
 .ctl-mark.self { color: #E0E7FF; background: #232B5E; box-shadow: inset 0 0 0 1px #4B5BB0; }
 .ctl-mark .ctl-ic { color: currentColor; }
-.ctl-answered { margin: 0; display: flex; align-items: center; gap: 6px; font: 600 11.5px var(--font-mono); letter-spacing: .04em; color: #C7D2FE; }
-.ctl-answer { margin: 0; padding: 8px 11px; border-radius: 8px; background: #1E1A3E; border: 1px solid #3B3A7A; color: var(--text); font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.row .who, .meta .who { display: flex; align-items: center; gap: 6px; container-type: inline-size; }
+.who-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who .ctl-mark { flex: none; margin-left: 0; }
+/* The mark gives way before the name does: long words, short words, then the glyph alone. */
+.ctl-mark .cm-s { display: none; }
+.ctl-mark.self .cm-s { display: inline; }
+@container (max-width: 330px) { .ctl-mark .cm-l { display: none; } .ctl-mark .cm-s { display: inline; } }
+@container (max-width: 230px) { .ctl-mark .cm-l, .ctl-mark .cm-s, .ctl-mark.self .cm-s { display: none; } .who .ctl-mark { padding: 1px 4px; } }
+.row .who-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .who .ctl-mark { flex: none; }
+.ctl-ans { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ctl-ansline { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; min-height: 26px; padding: 0; border: 0; background: none; cursor: pointer; font: 11.5px var(--font-mono); color: var(--text2); text-align: left; }
+.ctl-ansline .ctl-ic { color: #A5B4FC; }
+.ctl-ansline time { color: var(--muted); }
+.ctl-anstoggle { margin-left: 4px; color: var(--muted); text-decoration: underline; text-decoration-color: #3A4468; text-underline-offset: 3px; }
+.ctl-ansline:hover, .ctl-ansline:hover .ctl-anstoggle { color: var(--text); }
+.ctl-ansbody { display: flex; flex-direction: column; gap: 3px; padding: 8px 11px; border-radius: 8px; background: #1E1A3E; border: 1px solid #3B3A7A; }
+.ctl-anslabel { margin: 4px 0 0; font: 600 10.5px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: #A5B4FC; }
+.ctl-anslabel:first-child { margin-top: 0; }
+.ctl-anstext { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ctl-sentwrap { display: flex; flex-direction: column; gap: 6px; margin: 0 14px 12px 90px; }
+.ctl-sentwrap .ctl-sent { margin: 0; }
+.ctl-opt { margin: 0; font: 600 12.5px var(--font-mono); color: #C7D2FE; overflow-wrap: anywhere; }
 
 .drawer-controller { width: clamp(460px, 36vw, 640px); }
 .ctl-head { gap: 10px; padding-bottom: 12px; }
@@ -1379,7 +1400,7 @@ button.ctl-actbtn:hover { background: #131B3680; }
 
 @media (max-width: 900px) {
   .drawer-controller { width: 100vw; }
-  .ctl-sent { margin-left: 14px; }
+  .ctl-sentwrap { margin-left: 14px; }
   .ctl-actbtn { grid-template-columns: 52px 1fr; }
   .ctl-toggle { grid-column: 2; }
   .ctl-msg { max-width: 94%; }

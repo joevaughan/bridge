@@ -11,6 +11,8 @@ export const ctlDev = { ...DEFAULT };
 export let ctlLog = [];
 
 const LIMITS = { launches: 6, prompts: 30, answers: 30, open_sessions: 4 };
+/** 8,000 less the `[From Joe, on the Bridge] ` prefix, as the hub has it. */
+const CHAT_MAX = 7974;
 
 function seedChat(now) {
   const out = [];
@@ -45,13 +47,13 @@ function seedActivity(now) {
   add(80, { action: 'launch', host: 'pyra', project: 'tintean', cwd: '/home/joe/src/tintean', outcome: 'mode_not_allowed', text: 'Fix the roster sync (asked for acceptEdits).' });
   add(64, { action: 'prompt', host: 'pyra', session_id: 'tintean-lead', label: 'tintean/lead-dev', text: 'Keep the attendance history on a realm transfer; Joe decided that last week.\nWrite it up in the PR.' });
   add(60, { action: 'interrupt', host: 'fyre', session_id: 'lattice-lead', label: 'lattice/lead-dev' });
-  add(42, { action: 'answer', host: 'feng', session_id: 'aether-tester', label: 'aetherui/tester', text: 'Use the 11.0.7 API; Joe said not to support 10.x any more.' });
+  add(42, { action: 'answer', host: 'feng', session_id: 'aether-tester', label: 'aetherui/tester', target: 'ask-ctl-1', option: 0, option_label: '11.0.7 only', text: 'Joe said not to support 10.x any more.' });
   add(40, { action: 'prompt', host: 'fyre', session_id: CTL_SID, outcome: 'self', text: 'Summarise.' });
   add(33, { action: 'answer', host: 'pyra', session_id: 'tintean-lead', label: 'tintean/lead-dev', outcome: 'not_pending', text: 'Keep it.' });
   add(30, { action: 'pause', host: '' });
   add(29, { action: 'prompt', host: 'pyra', session_id: 'songs-arranger', label: 'songs/arranger', outcome: 'paused', text: 'Try it in G as well.' });
   add(25, { action: 'resume', host: '' });
-  add(12, { action: 'launch', host: 'feng', project: 'aetherui', cwd: '/Users/joe/src/aetherui', outcome: 'limit', limit: 'launches_per_hour', text: 'Start a second tester for the options panel.' });
+  add(12, { action: 'launch', host: 'feng', project: 'aetherui', cwd: '/Users/joe/src/aetherui', outcome: 'limit', limit: 'launches', text: 'Start a second tester for the options panel.' });
   return { list: out, next: id };
 }
 
@@ -99,10 +101,12 @@ function info() {
     seen_s: away ? null : Math.round((Date.now() - c.seenAt) / 1000),
     limits: LIMITS,
     used: c.used,
+    chat_max: CHAT_MAX,
   };
 }
 
-const pub = (m) => ({ id: m.id, from: m.from, text: m.text, at: m.at, state: m.state, ...(m.code ? { code: m.code } : {}) });
+// As the hub: only Joe's messages carry a state (and a code when failed).
+const pub = (m) => ({ id: m.id, from: m.from, text: m.text, at: m.at, ...(m.from === 'joe' ? { state: m.state, ...(m.code ? { code: m.code } : {}) } : {}) });
 
 function page(list, before, n = 50) {
   const sorted = [...list].sort((a, b) => Number(b.id) - Number(a.id));
@@ -141,14 +145,13 @@ export function ctlApi(method, p, body, action, emit) {
   if (p === '/api/controller/chat' && method === 'POST') {
     if (action !== 'chat') return log(403), [403, { error: 'missing X-Bridge-Action' }];
     const text = body && typeof body.text === 'string' ? body.text : '';
-    if (text.length < 1 || text.length > 8000) return log(400), [400, { error: 'bad_text' }];
+    if (text.trim().length < 1 || text.length > CHAT_MAX) return log(400), [400, { error: 'bad_text' }];
     const i = info();
     if (!i.session) return log(409), [409, { error: 'no_session' }];
     if (!i.session.steer) return log(409), [409, { error: 'not_steerable' }];
     if (c.chat.some((m) => m.from === 'joe' && (m.state === 'sent' || m.state === 'delivered'))) return log(409), [409, { error: 'busy' }];
     const m = { id: String(++c.chatNext), from: 'joe', text, at: new Date().toISOString(), state: 'sent' };
     c.chat.push(m);
-    c.act.push({ id: String(++c.actNext), at: m.at, action: 'chat_in', host: c.session.host, session_id: CTL_SID, outcome: 'ok', text: '' });
     log(201);
     // Delivery, then the reply, as the hub pairs them with the session's events.
     c.timer = setTimeout(() => {
@@ -164,7 +167,8 @@ export function ctlApi(method, p, body, action, emit) {
       Object.assign(c.session, { status: 'working', status_since: new Date().toISOString(), last_prompt: '[From Joe, on the Bridge] ' + text.slice(0, 120) });
       c.seenAt = Date.now();
       emit('chat');
-      emit('controller');
+      // As the hub: a status change sends a state event, not `controller`.
+      emit('state');
       c.timer = setTimeout(() => {
         if (ctlDev.deliver === 'unanswered') {
           m.state = 'unanswered';
@@ -175,7 +179,7 @@ export function ctlApi(method, p, body, action, emit) {
         Object.assign(c.session, { status: 'ready', status_since: new Date().toISOString() });
         c.timer = null;
         emit('chat');
-        emit('controller');
+        emit('state');
       }, ctlDev.delayMs);
     }, 500);
     return [201, { message: pub(m) }];
@@ -214,8 +218,18 @@ export function ctlDump() {
   return { log: ctlLog, chat: c.chat, paused: c.paused, activity: c.act.length };
 }
 
-/** Timeline items of the controller's acts, for the rich world (minutes ago, session id, kind). */
+/** Timeline items of the controller's acts, for the rich world (minutes ago, session id, kind, from, to, summary). */
 export const CTL_TIMELINE = [
-  [7, 'tintean-lead', 'working', 'needs_input', 'working', 'Keep the attendance history on a realm transfer', 'prompt'],
-  [5, 'lattice-test', 'finished', 'working', 'interrupted', '', 'interrupt'],
+  [7, 'tintean-lead', 'working', 'needs_input', 'working', 'Keep the attendance history on a realm transfer'],
+  // An interrupt arrives as an ordinary item whose status is `interrupted`.
+  [5, 'lattice-test', 'finished', 'working', 'interrupted', ''],
 ];
+
+/** `answered_by_controller` on the asking sessions (persons only). */
+export function ctlAnswers(now) {
+  const ago = (m) => new Date(now - m * MIN).toISOString();
+  return new Map([
+    ['aether-tester', { id: 'ask-ctl-1', question: 'Target the 11.0.7 API only, or keep 10.x working too?', answer: { text: 'Joe said not to support 10.x any more.', option: 0, option_label: '11.0.7 only' }, at: ago(42) }],
+    ['lattice-test', { id: 'ask-ctl-2', question: 'Should the regression tests cover the pooled frames under combat log replay as well?\nIt doubles the run time.', answer: { text: 'Yes, but mark them slow so they run nightly.', option: null, option_label: '' }, at: ago(4) }],
+  ]);
+}

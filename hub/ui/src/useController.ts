@@ -14,7 +14,7 @@ import {
   parseActivityPage,
   parseChatPage,
   parseController,
-  parseMessage,
+  parsePosted,
   refusalCode,
   failureWords,
   PAGE,
@@ -166,7 +166,7 @@ export function useController(person: boolean, controllerSeq: number, chatSeq: n
     const id = 'local:' + ++localSeq;
     dispatch({ t: 'local', id, text, at: new Date().toISOString() });
     const r = await bridgePost('/api/controller/chat', 'chat', { text });
-    const m = r.status >= 200 && r.status < 300 ? parseMessage(r.json) : null;
+    const m = r.status >= 200 && r.status < 300 ? parsePosted(r.json) : null;
     if (m) {
       dispatch({ t: 'acked', id, message: m });
       return '';

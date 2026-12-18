@@ -1,5 +1,5 @@
 // Right column: Needs you (large cards), Your turn (compact cards), Working (rows).
-import { CtlMark } from './Controller';
+import { CtlAnswered, CtlMark } from './Controller';
 import type { Session } from './types';
 import { projectColour } from './colour';
 import { attachCommand, cardDomId, elapsedSince, headline, rowWhat, who } from './model';
@@ -145,9 +145,9 @@ function Meta({ s, pill, pillClass, extra }: { s: Session; pill: string; pillCla
     <div class="meta">
       <Dot s={s} />
       <span class="who" title={s.workspace_name ? `${text} (${s.workspace_name})` : text}>
-        {text}
+        <span class="who-name">{text}</span>
+        <CtlMark s={s} />
       </span>
-      <CtlMark s={s} />
       {extra}
       <span class={'pill ' + pillClass}>{pill}</span>
     </div>
@@ -171,9 +171,7 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
         : 'Asked you a question'
       : `Permission: ${req.tool}`
     : ask
-      ? ask.by === 'controller'
-        ? 'Question answered by the controller'
-        : 'Asked you a question'
+      ? 'Asked you a question'
       : s.review
         ? 'For review'
         : blockedReport
@@ -218,6 +216,7 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
       )}
       {ask && <AskPanel key={ask.id} ask={ask} host={s.host} gone={asked.gone} withRequest={!!req} />}
       <Undelivereds s={s} c={c} />
+      {s.answered_by_controller && <CtlAnswered a={s.answered_by_controller} now={c.now} />}
       {options.length > 0 && (
         <div class="options">
           <p class="options-note">Answer in the terminal</p>
@@ -264,6 +263,7 @@ export function TurnCard({ s, ...c }: { s: Session } & Common) {
       />
       {s.report && <ReportLine r={s.report} onOpen={(id, el) => c.onReport(id, s, el)} />}
       <Undelivereds s={s} c={c} />
+      {s.answered_by_controller && <CtlAnswered a={s.answered_by_controller} now={c.now} />}
       <div class="turn-body">
         <p class="detail turn-detail">{s.status === 'interrupted' ? 'Interrupted from the Bridge.' + (s.last_prompt ? ` It was on: ${s.last_prompt}` : '') : s.detail || s.last_prompt || 'Finished.'}</p>
         {!foot && <DismissButton id={s.id} who={who(s)} host={s.host} />}
@@ -290,7 +290,7 @@ export function WorkRow({ s, ...c }: { s: Session } & Common) {
     <li class={'row ' + label + (c.hoverId === s.id ? ' linked' : '')} {...linkProps(s, c)}>
       <Dot s={s} />
       <span class="who" title={who(s)}>
-        {who(s)}
+        <span class="who-name">{who(s)}</span>
         <CtlMark s={s} />
       </span>
       <span class="what" title={what}>
@@ -335,6 +335,11 @@ export function WorkRow({ s, ...c }: { s: Session } & Common) {
           <div class="foot steer">
             <SteerFoot s={s} c={c} />
           </div>
+        </div>
+      )}
+      {s.answered_by_controller && (
+        <div class="row-undl">
+          <CtlAnswered a={s.answered_by_controller} now={c.now} />
         </div>
       )}
       {c.undelivered.get(s.id)?.length ? (

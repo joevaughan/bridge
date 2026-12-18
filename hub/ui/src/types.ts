@@ -4,6 +4,7 @@
 import type { DecisionRequest } from './decide';
 import type { Ask, SessionReport } from './reports';
 import type { SessionReview } from './review';
+import type { CtlAnswer } from './controller';
 
 export type Status = 'ready' | 'working' | 'needs_permission' | 'needs_input' | 'done' | 'ended' | 'interrupted';
 
@@ -60,6 +61,8 @@ export interface Session {
   controller?: boolean;
   /** 4.1: the controller started this session. */
   started_by?: 'controller' | null;
+  /** 4.1: the latest question of this session the controller answered (last 24 h), persons only. */
+  answered_by_controller?: CtlAnswer | null;
 }
 
 /** 2.3: what a host lets the Bridge do (PHASE2.md 16). */

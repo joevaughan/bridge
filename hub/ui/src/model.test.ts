@@ -162,7 +162,7 @@ describe('a pending request is waiting on you (2.1)', () => {
 
 describe('questions and blocked reports wait on you (2.2)', () => {
   it('a question or an unread blocked report puts the session in Needs you; a read one does not', () => {
-    const ask = { id: 'q', question: 'Which?', context: '', options: [], agent: null, since: '', host: 'pyra', session_id: 'a', label: '', cwd: '', by: '', answer: null };
+    const ask = { id: 'q', question: 'Which?', context: '', options: [], agent: null, since: '', host: 'pyra', session_id: 'a', label: '', cwd: '' };
     const blocked = { id: 'r', kind: 'blocked' as const, title: 'x', at: '', unread: true };
     const l = lanes([
       S({ id: 'a', status: 'working', ask }),

@@ -93,7 +93,7 @@ import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
 import { decideScenario } from './decide-fixtures.mjs';
 import { session as makeSession } from './fixtures.mjs';
-import { bindCtlSession, ctlApi, ctlDevSet, ctlDump, ctlMarks, CTL_SID, CTL_TIMELINE } from './controller-mock.mjs';
+import { bindCtlSession, ctlAnswers, ctlApi, ctlDevSet, ctlDump, ctlMarks, CTL_SID, CTL_TIMELINE } from './controller-mock.mjs';
 import { audioDev, audioReviewsFor, resetAudioDev, serveAudio } from './review-audio.mjs';
 import { pendingCount, resetReviewDev, reviewApi, reviewDev, reviewLog, reviewsFor, sessionReview } from './review-mock.mjs';
 import { capsFor, dirs, folders, launch, launches, launchLog, publicLaunch, resetSteer, STEER_HOSTS, steerDev, steerLog, steerOp, trust } from './steer-mock.mjs';
@@ -143,23 +143,24 @@ function world(name) {
     }
     const undelivered = rich ? undeliveredFor(now) : [];
     // 4.1: the controller's own session on fyre, a session it started, its prompt and interrupt on
-    // the timeline, and a question it answered (still shown while the asking session collects it).
+    // the timeline, and the questions it answered (`answered_by_controller` on the asking sessions).
     if (rich) {
       const cs = makeSession(registry, now, { id: CTL_SID, host: 'fyre', label: 'agent', project: 'agent', cwd: 'C:\\Users\\joe\\agent', status: 'ready', since: 2, detail: 'Waiting for Joe' });
       sessions.push(cs);
       bindCtlSession(cs);
-      const lt = sessions.find((x) => x.id === 'lattice-test');
-      if (lt) lt.started_by = 'controller';
-      let tid = 9000;
-      for (const [min, sid, kind, from, to, summary, action] of CTL_TIMELINE) {
-        const x = sessions.find((y) => y.id === sid);
-        if (x) timeline.push({ ...itemFor(++tid, new Date(now - min * 60_000).toISOString(), kind, from, to, summary, x), by: 'controller', action });
+      for (const id of ['lattice-test', 'lattice-lead']) {
+        const x = sessions.find((y) => y.id === id);
+        if (x) x.started_by = 'controller';
       }
-      asks.set('aether-tester', {
-        id: 'ask-ctl-1', question: 'Target the 11.0.7 API only, or keep 10.x working too?', context: '', options: [{ label: '11.0.7 only', description: '' }, { label: 'Keep 10.x', description: '' }],
-        agent: null, since: new Date(now - 3 * 60_000).toISOString(), host: 'feng', session_id: 'aether-tester', label: 'aetherui/tester', cwd: '/Users/joe/src/aetherui',
-        by: 'controller', answer: { text: 'Joe said not to support 10.x any more.', option: 0 },
-      });
+      let tid = 9000;
+      for (const [min, sid, kind, from, to, summary] of CTL_TIMELINE) {
+        const x = sessions.find((y) => y.id === sid);
+        if (x) timeline.push({ ...itemFor(++tid, new Date(now - min * 60_000).toISOString(), kind, from, to, summary, x), by: 'controller' });
+      }
+      for (const [sid, a] of ctlAnswers(now)) {
+        const x = sessions.find((y) => y.id === sid);
+        if (x) x.answered_by_controller = a;
+      }
     }
     // 3.1: the editor on fyre waits on v2 of a chapter; another review has no session ("rich" and "review").
     let reviews = [];
@@ -195,7 +196,7 @@ function withCaps(h, mode) {
 // 2.1: `request` only for a signed-in person, never for a host token or with sign-in off.
 const sessionsOut = (w, mode) =>
   mode !== 'signedin'
-    ? w.sessions
+    ? w.sessions.map(({ answered_by_controller, ...s }) => s)
     : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), ...sessionReview(w.reviews, s.id), ...ctlMarks(s), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
 /** The hub's text-free flag: a pending question, or an unread blocked report no new prompt has cleared. */
 function needsYou(w, s) {
@@ -730,6 +731,10 @@ const server = createServer(async (req, res) => {
 /** 4.1: `controller` (with a fresh state, the session's status may have moved) or `chat` to every signed-in stream. */
 function ctlEmit(event) {
   for (const w of worlds.values()) {
+    if (event === 'state') {
+      sendState(w);
+      continue;
+    }
     for (const c of w.clients) if (c.bridgeMode === 'signedin') c.write(`event: ${event}\ndata: ${event === 'chat' ? '{"id":"x"}' : '{}'}\n\n`);
     if (event === 'controller') sendState(w);
   }

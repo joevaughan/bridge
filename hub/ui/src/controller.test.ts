@@ -5,7 +5,13 @@ import {
   awaiting,
   CHAT_EMPTY,
   chatStep,
+  chatMax,
   chipState,
+  controllerStatus,
+  ctlAnswerWords,
+  optionLine,
+  parseCtlAnswer,
+  parsePosted,
   composerProblem,
   controllerPhrase,
   countWords,
@@ -31,7 +37,8 @@ import {
   type ChatState,
 } from './controller';
 import { ribbonItems, ribbonPhrase } from './model';
-import { answerWords, parseAsk, undeliveredLine } from './reports';
+import { undeliveredLine } from './reports';
+import { drawerAction } from './drawerkeys';
 import type { TimelineItem } from './types';
 
 const on = (o: Record<string, unknown> = {}) =>
@@ -43,9 +50,23 @@ describe('GET /api/controller and the chip', () => {
     expect(parseController(null)).toEqual({ state: 'off' });
     expect(chipState(parseController({ state: 'off' }))).toBe('hidden');
   });
-  it('reads the state, with either name for a limit', () => {
-    const c = parseController({ state: 'on', paused: true, session: null, seen_s: null, limits: { launches_per_hour: 6, prompts_per_hour: 30 }, used: { launches: 1 } });
-    expect(c).toMatchObject({ state: 'on', paused: true, session: null, seen_s: null, limits: { launches: 6, prompts: 30, answers: null, open_sessions: null }, used: { launches: 1 } });
+  it('reads the state', () => {
+    const c = parseController({ state: 'on', paused: true, session: null, seen_s: null, limits: { launches: 6, prompts: 30 }, used: { launches: 1 }, chat_max: 7974 });
+    expect(c).toMatchObject({ state: 'on', paused: true, session: null, seen_s: null, limits: { launches: 6, prompts: 30, answers: null, open_sessions: null }, used: { launches: 1 }, chat_max: 7974 });
+    // One name per field: the environment's names are not read.
+    expect(parseController({ state: 'on', limits: { launches_per_hour: 6 } })).toMatchObject({ limits: { launches: null } });
+  });
+  it('chat_max, else 7,900', () => {
+    expect(chatMax(on({ chat_max: 7974 }))).toBe(7974);
+    expect(chatMax(on())).toBe(7900);
+    expect(chatMax(on({ chat_max: 'x' }))).toBe(7900);
+  });
+  it("the controller session's status comes from the page's session list", () => {
+    const c = on({ session: { id: 's', host: 'fyre', status: 'ready', steer: true } });
+    expect(controllerStatus(c, [{ id: 's', status: 'working' }])).toBe('working');
+    expect(controllerStatus(c, [{ id: 'x', status: 'working', controller: true }])).toBe('working');
+    expect(controllerStatus(c, [])).toBe('ready');
+    expect(controllerStatus({ state: 'off' }, [{ id: 's', status: 'working' }])).toBe('');
   });
   it('ready, away, paused', () => {
     expect(chipState(on())).toBe('ready');
@@ -89,17 +110,19 @@ describe('chat state in words', () => {
   });
   it('refusal codes from status and body', () => {
     expect(refusalCode(409, { error: 'busy' })).toBe('busy');
-    expect(refusalCode(409, { error: { code: 'no_session' } })).toBe('no_session');
+    expect(refusalCode(409, { error: { code: 'no_session' } })).toBe('http_409');
     expect(refusalCode(0, null)).toBe('unreachable');
     expect(refusalCode(401, null)).toBe('signed_out');
     expect(refusalCode(500, {})).toBe('http_500');
   });
   it('the composer: limit, count near it, keys', () => {
     expect(composerProblem('  ')).toBe('empty');
-    expect(composerProblem('x'.repeat(8000))).toBe('');
-    expect(composerProblem('x'.repeat(8003))).toBe('Too long by 3 characters.');
-    expect(countWords(6999)).toBe('');
-    expect(countWords(7412)).toBe('7,412 of 8,000');
+    expect(composerProblem('x'.repeat(7974), 7974)).toBe('');
+    expect(composerProblem('x'.repeat(7977), 7974)).toBe('Too long by 3 characters (at most 7,974).');
+    expect(composerProblem('x'.repeat(7901))).toBe('Too long by 1 characters (at most 7,900).');
+    expect(countWords(6973, 7974)).toBe('');
+    expect(countWords(7412, 7974)).toBe('7,412 of 7,974');
+    expect(failureWords('bad_text', 'fyre', 7974)).toBe('a message must be 1 to 7,974 characters.');
     expect(isSend({ key: 'Enter' })).toBe(true);
     expect(isSend({ key: 'Enter', shiftKey: true })).toBe(false);
     expect(isSend({ key: 'Enter', isComposing: true })).toBe(false);
@@ -108,14 +131,17 @@ describe('chat state in words', () => {
 });
 
 describe('chat messages and the list', () => {
-  it('reads messages, bare or wrapped, and pages', () => {
-    expect(parseMessage({ message: { id: 7, from: 'joe', text: 'x', at: 'T', state: 'sent' } })).toMatchObject({ id: '7', from: 'joe', state: 'sent', local: false });
-    expect(parseMessage({ id: 'a', from: 'controller', text: 'y', at: 'T' })).toMatchObject({ from: 'controller', state: 'answered' });
+  it('reads messages as the hub sends them', () => {
+    expect(parsePosted({ message: { id: 7, from: 'joe', text: 'x', at: 'T', state: 'sent' } })).toMatchObject({ id: '7', from: 'joe', state: 'sent', local: false });
+    expect(parsePosted({ id: 7, from: 'joe', text: 'x' })).toBeNull();
+    // A reply carries no state.
+    expect(parseMessage({ id: 'a', from: 'controller', text: 'y', at: 'T', reply_to: 'b' })).toMatchObject({ from: 'controller', state: 'answered' });
     expect(parseMessage({ id: 'a', from: 'joe', text: 'y', state: 'failed', code: 'not_delivered' })).toMatchObject({ state: 'failed', code: 'not_delivered' });
-    expect(parseMessage({ id: 'a', from: 'joe', text: 'y', state: 'failed', error: 'host_offline' })?.code).toBe('host_offline');
+    expect(parseMessage({ id: 'a', from: 'joe', text: 'y', state: 'failed', error: 'host_offline' })?.code).toBe('');
+    expect(parseMessage({ id: 'a', text: 'y' })).toBeNull();
     expect(parseMessage({ id: 'a' })).toBeNull();
-    expect(parseChatPage({ messages: [{ id: '2', text: 'b' }, { id: '1', text: 'a' }, { nope: 1 }] }).map((m) => m.id)).toEqual(['2', '1']);
-    expect(parseChatPage({ items: [{ id: '1', text: 'a' }] })).toHaveLength(1);
+    expect(parseChatPage({ messages: [{ id: '2', from: 'joe', text: 'b' }, { id: '1', from: 'controller', text: 'a' }, { nope: 1 }] }).map((m) => m.id)).toEqual(['2', '1']);
+    expect(parseChatPage({ items: [{ id: '1', from: 'joe', text: 'a' }] })).toHaveLength(0);
   });
 
   const t = (s: number) => new Date(Date.UTC(2026, 11, 18, 10, 0, s)).toISOString();
@@ -206,16 +232,24 @@ describe('keeping the chat where he left it', () => {
 
 describe('activity', () => {
   const A = (o: Record<string, unknown>) => parseActivityItem({ id: '1', at: '2026-12-18T10:00:00Z', outcome: 'ok', ...o })!;
-  it('reads items and pages', () => {
-    expect(A({ action: 'prompt', session: 's1', target: 'x' })).toMatchObject({ session_id: 's1', target: 'x', outcome: 'ok' });
-    expect(A({ action: 'launch', outcome: 'limit:launches_per_hour' })).toMatchObject({ outcome: 'limit', limit: 'launches_per_hour' });
+  it('reads items as the hub sends them', () => {
+    expect(A({ id: 7, action: 'answer', session_id: 's1', target: 'q1', option: 1, option_label: 'Keep both', by: 'controller' })).toMatchObject({ id: '7', session_id: 's1', target: 'q1', outcome: 'ok', option: 1, option_label: 'Keep both' });
+    expect(A({ action: 'launch', outcome: 'limit', limit: 'launches' })).toMatchObject({ outcome: 'limit', limit: 'launches' });
+    expect(A({ action: 'prompt', session: 's1' }).session_id).toBe('');
     expect(parseActivityItem({ id: '1' })).toBeNull();
     expect(parseActivityPage({ items: [{ id: '1', action: 'pause' }, { id: '' }] })).toHaveLength(1);
-    expect(parseActivityPage({ activity: [{ id: '1', action: 'pause' }] })).toHaveLength(1);
+    expect(parseActivityPage({ activity: [{ id: '1', action: 'pause' }] })).toHaveLength(0);
+  });
+  it('the option an answer chose', () => {
+    expect(optionLine({ option: 0, option_label: '11.0.7 only' })).toBe('Option 1: 11.0.7 only');
+    expect(optionLine({ option: 2, option_label: '' })).toBe('Option 3');
+    expect(optionLine({ option: null, option_label: '' })).toBe('');
   });
   it('sentences from action, host and session', () => {
     expect(activitySentence(A({ action: 'launch', project: 'tintean', host: 'pyra' }))).toBe('Started a session in tintean on pyra');
     expect(activitySentence(A({ action: 'launch', cwd: '/home/joe/src/tintean', host: 'pyra' }))).toBe('Started a session in tintean on pyra');
+    expect(activitySentence(A({ action: 'launch', cwd: 'E:\\src\\veoj\\lattice', host: 'fyre' }))).toBe('Started a session in lattice on fyre');
+    expect(activitySentence(A({ action: 'launch', host: 'pyra' }))).toBe('Started a session on pyra');
     expect(activitySentence(A({ action: 'prompt', label: 'tintean/dev', host: 'pyra' }))).toBe('Sent a prompt to tintean/dev on pyra');
     expect(activitySentence(A({ action: 'prompt', session_id: 's1' }), { label: 'tintean/dev', project: 'tintean', role: 'dev', host: 'pyra' })).toBe('Sent a prompt to tintean/dev on pyra');
     expect(activitySentence(A({ action: 'interrupt', project: 'tintean', role: 'dev', host: 'pyra' }))).toBe('Interrupted tintean/dev on pyra');
@@ -226,8 +260,11 @@ describe('activity', () => {
   it('refusals in words', () => {
     expect(outcomeWords({ outcome: 'ok', limit: '' })).toBe('');
     expect(outcomeWords({ outcome: 'paused', limit: '' })).toBe('Refused: you had paused it.');
-    expect(outcomeWords({ outcome: 'limit', limit: 'launches_per_hour' })).toBe('Refused: over the limit of launches per hour.');
-    expect(outcomeWords({ outcome: 'limit', limit: 'open_sessions' })).toBe('Refused: over the limit of open sessions it started.');
+    const lims = { launches: 6, prompts: 30, answers: 30, open_sessions: 4 };
+    expect(outcomeWords({ outcome: 'limit', limit: 'launches' }, lims)).toBe('Refused: over the limit of launches this hour (6).');
+    expect(outcomeWords({ outcome: 'limit', limit: 'prompts' }, lims)).toBe('Refused: over the limit of prompts this hour (30).');
+    expect(outcomeWords({ outcome: 'limit', limit: 'open_sessions' }, lims)).toBe('Refused: over the limit of open sessions it started (4).');
+    expect(outcomeWords({ outcome: 'limit', limit: 'answers' })).toBe('Refused: over the limit of answers this hour.');
     expect(outcomeWords({ outcome: 'not_allowed', limit: '' })).toBe('Refused: not allowed.');
     expect(outcomeWords({ outcome: 'mode_not_allowed', limit: '' })).toMatch(/permission mode/);
     expect(outcomeWords({ outcome: 'self', limit: '' })).toBe('Refused: it cannot prompt or interrupt its own session.');
@@ -269,13 +306,21 @@ describe('marks elsewhere', () => {
     expect(ribbonItems([it0], Date.now())).toHaveLength(0);
     expect(ribbonItems([{ ...it0, by: 'controller' }], Date.now())).toHaveLength(1);
   });
-  it('a question it answered', () => {
-    const a = parseAsk({ id: 'q', question: 'Which?', options: [{ label: 'A' }, { label: 'B' }], by: 'controller', answer: { text: 'B, as Joe said', option: 1 } })!;
-    expect(a.by).toBe('controller');
-    expect(answerWords(a)).toBe('B · B, as Joe said');
-    expect(answerWords({ ...a, answer: { text: 'free', option: null } })).toBe('free');
-    expect(parseAsk({ id: 'q', question: 'Which?', answered_by: 'controller', answer: 'x' })).toMatchObject({ by: 'controller', answer: { text: 'x', option: null } });
-    expect(parseAsk({ id: 'q', question: 'Which?' })).toMatchObject({ by: '', answer: null });
+  it('an interrupt arrives as an ordinary item with status interrupted', () => {
+    expect(ribbonPhrase({ ...it0, by: 'controller', kind: 'working', to_status: 'interrupted' })).toBe('Controller: interrupted');
+  });
+  it('a question it answered, on the asking session', () => {
+    const a = parseCtlAnswer({ id: 'q1', question: 'Which API?', answer: { text: 'Joe said not 10.x.', option: 0, option_label: '11.0.7 only' }, at: 'T' })!;
+    expect(a).toEqual({ id: 'q1', question: 'Which API?', answer: { text: 'Joe said not 10.x.', option: 0, option_label: '11.0.7 only' }, at: 'T' });
+    expect(ctlAnswerWords(a)).toBe('11.0.7 only · Joe said not 10.x.');
+    expect(ctlAnswerWords({ ...a, answer: { text: 'free', option: null, option_label: '' } })).toBe('free');
+    expect(ctlAnswerWords({ ...a, answer: { text: '', option: 1, option_label: '' } })).toBe('Option 2');
+    expect(parseCtlAnswer(null)).toBeNull();
+    expect(parseCtlAnswer({ id: 'q', question: 'x' })).toBeNull();
     expect(undeliveredLine({ question: 'Q', reason: 'session_ended', answered_by: 'controller' })).toBe('The controller\'s answer to “Q” was not delivered: the session ended.');
+  });
+  it('Escape closes the panel, but not while an IME is composing', () => {
+    expect(drawerAction({ key: 'Escape' }, 'controller', false)).toBe('close');
+    expect(drawerAction({ key: 'Escape', isComposing: true }, 'controller', false)).toBeNull();
   });
 });

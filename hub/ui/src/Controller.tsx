@@ -26,7 +26,12 @@ import {
   shownActivity,
   stateWords,
   unreachable,
-  CHAT_MAX,
+  chatMax,
+  controllerStatus,
+  ctlAnswerWords,
+  optionLine,
+  type CtlAnswer,
+  type Limits,
   type ActivityItem,
   type ChatMessage,
   type Known,
@@ -46,22 +51,70 @@ export function CtlGlyph({ size = 12 }: { size?: number }) {
   );
 }
 
-/** On a card or row: the controller's own session, or one it started. */
+/**
+ * On a card or row, beside the name: the controller's own session, or one it started. It never
+ * pushes the name out: as the name's column narrows the words shorten ("started by the
+ * controller", "by controller"), then only the glyph stays (CSS container queries on `.who`).
+ * The full words are always its title and accessible name.
+ */
 export function CtlMark({ s }: { s: Session }) {
   if (s.controller)
     return (
-      <span class="ctl-mark self" data-ctl-mark="self" title="The controller's own session">
+      <span class="ctl-mark self" data-ctl-mark="self" title="The controller's own session" aria-label="The controller's own session">
         <CtlGlyph size={11} />
-        Controller
+        <span class="cm-s" aria-hidden="true">Controller</span>
       </span>
     );
   if (s.started_by === 'controller')
     return (
-      <span class="ctl-mark" data-ctl-mark="started" title="The controller started this session">
-        started by the controller
+      <span class="ctl-mark" data-ctl-mark="started" title="started by the controller" aria-label="started by the controller">
+        <CtlGlyph size={10} />
+        <span class="cm-l" aria-hidden="true">started by the controller</span>
+        <span class="cm-s" aria-hidden="true">by controller</span>
       </span>
     );
   return null;
+}
+
+/** A question of this session the controller answered: one quiet line that opens to the question and the answer. */
+export function CtlAnswered({ a, now }: { a: CtlAnswer; now: number }) {
+  const [open, setOpen] = useState(false);
+  const t = Date.parse(a.at);
+  return (
+    <div class="ctl-ans" data-ctl-answered={a.id} onClick={(e) => e.stopPropagation()}>
+      <button type="button" class="ctl-ansline" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <CtlGlyph size={11} />
+        <span>Controller answered a question</span>
+        {Number.isFinite(t) && (
+          <time dateTime={a.at} title={new Date(t).toLocaleString()}>
+            {' · '}
+            {agoWords(now - t)}
+          </time>
+        )}
+        <span class="ctl-anstoggle">{open ? 'hide' : 'show'}</span>
+      </button>
+      {open && (
+        <div class="ctl-ansbody">
+          <p class="ctl-anslabel">Question</p>
+          <p class="ctl-anstext">
+            <Exact text={a.question} />
+          </p>
+          <p class="ctl-anslabel">Its answer</p>
+          <p class="ctl-anstext">
+            <Exact text={ctlAnswerWords(a) || '(no words)'} />
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function agoWords(ms: number): string {
+  const m = Math.max(0, Math.round(ms / 60000));
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  return `${h} h ago`;
 }
 
 // ---- the chip ------------------------------------------------------------------------------------
@@ -164,14 +217,14 @@ export function ControllerPanel({ c, sessions, now, onClose }: { c: ControllerSt
           </button>
         </div>
       </header>
-      {tab === 'chat' ? <Chat c={c} /> : <Activity c={c} sessions={sessions} now={now} />}
+      {tab === 'chat' ? <Chat c={c} sessions={sessions} /> : <Activity c={c} sessions={sessions} now={now} />}
     </DrawerShell>
   );
 }
 
 // ---- chat ----------------------------------------------------------------------------------------------
 
-function Chat({ c }: { c: ControllerState }) {
+function Chat({ c, sessions }: { c: ControllerState; sessions: Session[] }) {
   const list = c.chat.list;
   const box = useRef<HTMLDivElement>(null);
   const before = useRef({ top: 0, height: 0, bottom: true, firstId: '', lastId: '', n: 0 });
@@ -182,7 +235,8 @@ function Chat({ c }: { c: ControllerState }) {
   const blocked = unreachable(c.info);
   const last = lastFromJoe(list);
   const waiting = awaiting(list);
-  const working = c.info.state === 'on' && c.info.session?.status === 'working';
+  // From the page's own session list: a status change sends a state event, not a `controller` one.
+  const working = controllerStatus(c.info, sessions) === 'working';
   const host = c.info.state === 'on' ? c.info.session?.host || 'fyre' : 'fyre';
 
   // Keep the view: at the bottom when he was there (or sent it himself); in place when older
@@ -320,8 +374,9 @@ function Composer({ c, busy, onSent }: { c: ControllerState; busy: boolean; onSe
   const ref = useRef<HTMLTextAreaElement>(null);
   const [err, setErr] = useState('');
   const text = c.draft;
-  const problem = composerProblem(text);
-  const count = countWords(text.length);
+  const max = chatMax(c.info);
+  const problem = composerProblem(text, max);
+  const count = countWords(text.length, max);
   const fit = () => {
     const t = ref.current;
     if (!t) return;
@@ -368,7 +423,7 @@ function Composer({ c, busy, onSent }: { c: ControllerState; busy: boolean; onSe
           {busy ? 'One message at a time: wait for the reply, or Stop it.' : 'Enter sends · Shift+Enter for a new line'}
         </span>
         {count && (
-          <span class={'ctl-count' + (text.length > CHAT_MAX ? ' bad' : '')} data-ctl-count="">
+          <span class={'ctl-count' + (text.length > max ? ' bad' : '')} data-ctl-count="">
             {count}
           </span>
         )}
@@ -408,7 +463,7 @@ function Activity({ c, sessions, now }: { c: ControllerState; sessions: Session[
       )}
       <ol class="ctl-acts" aria-label="What the controller did, newest first">
         {shownActivity(a.items).map((it) => (
-          <ActRow key={it.id} it={it} k={known(it.session_id)} now={now} />
+          <ActRow key={it.id} it={it} k={known(it.session_id)} now={now} limits={c.info.state === 'on' ? c.info.limits : undefined} />
         ))}
         {a.loaded && shownActivity(a.items).length === 0 && <li class="rp-empty">Nothing yet. When the controller starts, prompts, interrupts or answers, it shows here with what it sent.</li>}
         {!a.loaded && !a.error && <li class="rp-empty">Loading…</li>}
@@ -423,9 +478,11 @@ function Activity({ c, sessions, now }: { c: ControllerState; sessions: Session[
   );
 }
 
-function ActRow({ it, k, now }: { it: ActivityItem; k?: Known; now: number }) {
+function ActRow({ it, k, now, limits }: { it: ActivityItem; k?: Known; now: number; limits?: Limits }) {
   const [open, setOpen] = useState(false);
-  const refused = outcomeWords(it);
+  const refused = outcomeWords(it, limits);
+  const opt = optionLine(it);
+  const has = !!it.text || !!opt;
   const sentence = activitySentence(it, k);
   const body = (
     <>
@@ -436,22 +493,31 @@ function ActRow({ it, k, now }: { it: ActivityItem; k?: Known; now: number }) {
         <Exact text={sentence} />
         {refused && <span class="ctl-refused">{refused}</span>}
       </span>
-      {it.text && <span class="ctl-toggle">{open ? 'hide text' : 'show text'}</span>}
+      {has && <span class="ctl-toggle">{open ? 'hide text' : 'show text'}</span>}
     </>
   );
   return (
     <li class={'ctl-actrow a-' + it.action + (refused ? ' refused' : '')} data-act={it.id} data-action={it.action}>
-      {it.text ? (
+      {has ? (
         <button type="button" class="ctl-actbtn" aria-expanded={open} onClick={() => setOpen(!open)}>
           {body}
         </button>
       ) : (
         <div class="ctl-actbtn static">{body}</div>
       )}
-      {open && it.text && (
-        <pre class="ctl-sent" data-act-text="">
-          <Exact text={it.text} />
-        </pre>
+      {open && has && (
+        <div class="ctl-sentwrap">
+          {opt && (
+            <p class="ctl-opt" data-act-option="">
+              <Exact text={opt} />
+            </p>
+          )}
+          {it.text && (
+            <pre class="ctl-sent" data-act-text="">
+              <Exact text={it.text} />
+            </pre>
+          )}
+        </div>
       )}
     </li>
   );

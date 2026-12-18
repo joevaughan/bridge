@@ -7,6 +7,8 @@ export interface KeyLike {
   ctrlKey?: boolean;
   metaKey?: boolean;
   altKey?: boolean;
+  /** An IME is composing: its Escape cancels the composition, not the drawer. */
+  isComposing?: boolean;
 }
 
 const plain = (e: KeyLike) => !e.ctrlKey && !e.metaKey && !e.altKey;
@@ -37,7 +39,7 @@ export function cardAction(e: KeyLike, drawerOpen: boolean): CardAction {
 
 /** Inside the drawer: Esc closes it, except while the terminal has the keys (Esc is then the session's). */
 export function drawerAction(e: KeyLike, kind: DrawerKind, holdsKeys: boolean): 'close' | null {
-  if (e.key !== 'Escape' || !plain(e)) return null;
+  if (e.key !== 'Escape' || !plain(e) || e.isComposing) return null;
   if (kind === 'terminal' && holdsKeys) return null;
   return 'close';
 }

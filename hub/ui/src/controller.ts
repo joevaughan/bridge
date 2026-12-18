@@ -2,9 +2,10 @@
 // chip's state, the words for a chat message's state and for each act on record, the limit
 // lines, the chat list with its optimistic messages, and when to keep the chat at the bottom.
 
-export const CHAT_MAX = 8000;
-/** The character count shows only from here on. */
-export const CHAT_COUNT_FROM = 7000;
+/** When the hub does not send `chat_max` (the prompt limit less the `[From Joe, on the Bridge] ` prefix). */
+export const CHAT_MAX_DEFAULT = 7900;
+/** The character count shows within this many characters of the limit. */
+export const CHAT_COUNT_WITHIN = 1000;
 /** A marked session seen this recently counts as ready even when it cannot be typed into. */
 export const READY_SEEN_S = 120;
 export const PAGE = 50;
@@ -32,26 +33,13 @@ export interface Limits {
 
 export type ControllerInfo =
   | { state: 'off' }
-  | { state: 'on'; paused: boolean; session: ControllerSession | null; seen_s: number | null; limits: Limits; used: Limits };
+  | { state: 'on'; paused: boolean; session: ControllerSession | null; seen_s: number | null; limits: Limits; used: Limits; chat_max: number };
 
 export const CONTROLLER_OFF: ControllerInfo = { state: 'off' };
 
-/** `limits` may name a key `launches` or `launches_per_hour` (the hub's environment names it so). */
 function limitsOf(v: unknown): Limits {
   const o = isObj(v) ? v : {};
-  const pick = (...k: string[]) => {
-    for (const x of k) {
-      const n = num(o[x]);
-      if (n !== null) return n;
-    }
-    return null;
-  };
-  return {
-    launches: pick('launches', 'launches_per_hour'),
-    prompts: pick('prompts', 'prompts_per_hour'),
-    answers: pick('answers', 'answers_per_hour'),
-    open_sessions: pick('open_sessions'),
-  };
+  return { launches: num(o.launches), prompts: num(o.prompts), answers: num(o.answers), open_sessions: num(o.open_sessions) };
 }
 
 export function parseController(v: unknown): ControllerInfo {
@@ -64,7 +52,22 @@ export function parseController(v: unknown): ControllerInfo {
     seen_s: num(v.seen_s),
     limits: limitsOf(v.limits),
     used: limitsOf(v.used),
+    chat_max: typeof v.chat_max === 'number' && Number.isInteger(v.chat_max) && v.chat_max > 0 ? v.chat_max : CHAT_MAX_DEFAULT,
   };
+}
+
+export const chatMax = (c: ControllerInfo) => (c.state === 'on' ? c.chat_max : CHAT_MAX_DEFAULT);
+
+/**
+ * The controller session's status: from the page's own session list (it moves with every state
+ * event), matched by the id /api/controller names, else the session marked `controller`; else what
+ * /api/controller said when it was last fetched.
+ */
+export function controllerStatus(c: ControllerInfo, sessions: ReadonlyArray<{ id: string; status: string; controller?: boolean }>): string {
+  if (c.state !== 'on') return '';
+  const id = c.session?.id;
+  const s = (id ? sessions.find((x) => x.id === id) : undefined) ?? sessions.find((x) => x.controller === true);
+  return s?.status ?? c.session?.status ?? '';
 }
 
 // ---- the chip and what stands in for the composer ----------------------------------------------
@@ -110,21 +113,24 @@ export interface ChatMessage {
 
 const STATES: MsgState[] = ['sent', 'delivered', 'answered', 'failed', 'unanswered'];
 
-export function parseMessage(v: unknown): ChatMessage | null {
-  const o = isObj(v) && isObj(v.message) ? v.message : v;
+/** One message: `id, from, text, at`, and for Joe's `state` and (when failed) `code`. */
+export function parseMessage(o: unknown): ChatMessage | null {
   if (!isObj(o)) return null;
   const id = idOf(o.id);
-  if (!id || typeof o.text !== 'string') return null;
-  const from = o.from === 'controller' ? 'controller' : 'joe';
+  if (!id || typeof o.text !== 'string' || (o.from !== 'joe' && o.from !== 'controller')) return null;
+  const from = o.from;
   const state = STATES.includes(o.state as MsgState) ? (o.state as MsgState) : from === 'controller' ? 'answered' : 'sent';
-  const err = isObj(o.error) ? str(o.error.code) : str(o.error);
-  return { id, from, text: o.text, at: str(o.at) || str(o.created_at), state, code: str(o.code) || err || str(o.reason), local: false };
+  return { id, from, text: o.text, at: str(o.at), state, code: str(o.code), local: false };
 }
 
-/** A page of `GET /api/controller/chat`: `messages` (or `items`), newest first as sent. */
+/** The answer of `POST /api/controller/chat`: `{"message":{…}}`. */
+export function parsePosted(json: unknown): ChatMessage | null {
+  return isObj(json) ? parseMessage(json.message) : null;
+}
+
+/** A page of `GET /api/controller/chat`: `{"messages":[…]}`, newest first. */
 export function parseChatPage(json: unknown): ChatMessage[] {
-  const o = isObj(json) ? json : {};
-  const l = Array.isArray(o.messages) ? o.messages : Array.isArray(o.items) ? o.items : Array.isArray(json) ? (json as unknown[]) : [];
+  const l = isObj(json) && Array.isArray(json.messages) ? json.messages : [];
   return l.map(parseMessage).filter((x): x is ChatMessage => x !== null);
 }
 
@@ -228,7 +234,7 @@ export function awaiting(l: ChatMessage[]): boolean {
 }
 
 /** Why a message did not get through, in plain words. */
-export function failureWords(code: string, host = 'fyre'): string {
+export function failureWords(code: string, host = 'fyre', max = CHAT_MAX_DEFAULT): string {
   switch (code) {
     case 'no_session':
       return "the controller's session isn't running.";
@@ -246,7 +252,7 @@ export function failureWords(code: string, host = 'fyre'): string {
       return 'you are signed out. Sign in, then send it again.';
     case 'bad_text':
     case 'too_long':
-      return `a message must be 1 to ${CHAT_MAX.toLocaleString('en-GB')} characters.`;
+      return `a message must be 1 to ${max.toLocaleString('en-GB')} characters.`;
     case 'off':
       return 'the controller is not set up on this hub.';
     case 'timeout':
@@ -276,8 +282,7 @@ export function stateWords(m: ChatMessage, working: boolean, host = 'fyre'): str
 
 /** The code of a refused POST (status and body as the person routes answer). */
 export function refusalCode(status: number, body: unknown): string {
-  const e = isObj(body) ? body.error : undefined;
-  const code = typeof e === 'string' ? e : isObj(e) ? str(e.code) : '';
+  const code = isObj(body) ? str(body.error) : '';
   if (status === 0) return 'unreachable';
   if (status === 401) return 'signed_out';
   if (status === 504) return 'timeout';
@@ -285,15 +290,15 @@ export function refusalCode(status: number, body: unknown): string {
 }
 
 /** What the composer may send: '' when fine, else why not. */
-export function composerProblem(text: string): string {
+export function composerProblem(text: string, max = CHAT_MAX_DEFAULT): string {
   if (!text.trim()) return 'empty';
-  if (text.length > CHAT_MAX) return `Too long by ${(text.length - CHAT_MAX).toLocaleString('en-GB')} characters.`;
+  if (text.length > max) return `Too long by ${(text.length - max).toLocaleString('en-GB')} characters (at most ${max.toLocaleString('en-GB')}).`;
   return '';
 }
 
-/** "7,412 of 8,000" near the limit, else ''. */
-export function countWords(n: number): string {
-  return n >= CHAT_COUNT_FROM ? `${n.toLocaleString('en-GB')} of ${CHAT_MAX.toLocaleString('en-GB')}` : '';
+/** "7,412 of 7,974" near the limit, else ''. */
+export function countWords(n: number, max = CHAT_MAX_DEFAULT): string {
+  return n >= max - CHAT_COUNT_WITHIN ? `${n.toLocaleString('en-GB')} of ${max.toLocaleString('en-GB')}` : '';
 }
 
 /** Enter sends; Shift+Enter (or a composing IME) is a new line. */
@@ -331,14 +336,16 @@ export interface ActivityItem {
   session_id: string;
   target: string;
   outcome: string;
-  /** For `limit`: which one. */
+  /** For `limit`: which one (`launches`, `prompts`, `answers`, `open_sessions`). */
   limit: string;
   text: string;
-  /** Whatever names the session or the place, when the hub sends it. */
   label: string;
   project: string;
   role: string;
   cwd: string;
+  /** For an answer: the option chosen, if any. */
+  option: number | null;
+  option_label: string;
 }
 
 export function parseActivityItem(v: unknown): ActivityItem | null {
@@ -346,37 +353,38 @@ export function parseActivityItem(v: unknown): ActivityItem | null {
   const id = idOf(v.id);
   const action = str(v.action);
   if (!id || !action) return null;
-  let outcome = str(v.outcome) || 'ok';
-  let limit = str(v.limit);
-  const m = /^limit[:/](.+)$/.exec(outcome);
-  if (m) {
-    outcome = 'limit';
-    limit ||= m[1];
-  }
   return {
     id,
-    at: str(v.at) || str(v.time) || str(v.ts) || str(v.created_at),
+    at: str(v.at),
     action,
     host: str(v.host),
-    session_id: str(v.session_id) || str(v.session),
-    target: str(v.target_id) || str(v.target),
-    outcome,
-    limit,
+    session_id: str(v.session_id),
+    target: str(v.target),
+    outcome: str(v.outcome) || 'ok',
+    limit: str(v.limit),
     text: str(v.text),
     label: str(v.label),
-    project: str(v.project_name) || str(v.project),
+    project: str(v.project),
     role: str(v.role),
     cwd: str(v.cwd),
+    option: Number.isInteger(v.option) ? (v.option as number) : null,
+    option_label: str(v.option_label),
   };
 }
 
+/** `GET /api/controller/activity`: `{"items":[…]}`, newest first. */
 export function parseActivityPage(json: unknown): ActivityItem[] {
-  const o = isObj(json) ? json : {};
-  const l = Array.isArray(o.items) ? o.items : Array.isArray(o.activity) ? o.activity : Array.isArray(o.entries) ? o.entries : Array.isArray(json) ? (json as unknown[]) : [];
+  const l = isObj(json) && Array.isArray(json.items) ? json.items : [];
   return l.map(parseActivityItem).filter((x): x is ActivityItem => x !== null);
 }
 
 /** What the Activity tab lists: what the controller did, and pause/resume. Chat has its own tab. */
+/** The option an answer chose, as a line before its text ('' when none). */
+export function optionLine(it: Pick<ActivityItem, 'option' | 'option_label'>): string {
+  if (it.option === null) return it.option_label ? `Option: ${it.option_label}` : '';
+  return `Option ${it.option + 1}${it.option_label ? `: ${it.option_label}` : ''}`;
+}
+
 export function shownActivity(l: ActivityItem[]): ActivityItem[] {
   return l.filter((x) => x.action !== 'chat_in' && x.action !== 'chat_out');
 }
@@ -415,7 +423,7 @@ const onHost = (it: ActivityItem, k?: Known) => {
 export function activitySentence(it: ActivityItem, k?: Known): string {
   switch (it.action) {
     case 'launch': {
-      const where = it.project || folder(it.cwd) || k?.project || '';
+      const where = it.project || folder(it.cwd);
       return `Started a session${where ? ` in ${where}` : ''}${onHost(it, k)}`;
     }
     case 'prompt':
@@ -439,18 +447,15 @@ export function activitySentence(it: ActivityItem, k?: Known): string {
   }
 }
 
-const LIMIT_NAME: Record<string, string> = {
-  launches: 'launches per hour',
-  launches_per_hour: 'launches per hour',
-  prompts: 'prompts per hour',
-  prompts_per_hour: 'prompts per hour',
-  answers: 'answers per hour',
-  answers_per_hour: 'answers per hour',
+const LIMIT_NAME: Record<keyof Limits, string> = {
+  launches: 'launches this hour',
+  prompts: 'prompts this hour',
+  answers: 'answers this hour',
   open_sessions: 'open sessions it started',
 };
 
 /** The outcome of a refused act in words; '' when it went through. */
-export function outcomeWords(it: Pick<ActivityItem, 'outcome' | 'limit'>): string {
+export function outcomeWords(it: Pick<ActivityItem, 'outcome' | 'limit'>, limits?: Limits): string {
   switch (it.outcome) {
     case '':
     case 'ok':
@@ -462,8 +467,12 @@ export function outcomeWords(it: Pick<ActivityItem, 'outcome' | 'limit'>): strin
       return '';
     case 'paused':
       return 'Refused: you had paused it.';
-    case 'limit':
-      return `Refused: over the limit of ${LIMIT_NAME[it.limit] ?? (it.limit ? it.limit.replace(/_/g, ' ') : 'acts')}.`;
+    case 'limit': {
+      const k = it.limit as keyof Limits;
+      const name = LIMIT_NAME[k] ?? (it.limit ? it.limit.replace(/_/g, ' ') : 'acts');
+      const n = limits?.[k];
+      return `Refused: over the limit of ${name}${typeof n === 'number' ? ` (${n})` : ''}.`;
+    }
     case 'not_allowed':
       return 'Refused: not allowed.';
     case 'mode_not_allowed':
@@ -520,4 +529,31 @@ export function controllerPhrase(it: { by?: unknown; kind: string; to_status: st
   if (it.by !== 'controller') return null;
   const interrupted = it.action === 'interrupt' || (it.action !== 'prompt' && (it.to_status === 'interrupted' || it.kind !== 'working'));
   return interrupted ? 'Controller: interrupted' : 'Controller: sent a prompt';
+}
+
+// ---- a question the controller answered (on the asking session's card) -----------------------------------
+
+export interface CtlAnswer {
+  id: string;
+  question: string;
+  answer: { text: string; option: number | null; option_label: string };
+  at: string;
+}
+
+/** A session's `answered_by_controller`, or null. */
+export function parseCtlAnswer(v: unknown): CtlAnswer | null {
+  if (!isObj(v) || !idOf(v.id) || typeof v.question !== 'string' || !isObj(v.answer)) return null;
+  const a = v.answer;
+  return {
+    id: idOf(v.id),
+    question: v.question,
+    answer: { text: str(a.text), option: Number.isInteger(a.option) ? (a.option as number) : null, option_label: str(a.option_label) },
+    at: str(v.at),
+  };
+}
+
+/** The answer in words: the option chosen, then the words. */
+export function ctlAnswerWords(a: CtlAnswer): string {
+  const opt = a.answer.option !== null ? a.answer.option_label || `Option ${a.answer.option + 1}` : '';
+  return [opt, a.answer.text].filter(Boolean).join(' · ');
 }

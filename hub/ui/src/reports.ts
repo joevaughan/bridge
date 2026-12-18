@@ -63,9 +63,6 @@ export interface Ask {
   session_id: string | null;
   label: string;
   cwd: string;
-  /** 4.1: who answered it (`controller`), when the hub still shows an answered question. */
-  by: string;
-  answer: { text: string; option: number | null } | null;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -130,17 +127,7 @@ export function parseAsk(v: unknown): Ask | null {
   return {
     id, question: v.question, context: str(v.context), options, agent, since: str(v.since),
     host: str(v.host), session_id: typeof v.session_id === 'string' && v.session_id ? v.session_id : null, label: str(v.label), cwd: str(v.cwd),
-    by: str(v.by) || str(v.answered_by),
-    answer: isObj(v.answer) ? { text: str(v.answer.text), option: Number.isInteger(v.answer.option) ? (v.answer.option as number) : null } : typeof v.answer === 'string' ? { text: v.answer, option: null } : null,
   };
-}
-
-/** 4.1: the answer the controller gave, in words ("Option 2: Keep both", or its text). */
-export function answerWords(a: Pick<Ask, 'answer' | 'options'>): string {
-  if (!a.answer) return '';
-  const o = a.answer.option !== null ? a.options[a.answer.option] : undefined;
-  const opt = a.answer.option !== null ? (o ? o.label : `Option ${a.answer.option + 1}`) : '';
-  return [opt, a.answer.text].filter(Boolean).join(' · ');
 }
 
 /** An answer stored but never picked up, because the asking session went away first. */

@@ -6,6 +6,7 @@ import type { HostAgent, HostCaps, HostSeen, Registry, Session, StateEvent, Time
 import { parseLaunch, type Launch } from './steer';
 import { parseReviewEvent, parseSessionReview, type ReviewEvent } from './review';
 import { mergeTimeline } from './model';
+import { parseCtlAnswer } from './controller';
 import { fetchMe, unauthorized } from './auth';
 import { parseRequest } from './decide';
 import { parseAsk, parseReportEvent, parseSessionReport, type Report } from './reports';
@@ -120,6 +121,7 @@ function normalise(s: Session): Session {
     transcript: s.transcript === true,
     controller: s.controller === true,
     started_by: s.started_by === 'controller' ? 'controller' : null,
+    answered_by_controller: parseCtlAnswer(s.answered_by_controller),
   };
 }
 
