@@ -14,6 +14,7 @@ import {
   contextLong,
   countByKind,
   isSendKey,
+  keepUnread,
   markRead,
   mergeReports,
   parseAsk,
@@ -23,6 +24,7 @@ import {
   parseSessionReport,
   reportsQuery,
   reportWho,
+  shownReports,
   type Report,
 } from './reports';
 
@@ -72,6 +74,25 @@ describe('the list', () => {
     expect(markRead(l, null).every((r) => !r.unread)).toBe(true);
     const c = countByKind(l);
     expect([c.all.n, c.all.unread, c.review.n, c.review.unread, c.blocked.unread, c.done.n]).toEqual([3, 2, 2, 1, 1, 0]);
+  });
+  it('shows unread only, with or without a kind, and keeps a row that is read while the filter is on', () => {
+    const l = [R('a', 1, { kind: 'blocked', unread: true }), R('b', 2, { kind: 'review', unread: true }), R('c', 3, { kind: 'review' }), R('d', 4)];
+    const ids = (x: Report[]) => x.map((r) => r.id);
+    expect(ids(shownReports(l, null, null))).toEqual(['a', 'b', 'c', 'd']);
+    expect(ids(shownReports(l, 'review', null))).toEqual(['b', 'c']);
+    const keep = keepUnread(new Set(), l);
+    expect(ids(shownReports(l, null, keep))).toEqual(['a', 'b']);
+    expect(ids(shownReports(l, 'review', keep))).toEqual(['b']);
+    expect(ids(shownReports(l, 'done', keep))).toEqual([]);
+    // read while the filter is on: the row stays, in its place
+    const read = markRead(l, 'a');
+    expect(ids(shownReports(read, null, keepUnread(keep, read)))).toEqual(['a', 'b']);
+    // a new unread report arrives: it joins; mark all read removes nothing
+    const more = markRead([R('n', 0, { unread: true }), ...read], null);
+    keepUnread(keep, [R('n', 0, { unread: true }), ...read]);
+    expect(ids(shownReports(more, null, keepUnread(keep, more)))).toEqual(['n', 'a', 'b']);
+    // switched off and on again: only what is unread now
+    expect(ids(shownReports(more, null, keepUnread(new Set(), more)))).toEqual([]);
   });
   it('names who reported', () => {
     expect(reportWho({ project_name: '', role: '', label: 'songs/arranger', host: 'pyra' })).toEqual({ project: 'songs', role: 'arranger', host: 'pyra' });

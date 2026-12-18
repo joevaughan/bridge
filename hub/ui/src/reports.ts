@@ -214,6 +214,21 @@ export function markRead(list: Report[], id: string | null): Report[] {
   return list.map((r) => (id === null || r.id === id ? (r.unread ? { ...r, unread: false } : r) : r));
 }
 
+/**
+ * The rows the Reports list shows. `kind` null is every kind. `keep` null is read and unread alike;
+ * a set means "unread only": the reports that were unread at some moment since the filter was
+ * switched on (see keepUnread), so a row read while the filter is on stays where it is.
+ */
+export function shownReports(list: Report[], kind: ReportKind | null, keep: ReadonlySet<string> | null): Report[] {
+  return list.filter((r) => (kind === null || r.kind === kind) && (keep === null || keep.has(r.id)));
+}
+
+/** Adds every report that is unread now to `keep` (never removes one), and returns it. */
+export function keepUnread(keep: Set<string>, list: Report[]): Set<string> {
+  for (const r of list) if (r.unread) keep.add(r.id);
+  return keep;
+}
+
 export function countByKind(list: Report[]): Record<ReportKind | 'all', { n: number; unread: number }> {
   const out = { all: { n: 0, unread: 0 }, done: { n: 0, unread: 0 }, review: { n: 0, unread: 0 }, blocked: { n: 0, unread: 0 }, progress: { n: 0, unread: 0 } };
   for (const r of list) {
