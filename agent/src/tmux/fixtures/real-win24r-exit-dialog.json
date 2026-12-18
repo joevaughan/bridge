@@ -1,0 +1,23 @@
+{
+  "_source": "real capture-pane -p -e of bridge-85324cca %1 (psmux 3.4.0, win32), 2026-12-18T05:14:05.036Z",
+  "verified": true,
+  "expected": {
+    "state": "exit_dialog",
+    "mode": null,
+    "inputEmpty": false,
+    "pointer": "yes",
+    "stops": [
+      "shell · ping -n 60 127.0.0.1"
+    ]
+  },
+  "got": {
+    "state": "exit_dialog",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "exit_dialog: Background work is running",
+    "pointer": "yes",
+    "stops": [
+      "shell · ping -n 60 127.0.0.1"
+    ]
+  }
+}

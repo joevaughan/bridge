@@ -1,0 +1,17 @@
+{
+  "_source": "real capture-pane -p -e of bridge-ee4c9bee %1 (psmux 3.4.0, win32), 2026-12-18T05:10:30.370Z",
+  "verified": true,
+  "expected": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "pointer": "no"
+  },
+  "got": {
+    "state": "trust",
+    "mode": null,
+    "inputEmpty": false,
+    "detail": "trust: Quick safety check + enter to confirm",
+    "pointer": "no"
+  }
+}

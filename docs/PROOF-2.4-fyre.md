@@ -440,3 +440,73 @@ Append a `## Recheck results` section (one row each, the launch replies in
 full, anything surprising), with any new `real-win24r-*` fixtures, on a new
 branch `proof-2.4-fyre-recheck` from `fyre-psmux`; push; open a pull request
 into `fyre-psmux`. End the namespace and give Joe the link.
+
+## Recheck results
+
+Run on fyre, 2026-12-18, by a Claude Code session in `E:\src\joev\bridge` on
+`fyre-psmux` at cdb1fb7, namespace `-L bridgeproof24`, same proof folder and
+tool. `npm run test:lib`: 66 passing before, and 66 passing with the two new
+`real-win24r-*` fixtures. Versions unchanged (psmux 3.4.0 20aa1d7, Claude Code
+2.1.352, node v26.15.0). `T doctor` with sessions alive:
+`ok NO_COLOR: not in the server's global environment`.
+
+**In one line:** the process-table check works on Windows. `launch` now
+succeeds, every session started by launch, by hand or from a shell can be
+steered, and with five sessions alive every word reached only its own
+session. Two small things were not as the brief expected (R12): `end` on a
+shell-hosted Claude Code answers `still_running` after Claude Code has really
+exited, and `classify` on the bare shell reads `unknown` rather than being
+refused. Neither one typed anything.
+
+| # | Result |
+| --- | --- |
+| R1 | `launch --cwd work --mode plan --prompt …` → right. Full reply: `{"launch":"bee83bcc-…","ok":true,"session_id":"a4c5efde-…","tmux":"bridge-bee83bcc","pane":"%1","folder":"unverified"}`, then `{"event":{"state":"running","prompt":"sent"}}`, then `{"done":"running",…}`. Pane answered READY; status line "plan mode on". `display-message -p "#{pane_start_path}"` prints **an empty string**, so `folder` is `unverified` on every launch (all seven here). |
+| R2 | `new3`: `{"…","folder":"unverified"}`, `{"event":{"state":"needs_trust","cwd":"C:\\Users\\user\\AppData\\Local\\bridge-proof24\\new3"}}`; `trust <id> yes` → `{"ok":true,"trust":true}`; then `running`, `prompt: sent`. Pane answered TRUSTED. **S2** (`bridge-85324cca`). |
+| R3 | `new4`: `needs_trust`; `trust <id> no` → `{"event":{"state":"declined"}}`, `{"done":"declined",…}`, exit 2. Session gone (`ls`); no entry for `new4` in `~/.claude.json`. (The tool still prints "steer it as: …" after a declined launch: cosmetic.) |
+| R4 | The odd folder had no trust entry. `needs_trust` with the cwd exactly `…\odd name; $(New-Item PWNED-A) & echo PWNED-B`; yes → `running`, answered ODD, header and status line show that folder. **No `PWNED-*`** under the proof folder, the repo or the home folder (3 levels). Session ended (`kill-session`). |
+| R5 | **176 characters** (`…\a-rather-long-folder-name-number-one\…\final-folder-long`): in a 200-column pane the dialog shows the path on **one line**, so not a wrap test; yes → `running`, answered LONG. A subfolder of that (227 chars) started with **no trust dialog** (Claude Code trusts subfolders of a trusted folder). Then a fresh tree of **203 characters** (`…\wrap-test-folder-number-one-long-name\…\wrap-test-folder-number-four-long-name`): the dialog **wraps the path over two lines** (`…number-four-long` / `-name`; capture `win24r-trust-wrapped`, reader: trust, pointer no). `trust <id> yes` → `{"event":{"state":"failed","code":"trust_failed"}}`, exit 2; **session gone; no trust entry** for it. Nothing pressed for a path it could not read. |
+| R6 | S3 `launch --mode auto --label proof/s3` → `running` (`bridge-1dc0147d`). H1 (`proof24-hand`, `new3`) and H2 (`proof24-shell`, `work`, `claude --permission-mode manual` typed as bytes + `0d`) both came up. `T list`: **all five**, H2 with `"how":"shell"`, the others `"how":"root"`, every `cwd` **null** (no wrong folders). `classify`: S1 plan, S2 default, S3 auto, H1 default, H2 default, all idle, input empty (greyed `Try …` suggestions in S3, H1, H2 read as empty). All right. |
+| R7 | ALPHA→S1, BRAVO→S2, CHARLIE→S3, DELTA→H1, ECHO→H2: **all five `sent`** (S2, H1, H2 included; none `not_claude`). After each, all five panes (with 200 lines of history) searched for all five words: each word only in its own session; each session answered its word. |
+| R8 | S1 `mode default` → `default`; `Get-Date > d.txt` raised the permission dialog. `classify` → `permission`. `prompt "two words"`, `interrupt`, `mode plan` → **all refused `dialog_open`** (`"state":"permission"`). Screen identical before and after. Denied with Escape; no `d.txt`. |
+| R9 | S3 writing the essay: `end` → refused `work_running`; `end --force` → **`ended`**; session gone. |
+| R10 | H1 writing the essay: `end --force` → **`ended`** in 2.2 s; session gone (not killed: it was started by hand). The interrupt-then-prompt-restored problem of D4 did not stop it. |
+| R11 | S2: ping asked *Do you want to proceed? 1. Yes / 2. Yes, and don't ask again for: ping * / 3. No*; approved with Enter at the pane. `/exit` typed at the pane → "Background work is running … ❯ 1. Exit and stop tasks". `save win24r-exit-dialog` → `exit_dialog`, **pointer `yes`**, stops `shell · ping -n 60 127.0.0.1`. Right. Esc closed it. |
+| R12 | `end proof24-shell %1` → refused **`still_running`**, but Claude Code **had exited**: the pane showed "Resume this session with: …" and the `PS …\work>` prompt. Not what the brief expects (`ended`): `end` judges by whether the psmux session is gone (`sessions.ts` 824–855), and a shell keeps it. Then `classify` → `state: unknown` ("no input box at the bottom"), exit 0, not a refusal. `prompt "echo SHOULD-NOT-APPEAR"` → refused **`not_claude`** ("the pane's pwsh runs no Claude Code"). **Pane identical before and after; nothing typed.** |
+| R13 | On S1: `classify` **0.15 s**, `prompt "Reply OK"` **1.2 s** (`sent`). For comparison, `doctor` 0.12 s, and the bare `Get-CimInstance` query through `powershell.exe` 0.39 s. |
+
+The process query never failed, so the diagnostic command was not needed.
+
+### New captures
+
+| Capture | Tool said | Right? |
+| --- | --- | --- |
+| win24r-trust-wrapped | trust, pointer no (no folder read: the path is on two lines) | yes |
+| win24r-exit-dialog | exit_dialog, pointer **yes**, stops = ping | yes (last time: `other`) |
+
+Both `"verified": true`, the user name replaced by `user`. Note: the
+replacement shortens the wrapped line in the `.txt`, but it is still two lines.
+
+### Trust entries in `~/.claude.json` (`hasTrustDialogAccepted: true`)
+
+New this time, each twice (`C:/Users/…` and `c:/Users/…`): `new3`, the odd
+folder, and the 176-character `…\final-folder-long`. The 227-character
+subfolder has an entry with trust **false** (it inherited trust). None for
+`new4` or the 203-character `wrap-test-…` tree.
+
+### Surprising
+
+- `#{pane_start_path}` is always empty on psmux 3.4.0, so `folder` is
+  `unverified` on every launch. The trust-dialog check was the only folder
+  check that ran, and it caught the wrapped path.
+- `end` on a Claude Code that runs inside a shell pane cannot say `ended`:
+  Claude Code exits, but the session stays (R12). The hub would show it as
+  still running.
+- `classify` does not refuse a pane whose Claude Code has gone; it reads
+  `unknown`. The steering operations do refuse (`not_claude`).
+- `classify` (0.15 s) is much faster than `prompt` (1.2 s), so `classify`
+  presumably skips the process query.
+- A 176-character path does not wrap in a 200-column pane; it took more than
+  about 195 characters.
+
+The namespace was ended (`psmux -L bridgeproof24 kill-server`; `ls` then
+reports no server).
