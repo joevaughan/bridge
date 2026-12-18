@@ -521,6 +521,13 @@ export class Decisions {
     };
   }
 
+  /** 4.1: every pending, visible request (for the controller's status: what needs Joe). */
+  pendingList(): Array<{ id: string; host: string; session_id: string; tool: string; since: string }> {
+    const out: Array<{ id: string; host: string; session_id: string; tool: string; since: string }> = [];
+    for (const r of this.reqs.values()) if (r.visible && r.state === 'pending') out.push({ id: r.id, host: r.host, session_id: r.r.session_id, tool: r.r.tool_name, since: r.since });
+    return out.sort((a, b) => (a.since < b.since ? -1 : 1));
+  }
+
   get any(): boolean {
     for (const r of this.reqs.values()) if (r.visible) return true;
     return false;

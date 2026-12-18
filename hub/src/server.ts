@@ -33,7 +33,14 @@ const signinOn = (process.env.OIDC_ISSUER ?? '').trim() !== '';
 const storeMax = storeMaxFromEnv(process.env.REVIEW_STORE_MAX_GB);
 if (storeMax.error) console.log(`config: ${storeMax.error}`);
 
-startApp({ port, dataDir, token, readToken, allowBackdate, uiDir: process.env.UI_DIR || undefined, registry, hostTokens, requireToken, signin, reviewStoreMax: storeMax.bytes })
+startApp({ port, dataDir, token, readToken, allowBackdate, uiDir: process.env.UI_DIR || undefined, registry, hostTokens, requireToken, signin, reviewStoreMax: storeMax.bytes, controller: {
+  BRIDGE_CONTROLLER_TOKEN: process.env.BRIDGE_CONTROLLER_TOKEN,
+  BRIDGE_CONTROLLER_HOST: process.env.BRIDGE_CONTROLLER_HOST,
+  BRIDGE_CONTROLLER_LAUNCHES_PER_HOUR: process.env.BRIDGE_CONTROLLER_LAUNCHES_PER_HOUR,
+  BRIDGE_CONTROLLER_PROMPTS_PER_HOUR: process.env.BRIDGE_CONTROLLER_PROMPTS_PER_HOUR,
+  BRIDGE_CONTROLLER_ANSWERS_PER_HOUR: process.env.BRIDGE_CONTROLLER_ANSWERS_PER_HOUR,
+  BRIDGE_CONTROLLER_OPEN_SESSIONS: process.env.BRIDGE_CONTROLLER_OPEN_SESSIONS,
+} })
   .then((app) => {
     // Unchanged from 1.1 when none of the 1.2 settings is present.
     const intake = hostTokens ? (token ? 'host+shared' : 'host') : token ? 'on' : 'off';

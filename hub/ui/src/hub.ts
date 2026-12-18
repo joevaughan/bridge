@@ -6,6 +6,7 @@ import type { HostAgent, HostCaps, HostSeen, Registry, Session, StateEvent, Time
 import { parseLaunch, type Launch } from './steer';
 import { parseReviewEvent, parseSessionReview, type ReviewEvent } from './review';
 import { mergeTimeline } from './model';
+import { parseCtlAnswer } from './controller';
 import { fetchMe, unauthorized } from './auth';
 import { parseRequest } from './decide';
 import { parseAsk, parseReportEvent, parseSessionReport, type Report } from './reports';
@@ -45,6 +46,9 @@ export interface HubState {
   /** The id in the latest `report_gone` event (a report was dismissed, here or on another page) and its counter. */
   goneReport: string;
   goneSeq: number;
+  /** 4.1: counters that change with each SSE `controller` (state changed) and `chat` event. */
+  controllerSeq: number;
+  chatSeq: number;
   /** The hub answered 401 and sign-in is not in use: the page needs ?token= once (older hubs). */
   authNeeded: boolean;
 }
@@ -70,6 +74,8 @@ const INITIAL: HubState = {
   reviewSeq: 0,
   goneReport: '',
   goneSeq: 0,
+  controllerSeq: 0,
+  chatSeq: 0,
   authNeeded: false,
 };
 
@@ -113,6 +119,9 @@ function normalise(s: Session): Session {
     needs_you: typeof s.needs_you === 'boolean' ? s.needs_you : undefined,
     steer: s.steer === true,
     transcript: s.transcript === true,
+    controller: s.controller === true,
+    started_by: s.started_by === 'controller' ? 'controller' : null,
+    answered_by_controller: parseCtlAnswer(s.answered_by_controller),
   };
 }
 
@@ -285,6 +294,7 @@ export function useHub(): HubState {
           void loadRegistry();
           void loadTimeline();
           void loadHosts();
+          patch((s) => ({ controllerSeq: s.controllerSeq + 1, chatSeq: s.chatSeq + 1 }));
         }
         first = false;
       });
@@ -357,6 +367,10 @@ export function useHub(): HubState {
         }
         if (id) patch((s) => ({ goneReport: id, goneSeq: s.goneSeq + 1 }));
       });
+      // 4.1: the controller's state changed (pause, its session, the counts), or a chat message
+      // moved. No text in either: the page fetches.
+      es.addEventListener('controller', () => patch((s) => ({ controllerSeq: s.controllerSeq + 1 })));
+      es.addEventListener('chat', () => patch((s) => ({ chatSeq: s.chatSeq + 1 })));
       es.addEventListener('error', () => {
         onDown();
         if (es && es.readyState === EventSource.CLOSED) {

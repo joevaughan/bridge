@@ -64,6 +64,12 @@
 // the browser makes them), the script as text, and stings.wav (no timeline). The audio is a WAV
 // synthesised in review-audio.mjs. GET …/files/<n>/audio (Range), PUT …/media, edits as 10.2.
 //   POST /__dev/review?edit=fail|ok             edit saves (POST/PUT/DELETE …/edits) fail with 500
+// Phase 4.1 (scenario "rich", signed in): the controller (session ctl-agent on fyre), its chat
+// with a scripted reply, pause, activity (two pages), marks on cards and the ribbon.
+//   POST /__dev/controller?state=ready|off|away|paused|not_steerable
+//   POST /__dev/controller?deliver=ok|fail|offline|unanswered&delay=<ms>   how the next message goes
+//   POST /__dev/controller?reset=1                defaults, chat and activity rebuilt
+//   GET  /__dev/controller                         {log, chat, paused}
 //   POST /__dev/review?audio=404|bad|ok         audio answered 404 (as pruned), or bytes no browser plays
 //
 // Phase 2.3 (signed in): hosts carry `can` / `launch` (pyra launches and steers, feng steers,
@@ -87,6 +93,7 @@ import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
 import { decideScenario } from './decide-fixtures.mjs';
 import { session as makeSession } from './fixtures.mjs';
+import { bindCtlSession, ctlAnswers, ctlApi, ctlDevSet, ctlDump, ctlMarks, CTL_SID, CTL_TIMELINE } from './controller-mock.mjs';
 import { audioDev, audioReviewsFor, resetAudioDev, serveAudio } from './review-audio.mjs';
 import { pendingCount, resetReviewDev, reviewApi, reviewDev, reviewLog, reviewsFor, sessionReview } from './review-mock.mjs';
 import { capsFor, dirs, folders, launch, launches, launchLog, publicLaunch, resetSteer, STEER_HOSTS, steerDev, steerLog, steerOp, trust } from './steer-mock.mjs';
@@ -135,6 +142,26 @@ function world(name) {
       if (sa) sa.permission_mode = 'acceptEdits';
     }
     const undelivered = rich ? undeliveredFor(now) : [];
+    // 4.1: the controller's own session on fyre, a session it started, its prompt and interrupt on
+    // the timeline, and the questions it answered (`answered_by_controller` on the asking sessions).
+    if (rich) {
+      const cs = makeSession(registry, now, { id: CTL_SID, host: 'fyre', label: 'agent', project: 'agent', cwd: 'C:\\Users\\joe\\agent', status: 'ready', since: 2, detail: 'Waiting for Joe' });
+      sessions.push(cs);
+      bindCtlSession(cs);
+      for (const id of ['lattice-test', 'lattice-lead']) {
+        const x = sessions.find((y) => y.id === id);
+        if (x) x.started_by = 'controller';
+      }
+      let tid = 9000;
+      for (const [min, sid, kind, from, to, summary] of CTL_TIMELINE) {
+        const x = sessions.find((y) => y.id === sid);
+        if (x) timeline.push({ ...itemFor(++tid, new Date(now - min * 60_000).toISOString(), kind, from, to, summary, x), by: 'controller' });
+      }
+      for (const [sid, a] of ctlAnswers(now)) {
+        const x = sessions.find((y) => y.id === sid);
+        if (x) x.answered_by_controller = a;
+      }
+    }
     // 3.1: the editor on fyre waits on v2 of a chapter; another review has no session ("rich" and "review").
     let reviews = [];
     if (rich || name === 'review') {
@@ -169,8 +196,8 @@ function withCaps(h, mode) {
 // 2.1: `request` only for a signed-in person, never for a host token or with sign-in off.
 const sessionsOut = (w, mode) =>
   mode !== 'signedin'
-    ? w.sessions
-    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), ...sessionReview(w.reviews, s.id), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
+    ? w.sessions.map(({ answered_by_controller, ...s }) => s)
+    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), ...sessionReview(w.reviews, s.id), ...ctlMarks(s), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
 /** The hub's text-free flag: a pending question, or an unread blocked report no new prompt has cleared. */
 function needsYou(w, s) {
   const r = latestReport(w, s.id);
@@ -427,6 +454,13 @@ const server = createServer(async (req, res) => {
     if (q.has('comment')) reviewDev.comment = q.get('comment') === 'fail' ? 'fail' : 'ok';
     return json(res, 200, { ...reviewDev, ...audioDev });
   }
+  if (p === '/__dev/controller' && req.method === 'POST') {
+    const out = ctlDevSet(url.searchParams);
+    if (url.searchParams.get('reset') === '1') worlds.delete('rich');
+    ctlEmit('controller');
+    return json(res, 200, out);
+  }
+  if (p === '/__dev/controller' && req.method === 'GET') return json(res, 200, ctlDump());
   if (p === '/__dev/reviews' && req.method === 'GET') {
     const w = world(url.searchParams.get('scenario') || scenarioOf(req));
     return json(res, 200, { log: reviewLog, reviews: w.reviews.map((r) => ({ ...r, files: r.files.map(({ _bytes, ...f }) => f) })) });
@@ -600,6 +634,13 @@ const server = createServer(async (req, res) => {
       const [st, out] = hd[2] === 'dirs' ? dirs(host, url.searchParams.get('path') || '/') : folders(host);
       return json(res, st, out);
     }
+    // ---- 4.1 the controller ----
+    if (p === '/api/controller' || p.startsWith('/api/controller/') || p === `/api/sessions/${CTL_SID}/interrupt`) {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const body = req.method === 'GET' ? { before: url.searchParams.get('before') } : await readJson(req);
+      const out = ctlApi(req.method, p, body, req.headers['x-bridge-action'], ctlEmit);
+      if (out) return json(res, out[0], out[1]);
+    }
     const so = /^\/api\/sessions\/([^/]+)\/(prompt|interrupt|end|mode)$/.exec(p);
     if (so && req.method === 'POST') {
       if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
@@ -686,6 +727,18 @@ const server = createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
   return serveStatic(req, res, p);
 });
+
+/** 4.1: `controller` (with a fresh state, the session's status may have moved) or `chat` to every signed-in stream. */
+function ctlEmit(event) {
+  for (const w of worlds.values()) {
+    if (event === 'state') {
+      sendState(w);
+      continue;
+    }
+    for (const c of w.clients) if (c.bridgeMode === 'signedin') c.write(`event: ${event}\ndata: ${event === 'chat' ? '{"id":"x"}' : '{}'}\n\n`);
+    if (event === 'controller') sendState(w);
+  }
+}
 
 async function readJson(req) {
   let raw = '';

@@ -70,6 +70,9 @@ describe('ribbon', () => {
   it('phrases chips from kind, role and summary', () => {
     expect(ribbonPhrase(T(1, 'asked', 1, 'a', 'Which ending?'))).toBe('Editor asked: Which ending?');
     expect(ribbonPhrase(T(1, 'working', 1, 'a', 'go with B'))).toBe('Editor resumed: go with B');
+    // 4.1: a person's interrupt from the Bridge is a timeline item too.
+    expect(ribbonPhrase({ ...T(1, 'interrupted', 1, 'a'), by: 'joe' })).toBe('Editor interrupted from the Bridge');
+    expect(ribbonPhrase({ ...T(1, 'interrupted', 1, 'a'), by: 'controller' })).toBe('Controller: interrupted');
     expect(ribbonPhrase(T(1, 'ended', 1, 'a', 'logout'))).toBe('Editor ended (logout)');
     expect(ribbonPhrase({ ...T(1, 'started', 1), role: '', project_name: 'Lattice' })).toBe('Lattice started');
   });

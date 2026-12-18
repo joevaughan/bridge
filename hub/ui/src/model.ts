@@ -1,4 +1,5 @@
 // Pure helpers that turn API data into what the screen shows. No DOM here.
+import { controllerPhrase } from './controller';
 import type { HostAgent, HostSeen, Session, TimelineItem } from './types';
 import { isBlockingStatus } from './visual';
 import { waitsOnYou } from './reports';
@@ -204,7 +205,8 @@ export function ribbonItems(all: TimelineItem[], now: number, windowMs = RIBBON_
     const before = prev.get(it.session_id);
     prev.set(it.session_id, it);
     if (now - t(it.ts) > windowMs) continue;
-    if (it.kind === 'working' && !(before && (before.kind === 'asked' || before.kind === 'finished'))) continue;
+    // 4.1: what the controller did always shows.
+    if (it.kind === 'working' && it.by !== 'controller' && !(before && (before.kind === 'asked' || before.kind === 'finished'))) continue;
     out.push(it);
   }
   return out;
@@ -212,6 +214,8 @@ export function ribbonItems(all: TimelineItem[], now: number, windowMs = RIBBON_
 
 /** Phrase for a ribbon chip, built from kind, role and summary. */
 export function ribbonPhrase(it: TimelineItem): string {
+  const ctl = controllerPhrase(it);
+  if (ctl) return ctl;
   const actor = it.role ? cap(it.role) : it.project_name || it.project || 'A session';
   const tail = (s: string) => (it.summary ? `${s}: ${it.summary}` : s);
   switch (it.kind) {
@@ -227,6 +231,9 @@ export function ribbonPhrase(it: TimelineItem): string {
       return it.summary ? `${actor} ended (${it.summary})` : `${actor} ended`;
     case 'dismissed':
       return `${actor} dismissed`;
+    case 'interrupted':
+      // 4.1: an interrupt from the Bridge is on the timeline; a person's reads like the card does.
+      return `${actor} interrupted from the Bridge`;
     default:
       return tail(actor);
   }

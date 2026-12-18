@@ -46,5 +46,16 @@ services:
       - OIDC_ALLOWED_USERS=${OIDC_ALLOWED_USERS:-}
       - OIDC_ALLOWED_GROUPS=${OIDC_ALLOWED_GROUPS:-}
       - BRIDGE_HOST_TOKENS=${BRIDGE_HOST_TOKENS:-}
+      # The controller (docs/PHASE4.md section 2; steps in docs/RUNBOOK-controller.md).
+      # Both empty: the controller is off and nothing of it shows.
+      # BRIDGE_CONTROLLER_TOKEN: at least 32 characters, not a host token.
+      # BRIDGE_CONTROLLER_HOST: the one host whose session may be the controller (fyre).
+      - BRIDGE_CONTROLLER_TOKEN=${BRIDGE_CONTROLLER_TOKEN:-}
+      - BRIDGE_CONTROLLER_HOST=${BRIDGE_CONTROLLER_HOST:-}
+      # Optional limits; empty means the defaults (6, 30, 30 an hour; 4 open sessions).
+      - BRIDGE_CONTROLLER_LAUNCHES_PER_HOUR=${BRIDGE_CONTROLLER_LAUNCHES_PER_HOUR:-}
+      - BRIDGE_CONTROLLER_PROMPTS_PER_HOUR=${BRIDGE_CONTROLLER_PROMPTS_PER_HOUR:-}
+      - BRIDGE_CONTROLLER_ANSWERS_PER_HOUR=${BRIDGE_CONTROLLER_ANSWERS_PER_HOUR:-}
+      - BRIDGE_CONTROLLER_OPEN_SESSIONS=${BRIDGE_CONTROLLER_OPEN_SESSIONS:-}
       - TZ=Europe/London
     restart: always

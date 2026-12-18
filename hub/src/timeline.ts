@@ -2,7 +2,7 @@
 import { Session, excerpt } from './state';
 import { Registry, projectFields } from './registry';
 
-export type TransitionKind = 'started' | 'working' | 'asked' | 'finished' | 'ended' | 'dismissed';
+export type TransitionKind = 'started' | 'working' | 'asked' | 'finished' | 'ended' | 'dismissed' | 'interrupted';
 
 export const SUMMARY_MAX = 140;
 
@@ -15,6 +15,8 @@ export interface NewTransition {
   to_status: string;
   kind: TransitionKind;
   summary: string;
+  /** 4.1: `controller` on the transition its prompt caused. */
+  by?: string | null;
 }
 
 export interface Transition extends NewTransition {
@@ -35,6 +37,7 @@ export interface TimelineItem {
   project_id: string | null;
   project_name: string;
   colour: string | null;
+  by?: string;
 }
 
 /**
@@ -93,5 +96,6 @@ export function toItem(t: Transition, session: Session | undefined, reg: Registr
     project_id: pf ? pf.project_id : null,
     project_name: pf ? pf.project_name : '',
     colour: pf ? pf.colour : null,
+    ...(t.by ? { by: t.by } : {}),
   };
 }
