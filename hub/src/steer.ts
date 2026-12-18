@@ -334,8 +334,8 @@ export class Steering {
     return { ok: true, platform: a.hello.os.platform, agent: a };
   }
 
-  /** `POST /api/launches`. */
-  async launch(raw: string, username: string): Promise<Reply> {
+  /** `POST /api/launches`. 4.1: the controller's launches come through here too, with actor `controller`. */
+  async launch(raw: string, username: string, actor: 'controller' | null = null): Promise<Reply> {
     let o: unknown;
     try {
       o = JSON.parse(raw);
@@ -390,6 +390,7 @@ export class Steering {
       folder: null,
     };
     this.d.store.addLaunch(row);
+    if (actor) this.d.store.setLaunchActor(id, actor);
     this.d.log(`launch: ${logSafe(username)} ${id.slice(0, 8)} ${logSafe(host)} mode ${o.mode}${label ? ` label ${logSafe(label)}` : ''}${text ? ` (prompt ${text.length} characters)` : ''}`);
     const r = await this.d.live.request(
       host,

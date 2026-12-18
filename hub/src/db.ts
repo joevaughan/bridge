@@ -87,6 +87,8 @@ export interface AskRow {
   answered_at: string | null;
   delivered: number;
   delivered_at: string | null;
+  /** 4.1: `controller` when the controller answered; null for a person (and every row before 4.1). */
+  answered_actor?: string | null;
 }
 
 /** 2.3: a session started from the Bridge. Never the prompt's text: its length only. */
@@ -110,7 +112,46 @@ export interface LaunchRow {
   linked_at: string | null;
   /** fyre: `unverified` (from the agent), `verified` (the hub's check at the first hook event), or null. */
   folder: string | null;
+  /** 4.1: `controller` for a launch the controller made; null for a person's. */
+  actor?: string | null;
 }
+
+/** 4.1 (PHASE4.md 3.4): one row per act of the controller and per pause, resume and chat message. */
+export interface ControlLogRow {
+  id: number;
+  ts: string;
+  action: string;
+  host: string | null;
+  session_id: string | null;
+  target: string | null;
+  outcome: string;
+  /** For launch, prompt and answer: the text sent (at most 8,000 characters). Never logged. */
+  text: string | null;
+  /** 1 when the act counts against its hourly limit (it got past the pause and the limit). */
+  counted: number;
+  /** A person's username for pause, resume and chat_in; `controller` otherwise. */
+  by: string;
+}
+
+/** 4.1 (PHASE4.md 4.1): a chat message between Joe and the controller's session. */
+export interface ChatRow {
+  seq: number;
+  id: string;
+  sender: 'joe' | 'controller';
+  text: string;
+  at: string;
+  state: string | null;
+  code: string | null;
+  host: string | null;
+  session_id: string | null;
+  reply_to: string | null;
+  by: string | null;
+  delivered_at: string | null;
+  answered_at: string | null;
+}
+
+/** 4.1: the controller's record and chat are kept 30 days. */
+export const CONTROL_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** 2.3: one row per steering request. Never the prompt's text. */
 export interface SteerLogRow {
@@ -376,6 +417,29 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS review_comments_review ON review_comments (review);
     `);
+    // 4.1 (PHASE4.md 3.4, 4.1): the controller's record, its state (pause, the marked session) and chat.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS control_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL, action TEXT NOT NULL, host TEXT, session_id TEXT, target TEXT,
+        outcome TEXT NOT NULL, text TEXT, counted INTEGER NOT NULL DEFAULT 0, by TEXT NOT NULL DEFAULT 'controller'
+      );
+      CREATE INDEX IF NOT EXISTS control_log_ts ON control_log (ts);
+      CREATE TABLE IF NOT EXISTS controller_state (k TEXT PRIMARY KEY, v TEXT);
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL,
+        state TEXT, code TEXT, host TEXT, session_id TEXT, reply_to TEXT, by TEXT,
+        delivered_at TEXT, answered_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS chat_messages_at ON chat_messages (at);
+    `);
+    const acols = this.db.prepare('PRAGMA table_info(asks)').all() as Array<{ name: string }>;
+    if (!acols.some((c) => c.name === 'answered_actor')) this.db.exec('ALTER TABLE asks ADD COLUMN answered_actor TEXT');
+    const lacols = this.db.prepare('PRAGMA table_info(launches)').all() as Array<{ name: string }>;
+    if (!lacols.some((c) => c.name === 'actor')) this.db.exec('ALTER TABLE launches ADD COLUMN actor TEXT');
+    const tcols = this.db.prepare('PRAGMA table_info(transitions)').all() as Array<{ name: string }>;
+    if (!tcols.some((c) => c.name === 'by')) this.db.exec('ALTER TABLE transitions ADD COLUMN by TEXT');
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'need_agent')) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN need_agent TEXT NOT NULL DEFAULT ''");
@@ -431,7 +495,7 @@ export class Store {
       'INSERT OR REPLACE INTO hosts (host, last_seen, last_kind, token, shared_uses) VALUES (?, ?, ?, ?, ?)',
     );
     this.insertTransition = this.db.prepare(
-      'INSERT INTO transitions (ts, session_id, host, from_status, to_status, kind, summary) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO transitions (ts, session_id, host, from_status, to_status, kind, summary, by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     );
   }
 
@@ -620,14 +684,111 @@ export class Store {
   }
 
   /** Stores the answer of a pending ask. Returns false when it was not pending (answered or gone meanwhile). */
-  answerAsk(id: string, text: string | null, option: number | null, by: string, at: string): boolean {
+  answerAsk(id: string, text: string | null, option: number | null, by: string, at: string, actor: string | null = null): boolean {
     return (
       Number(
         this.db
-          .prepare("UPDATE asks SET state = 'answered', answer_text = ?, answer_option = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'pending'")
-          .run(text, option, by, at, id).changes,
+          .prepare("UPDATE asks SET state = 'answered', answer_text = ?, answer_option = ?, answered_by = ?, answered_at = ?, answered_actor = ? WHERE id = ? AND state = 'pending'")
+          .run(text, option, by, at, actor, id).changes,
       ) > 0
     );
+  }
+
+  /** 4.1: questions answered since `sinceIso`, newest first. */
+  answeredAsks(sinceIso: string, limit: number): AskRow[] {
+    return this.db
+      .prepare('SELECT * FROM asks WHERE answered_at IS NOT NULL AND answered_at >= ? ORDER BY answered_at DESC LIMIT ?')
+      .all(sinceIso, limit) as unknown as AskRow[];
+  }
+
+  /** 4.1: unread reports of these kinds, not cleared, oldest first. */
+  unreadReports(kinds: string[], limit: number): ReportRow[] {
+    return this.db
+      .prepare(`SELECT * FROM reports WHERE read_at IS NULL AND cleared = 0 AND kind IN (${kinds.map(() => '?').join(',')}) ORDER BY seq LIMIT ?`)
+      .all(...kinds, limit) as unknown as ReportRow[];
+  }
+
+  // ---- 4.1: the controller ----
+
+  addControlLog(r: Omit<ControlLogRow, 'id'>): number {
+    const x = this.db
+      .prepare('INSERT INTO control_log (ts, action, host, session_id, target, outcome, text, counted, by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.ts, r.action, r.host, r.session_id, r.target, r.outcome, r.text, r.counted, r.by);
+    return Number(x.lastInsertRowid);
+  }
+
+  /** Newest first; `before` an exclusive id. */
+  listControlLog(limit: number, before?: number): ControlLogRow[] {
+    return (
+      before === undefined
+        ? this.db.prepare('SELECT * FROM control_log ORDER BY id DESC LIMIT ?').all(limit)
+        : this.db.prepare('SELECT * FROM control_log WHERE id < ? ORDER BY id DESC LIMIT ?').all(before, limit)
+    ) as unknown as ControlLogRow[];
+  }
+
+  /** Counted acts of these actions since `sinceIso`, oldest first (their times). */
+  countedActs(actions: string[], sinceIso: string): string[] {
+    return (
+      this.db
+        .prepare(`SELECT ts FROM control_log WHERE counted = 1 AND ts > ? AND action IN (${actions.map(() => '?').join(',')}) ORDER BY ts`)
+        .all(sinceIso, ...actions) as Array<{ ts: string }>
+    ).map((r) => r.ts);
+  }
+
+  getControllerState(k: string): string | null {
+    const r = this.db.prepare('SELECT v FROM controller_state WHERE k = ?').get(k) as { v: string | null } | undefined;
+    return r ? r.v : null;
+  }
+
+  setControllerState(k: string, v: string | null): void {
+    this.db.prepare('INSERT OR REPLACE INTO controller_state (k, v) VALUES (?, ?)').run(k, v);
+  }
+
+  /** Launches the controller made (newest first). */
+  controllerLaunches(sinceIso: string): LaunchRow[] {
+    return this.db.prepare("SELECT * FROM launches WHERE actor = 'controller' AND created_at >= ? ORDER BY created_at DESC").all(sinceIso) as unknown as LaunchRow[];
+  }
+
+  setLaunchActor(id: string, actor: string): void {
+    this.db.prepare('UPDATE launches SET actor = ? WHERE id = ?').run(actor, id);
+  }
+
+  addChat(r: Omit<ChatRow, 'seq'>): void {
+    this.db
+      .prepare('INSERT INTO chat_messages (id, sender, text, at, state, code, host, session_id, reply_to, by, delivered_at, answered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.id, r.sender, r.text, r.at, r.state, r.code, r.host, r.session_id, r.reply_to, r.by, r.delivered_at, r.answered_at);
+  }
+
+  getChat(id: string): ChatRow | null {
+    return (this.db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(id) as unknown as ChatRow | undefined) ?? null;
+  }
+
+  updateChat(id: string, f: Partial<Pick<ChatRow, 'state' | 'code' | 'delivered_at' | 'answered_at'>>): void {
+    const keys = Object.keys(f) as Array<keyof typeof f>;
+    if (keys.length === 0) return;
+    this.db.prepare(`UPDATE chat_messages SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k] ?? null), id);
+  }
+
+  /** Newest first; `beforeSeq` exclusive. */
+  listChat(limit: number, beforeSeq?: number): ChatRow[] {
+    return (
+      beforeSeq === undefined
+        ? this.db.prepare('SELECT * FROM chat_messages ORDER BY seq DESC LIMIT ?').all(limit)
+        : this.db.prepare('SELECT * FROM chat_messages WHERE seq < ? ORDER BY seq DESC LIMIT ?').all(beforeSeq, limit)
+    ) as unknown as ChatRow[];
+  }
+
+  /** Joe's messages in these states, oldest first. */
+  chatInStates(states: string[]): ChatRow[] {
+    return this.db
+      .prepare(`SELECT * FROM chat_messages WHERE sender = 'joe' AND state IN (${states.map(() => '?').join(',')}) ORDER BY seq`)
+      .all(...states) as unknown as ChatRow[];
+  }
+
+  pruneControl(nowMs: number): void {
+    const cutoff = new Date(nowMs - CONTROL_RETAIN_MS).toISOString();
+    this.db.prepare('DELETE FROM control_log WHERE ts < ?').run(cutoff);
+    this.db.prepare('DELETE FROM chat_messages WHERE at < ?').run(cutoff);
   }
 
   /** Answered, not yet handed to the server. */
@@ -1040,7 +1201,7 @@ export class Store {
 
   /** Records a transition and returns it with its id. */
   saveTransition(t: NewTransition): Transition {
-    const r = this.insertTransition.run(t.ts, t.session_id, t.host, t.from_status, t.to_status, t.kind, t.summary);
+    const r = this.insertTransition.run(t.ts, t.session_id, t.host, t.from_status, t.to_status, t.kind, t.summary, t.by ?? null);
     return { ...t, id: Number(r.lastInsertRowid) };
   }
 
@@ -1051,6 +1212,11 @@ export class Store {
         ? this.db.prepare('SELECT * FROM transitions ORDER BY id DESC LIMIT ?').all(limit)
         : this.db.prepare('SELECT * FROM transitions WHERE id < ? ORDER BY id DESC LIMIT ?').all(before, limit);
     return rows as unknown as Transition[];
+  }
+
+  /** 4.1: a session's latest transitions, newest first. */
+  sessionTransitions(sessionId: string, limit: number): Transition[] {
+    return this.db.prepare('SELECT * FROM transitions WHERE session_id = ? ORDER BY id DESC LIMIT ?').all(sessionId, limit) as unknown as Transition[];
   }
 
   countTransitions(): number {
