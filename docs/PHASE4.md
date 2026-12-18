@@ -129,9 +129,11 @@ the tools work, there is no marked session and no chat.
   questions (with full text and options), unread reports, pending reviews
   (title and ask only, no file text), and its last 20 timeline items.
 - `GET /control/questions/<id>` → one `ask` question in full.
-- `GET /control/places` → hosts with `launch` (`modes` cut down to those
-  the controller may use, `roots`), and the registry's projects with their
-  hosts and folders.
+- `GET /control/places` →
+  `{"hosts":[{"host","online","can":{"launch","steer"},"launch":{"modes",
+  "default_mode","roots"}|null}],"projects":[{"id","name",
+  "hosts":[{"host","folder"}]}]}`, with `modes` cut down to those the
+  controller may use.
 
 Ended sessions are listed for 24 hours. The controller's own session is
 marked `"self":true`.
@@ -139,7 +141,9 @@ marked `"self":true`.
 ### 3.3 Acting
 
 Each act is refused with `423 {"error":"paused"}` while paused, and with
-`429 {"error":"limit","limit":<name>,"retry_after_s":n}` over a limit.
+`429 {"error":"limit","limit":<name>,"retry_after_s":n}` over a limit. An
+act counts against its hourly limit only when it reached a host or its
+outcome is unknown; a refusal does not count.
 
 - `POST /control/launches` `{"host","cwd","mode","project","role","prompt"}`
   → as `POST /api/launches`, with: `mode` must be `default` or `plan` and
@@ -157,9 +161,12 @@ Each act is refused with `423 {"error":"paused"}` while paused, and with
   answers an `ask` question (2.2) that is pending; `409 not_pending`
   otherwise. Stored with `by:"controller"`. The asking session's tool
   result begins: `Answer from the Bridge's controller (Joe's agent), not
-  typed by Joe:`. The tool server on the asking host needs no change for
-  this: the hub puts the line at the start of the answer text it hands
-  over.
+  typed by Joe:`. The hub's answer to the asking host carries
+  `"by":"controller"` and puts that line at the start of the text;
+  `bridge_mcp.py` words its result from `by` and never calls such an answer
+  Joe's. (A host whose tools are older than 4.1 shows the line inside an
+  answer it still labels as Joe's: reinstall the tools on every host when
+  4.1 goes in.)
 
 There is no route for anything in safety rule 2.
 
@@ -184,9 +191,11 @@ Person routes, with `X-Bridge-Action` and the `Origin` rule as in 2.2.
 - `GET /api/controller/activity?before=<id>` → the record, newest first,
   50 a page, with the text.
 - Sessions gain `"controller":true` (the controller's own session) and
-  `"started_by":"controller"`; a question answered by the controller shows
-  `"by":"controller"`; timeline items for its prompts and interrupts carry
-  `"by":"controller"`.
+  `"started_by":"controller"`, and `"answered_by_controller"` (its most
+  recent question the controller answered in the last 24 hours, with the
+  answer, or null); timeline items for its prompts and interrupts carry
+  `"by":"controller"` (an interrupt from the Bridge is a timeline item of
+  kind `interrupted`, a person's too).
 - SSE to persons: `controller` (state changed; no text) and `chat`
   `{"id"}` (no text; the page fetches).
 
@@ -196,7 +205,8 @@ A chat message from the Bridge is a prompt typed into the controller's
 session, and the reply is what that session says at the end of that turn.
 
 - `POST /api/controller/chat` (`X-Bridge-Action: chat`) `{"text"}` (1 to
-  8,000 characters) → `201 {"message":{"id","from":"joe","text","at",
+  7,974 characters: a prompt may have 8,000 and the prefix takes 26;
+  `GET /api/controller` gives the number as `chat_max`) → `201 {"message":{"id","from":"joe","text","at",
   "state":"sent"}}`. Refused with `409 no_session` when no session is
   marked, `409 not_steerable` when the hub cannot type into it, and
   `409 busy` while an earlier chat message has no reply yet.
@@ -289,7 +299,8 @@ Instructions given to the model (the server's `instructions`), in substance:
 - **Cards and timeline**: the controller's own session carries a
   "Controller" mark; a session it started says "started by the controller";
   its prompts and interrupts read "Controller: …" on the timeline; a
-  question it answered shows "Answered by the controller" with the answer.
+  session whose question it answered shows "Controller answered a
+  question" for a day, opening to the question and the answer.
 - A change of pause state shows at once on every open page (SSE).
 
 ## 7. agent-shell on fyre (built by the fyre session)
