@@ -178,19 +178,19 @@ test('same id twice is harmless; revises numbers versions in a thread; unknown o
     const k = conn(c);
     const feng = conn(c, 'feng');
     const v1 = reviewBody();
-    assert.deepEqual((await submit(k, v1)).body, { state: 'pending', id: v1.id, version: 1 });
-    assert.deepEqual((await submit(k, v1)).body, { state: 'pending', id: v1.id, version: 1 }, 'again');
+    assert.deepEqual((await submit(k, v1)).body, { state: 'pending', id: v1.id, version: 1, need: [] });
+    assert.deepEqual((await submit(k, v1)).body, { state: 'pending', id: v1.id, version: 1, need: [] }, 'again');
     const v2 = reviewBody({ revises: v1.id, title: 'Chapter 4, third draft' });
-    assert.deepEqual((await submit(k, v2)).body, { state: 'pending', id: v2.id, version: 2 });
+    assert.deepEqual((await submit(k, v2)).body, { state: 'pending', id: v2.id, version: 2, need: [] });
     const v3 = reviewBody({ revises: v2.id });
     assert.equal((await submit(k, v3)).body.version, 3, 'revising any version of the thread');
     const unknown = reviewBody({ revises: crypto.randomUUID() });
-    assert.deepEqual((await submit(k, unknown)).body, { state: 'pending', id: unknown.id, version: 1, revises: 'unknown' });
+    assert.deepEqual((await submit(k, unknown)).body, { state: 'pending', id: unknown.id, version: 1, need: [], revises: 'unknown' });
     const junk = reviewBody({ revises: 'not-an-id' });
-    assert.deepEqual((await submit(k, junk)).body, { state: 'pending', id: junk.id, version: 1, revises: 'unknown' });
+    assert.deepEqual((await submit(k, junk)).body, { state: 'pending', id: junk.id, version: 1, need: [], revises: 'unknown' });
     // Another host's id: exactly as unknown.
     const theirs = reviewBody({ revises: v1.id });
-    assert.deepEqual((await submit(feng, theirs)).body, { state: 'pending', id: theirs.id, version: 1, revises: 'unknown' });
+    assert.deepEqual((await submit(feng, theirs)).body, { state: 'pending', id: theirs.id, version: 1, need: [], revises: 'unknown' });
     // The same id from another host is refused like a foreign id.
     const unknownPoll = await poll(feng, crypto.randomUUID(), '?wait=0');
     assert.deepEqual(unknownPoll, { status: 404, body: { error: 'not_found' } });
@@ -243,8 +243,8 @@ test('long poll: held, woken by the verdict; ?wait=0 answers at once; the answer
       note: 'Tighten the opening.',
       comments: [{ path: 'chapters/04.md', line: 3, quote: 'The rain had not stopped for three days.', text: 'Too slow here.' }],
       files: [
-        { path: 'chapters/04.md', sha256: sha(CHAPTER), edited: true, text: CHAPTER, edited_text: CHAPTER.replace('three', 'four') },
-        { path: 'notes.txt', sha256: sha('Notes\r\n'), edited: false },
+        { kind: 'text', path: 'chapters/04.md', sha256: sha(CHAPTER), edited: true, text: CHAPTER, edited_text: CHAPTER.replace('three', 'four') },
+        { kind: 'text', path: 'notes.txt', sha256: sha('Notes\r\n'), edited: false },
       ],
     });
     assert.equal((await get(c, `/api/reviews/${b.id}`)).body.delivered, true);
@@ -430,17 +430,17 @@ test('person API: cookie only (host tokens 403), the action header and Origin on
     await verdict(c, ids[0], { verdict: 'approved' });
     const list = (await get(c, '/api/reviews')).body.items;
     assert.deepEqual(list.map((x: any) => x.title), ['T2', 'T1', 'T0']);
-    assert.deepEqual(Object.keys(list[0]), ['id', 'thread', 'version', 'host', 'session_id', 'label', 'cwd', 'project_id', 'project_name', 'workspace_id', 'workspace_name', 'colour', 'slot', 'agent', 'title', 'ask', 'state', 'waiting', 'verdict', 'files', 'comments', 'at', 'answered_at']);
+    assert.deepEqual(Object.keys(list[0]), ['id', 'thread', 'version', 'host', 'session_id', 'label', 'cwd', 'project_id', 'project_name', 'workspace_id', 'workspace_name', 'colour', 'slot', 'agent', 'title', 'ask', 'state', 'waiting', 'verdict', 'files', 'audio', 'comments', 'at', 'answered_at']);
     assert.deepEqual(list[0].files, [
-      { position: 0, path: 'chapters/04.md', label: 'Chapter 4', bytes: Buffer.byteLength(CHAPTER), edited: false },
-      { position: 1, path: 'notes.txt', label: null, bytes: 7, edited: false },
+      { position: 0, kind: 'text', path: 'chapters/04.md', label: 'Chapter 4', bytes: Buffer.byteLength(CHAPTER), edited: false },
+      { position: 1, kind: 'text', path: 'notes.txt', label: null, bytes: 7, edited: false },
     ]);
     assert.ok(!JSON.stringify(list).includes('The rain'), 'no file text in the list');
     assert.deepEqual((await get(c, '/api/reviews?state=pending')).body.items.map((x: any) => x.title), ['T2', 'T1']);
     assert.deepEqual((await get(c, `/api/reviews?before=${ids[2]}&limit=1`)).body.items.map((x: any) => x.title), ['T1']);
     for (const q of ['?state=open', '?limit=0', '?limit=201', '?before=nope', '?state=all&state=pending']) assert.equal((await get(c, '/api/reviews' + q)).status, 400, q);
     const full = (await get(c, `/api/reviews/${ids[1]}`)).body;
-    assert.deepEqual(full.files[0], { position: 0, path: 'chapters/04.md', label: 'Chapter 4', bytes: Buffer.byteLength(CHAPTER), sha256: sha(CHAPTER), eol: 'lf', edited: false, text: CHAPTER, edited_text: null });
+    assert.deepEqual(full.files[0], { position: 0, kind: 'text', path: 'chapters/04.md', label: 'Chapter 4', bytes: Buffer.byteLength(CHAPTER), sha256: sha(CHAPTER), eol: 'lf', edited: false, text: CHAPTER, edited_text: null });
     assert.equal((await get(c, `/api/reviews/${crypto.randomUUID()}`)).status, 404);
     // Host tokens: 403 on every route; no cookie: 401.
     for (const p of ['/api/reviews', `/api/reviews/${ids[1]}`]) {
@@ -499,7 +499,7 @@ test('sessions carry review for a person only; needing you for both; the SSE rev
     await submit(k, b2);
     await submit(k, b3);
     const ps = (await get(c, '/api/sessions')).body.sessions[0];
-    assert.deepEqual(ps.review, { id: b2.id, title: 'R2', version: 1, files: 2, agent: null, since: ps.review.since, waiting: false });
+    assert.deepEqual(ps.review, { id: b2.id, title: 'R2', version: 1, files: 2, audio: 0, duration: null, agent: null, since: ps.review.since, waiting: false });
     assert.equal(ps.reviews_pending, 2);
     assert.equal(ps.needs_you, true);
     assert.equal(ps.status, 'done', 'a person sees the hook status');
@@ -539,7 +539,7 @@ test('a pending review survives a hub restart (waiting false until a poll); the 
     assert.equal(c.app.reviews.stats().pending, 1);
     const item = (await get(c, '/api/reviews')).body.items[0];
     assert.deepEqual([item.id, item.state, item.waiting], [b.id, 'pending', false]);
-    assert.deepEqual((await submit(conn(c), b)).body, { state: 'pending', id: b.id, version: 1 }, 're-POST');
+    assert.deepEqual((await submit(conn(c), b)).body, { state: 'pending', id: b.id, version: 1, need: [] }, 're-POST');
     const held = poll(conn(c), b.id);
     await waitUntil(() => c.app.reviews.stats().held === 1);
     await verdict(c, b.id, { verdict: 'approved' });

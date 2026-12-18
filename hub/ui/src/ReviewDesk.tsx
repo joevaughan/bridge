@@ -9,6 +9,9 @@ import { Exact } from './RequestCard';
 import { unauthorized } from './auth';
 import { decorate, isMarkdown, pointToSource, render, selectionRange, tidyRange, type Block, type Insert, type Mark, type Piece } from './mdrender';
 import { addedRanges, deletions, mapAtoB, mapBtoA, normalize, wordDiff, withEol, type Op } from './textdiff';
+import { AudioDesk, type EditOps } from './AudioDesk';
+import { parseEdit, type AudioEdit } from './audio';
+import { mix } from './colour';
 import {
   askerWords,
   DRAFT_SAVED,
@@ -84,6 +87,9 @@ export function ReviewDesk({ id, sessions, projects, refresh, onClose, onOpen }:
   const [drafts, setDrafts] = useState<Record<number, string | null>>({});
   const [saves, setSaves] = useState<Record<number, DraftState>>({});
   const [comments, setComments] = useState<ReviewComment[]>([]);
+  // 3.2: the audio files' edit lists, and how their saving goes (one state for all of them).
+  const [edits, setEdits] = useState<AudioEdit[]>([]);
+  const [editSave, setEditSave] = useState<{ busy: number; why: string; touched: boolean }>({ busy: 0, why: '', touched: false });
   const [verdict, setVerdict] = useState<VerdictState>(VERDICT_IDLE);
   const [note, setNote] = useState('');
   const [now, setNow] = useState(Date.now());
@@ -108,11 +114,13 @@ export function ReviewDesk({ id, sessions, projects, refresh, onClose, onOpen }:
       for (const f of rv.files) d[f.position] = f.edited_text === null ? null : normalize(f.edited_text).text;
       setDrafts(d);
       setComments(rv.comments);
+      setEdits(rv.files.flatMap((x) => x.edits));
       setNote(rv.state === 'answered' ? rv.note : '');
       setView(rv.version > 1 && rv.state === 'pending' ? 'changes' : 'read');
     } else if (rv.state !== 'pending') {
       // Answered or gone elsewhere: what is stored now is what counts.
       setComments(rv.comments);
+      setEdits(rv.files.flatMap((x) => x.edits));
     }
   };
   useEffect(() => {
@@ -197,6 +205,41 @@ export function ReviewDesk({ id, sessions, projects, refresh, onClose, onOpen }:
     };
   }, []);
 
+  // ---- audio edits: each saved as it is made (section 10.2) ------------------------------------
+  const editOps: EditOps = useMemo(() => {
+    const run = async (method: string, path: string, body?: unknown) => {
+      setEditSave((s) => ({ busy: s.busy + 1, why: s.why, touched: true }));
+      const r = await send(method, `${base(id)}${path}`, 'review', body);
+      const ok = r.status >= 200 && r.status < 300;
+      const why = ok ? '' : saveFailure(r.status, r.json);
+      setEditSave((s) => ({ busy: Math.max(0, s.busy - 1), why: ok ? '' : why, touched: true }));
+      return { ok, why, json: r.json, status: r.status };
+    };
+    const said = (why: string, status: number) => (status === 409 ? 'The review is no longer open: nothing more can be added.' : `Not saved: ${why}.`);
+    return {
+      add: async (body) => {
+        const r = await run('POST', '/edits', body);
+        const e = r.ok ? parseEdit(r.json, body.position) : null;
+        if (!e) return r.ok ? 'The hub answered, but not with the edit. Reload to see what was stored.' : said(r.why, r.status);
+        setEdits((l) => [...l.filter((x) => x.id !== e.id), e]);
+        return '';
+      },
+      update: async (e, patch) => {
+        const r = await run('PUT', `/edits/${encodeURIComponent(e.id)}`, patch);
+        if (!r.ok) return said(r.why, r.status);
+        const n = parseEdit(r.json, e.position) ?? { ...e, ...patch };
+        setEdits((l) => l.map((x) => (x.id === e.id ? n : x)));
+        return '';
+      },
+      remove: async (e) => {
+        const r = await run('DELETE', `/edits/${encodeURIComponent(e.id)}`);
+        if (!r.ok && r.status !== 404) return said(r.why, r.status);
+        setEdits((l) => l.filter((x) => x.id !== e.id));
+        return '';
+      },
+    };
+  }, [id]);
+
   // ---- the verdict -------------------------------------------------------------------------
   const vRef = useRef(verdict);
   vRef.current = verdict;
@@ -265,13 +308,34 @@ export function ReviewDesk({ id, sessions, projects, refresh, onClose, onOpen }:
   const prevFile = prevReview?.files.find((x) => x.path === f.path);
   const sent = verdict.phase === 'sending' || verdict.phase === 'sent' || verdict.phase === 'final';
   const editable = review.state === 'pending' && verdict.phase !== 'sending' && verdict.phase !== 'sent' && verdict.phase !== 'final';
-  const anyEdits = review.files.some((x) => drafts[x.position] != null);
+  const anyEdits = review.files.some((x) => x.kind === 'text' && drafts[x.position] != null);
   const who = whoOf(review, sessions, projects);
-  const status = draftWords(review.files.map((x) => saves[x.position] ?? DRAFT_SAVED));
-  const showStatus = review.state === 'pending' && (anyEdits || Object.keys(saves).length > 0);
+  const editState: DraftState = editSave.why ? { status: 'failed', again: false, why: editSave.why } : editSave.busy ? { status: 'saving', again: false, why: '' } : DRAFT_SAVED;
+  const status = draftWords([...review.files.map((x) => saves[x.position] ?? DRAFT_SAVED), editState]);
+  const showStatus = review.state === 'pending' && (anyEdits || Object.keys(saves).length > 0 || editSave.touched);
+  const isAudio = f.kind === 'audio';
+  const hasAudio = review.files.some((x) => x.kind === 'audio');
+  const audioEdits = edits.length;
+  const prevAudio = prevReview && isAudio ? prevReview.files.find((x) => x.path === f.path && x.kind === 'audio') ?? null : null;
+
+  const verdictPanel = (
+    <VerdictPanel
+      review={review}
+      verdict={verdict}
+      note={note}
+      setNote={setNote}
+      anyEdits={anyEdits}
+      audio={hasAudio ? { edits: audioEdits } : null}
+      editable={editable}
+      sent={sent}
+      now={now}
+      choose={(v) => dispatch({ t: 'choose', verdict: v, note, now: Date.now() })}
+      undo={() => dispatch({ t: 'undo' })}
+    />
+  );
 
   return (
-    <div class="desk" data-review-id={review.id}>
+    <div class={'desk' + (isAudio ? ' is-audio' : '')} data-review-id={review.id} style={{ '--pc': who.colour, '--pcbg': mix(who.colour, '#0B1020', 0.78), '--pctext': mix(who.colour, '#FFFFFF', 0.3) }}>
       <DeskHead onClose={onClose}>
         <div class="desk-id">
           <p class="desk-who">
@@ -301,13 +365,13 @@ export function ReviewDesk({ id, sessions, projects, refresh, onClose, onOpen }:
             </button>
           ))}
         </div>
-        <div class="desk-views" role="group" aria-label="View">
+        {!isAudio && <div class="desk-views" role="group" aria-label="View">
           {(['read', 'changes', 'source'] as View[]).map((v) => (
             <button key={v} type="button" class={'desk-view' + (view === v ? ' on' : '')} aria-pressed={view === v} data-view={v} onClick={() => setView(v)}>
               {v === 'read' ? 'Read' : v === 'changes' ? 'Changes' : 'Source'}
             </button>
           ))}
-        </div>
+        </div>}
         {showStatus && (
           <span class={'desk-save ' + status.cls} role="status" aria-live="polite" data-save={status.cls}>
             {status.text}
@@ -317,9 +381,10 @@ export function ReviewDesk({ id, sessions, projects, refresh, onClose, onOpen }:
       {review.files.length > 1 && (
         <div class="desk-files" role="tablist" aria-label="Files">
           {review.files.map((x, k) => {
-            const marked = drafts[x.position] != null || comments.some((c) => c.path === x.path);
+            const marked = drafts[x.position] != null || comments.some((c) => c.path === x.path) || edits.some((e) => e.position === x.position);
             return (
               <button key={x.position} type="button" role="tab" aria-selected={k === fileIdx} class={'desk-file' + (k === fileIdx ? ' on' : '')} onClick={() => setFileIdx(k)} title={x.path}>
+                {x.kind === 'audio' && <AudioIcon />}
                 <Exact text={fileLabel(x)} />
                 {marked && <i class="desk-filemark" aria-label=" (has comments or edits)" />}
               </button>
@@ -327,37 +392,52 @@ export function ReviewDesk({ id, sessions, projects, refresh, onClose, onOpen }:
           })}
         </div>
       )}
-      <FileDesk
-        key={review.id + ':' + f.position}
-        review={review}
-        f={f}
-        draft={drafts[f.position] ?? null}
-        setDraft={(t) => setDraft(f, t)}
-        comments={comments}
-        setComments={setComments}
-        editable={editable}
-        view={view}
-        mode={mode}
-        setMode={setMode}
-        prevVersion={prev?.version ?? 0}
-        prevFile={prevFile ?? null}
-        prevLoading={!!prev && !prevReview}
-        earlier={review.versions.filter((v) => v.version < review.version).map((v) => earlier[v.id]).filter((x): x is Review => !!x)}
-      >
-        <VerdictPanel
+      {isAudio ? (
+        <AudioDesk
+          key={review.id + ':' + f.position}
           review={review}
-          verdict={verdict}
-          note={note}
-          setNote={setNote}
-          anyEdits={anyEdits}
+          f={f}
+          colour={who.colour}
           editable={editable}
-          sent={sent}
-          now={now}
-          choose={(v) => dispatch({ t: 'choose', verdict: v, note, now: Date.now() })}
-          undo={() => dispatch({ t: 'undo' })}
-        />
-      </FileDesk>
+          edits={edits.filter((e) => e.position === f.position)}
+          prevVersion={prev?.version ?? 0}
+          prevId={prevReview?.id ?? null}
+          prevFile={prevAudio}
+          prevLoading={!!prev && !prevReview}
+          ops={editOps}
+        >
+          {verdictPanel}
+        </AudioDesk>
+      ) : (
+        <FileDesk
+          key={review.id + ':' + f.position}
+          review={review}
+          f={f}
+          draft={drafts[f.position] ?? null}
+          setDraft={(t) => setDraft(f, t)}
+          comments={comments}
+          setComments={setComments}
+          editable={editable}
+          view={view}
+          mode={mode}
+          setMode={setMode}
+          prevVersion={prev?.version ?? 0}
+          prevFile={prevFile ?? null}
+          prevLoading={!!prev && !prevReview}
+          earlier={review.versions.filter((v) => v.version < review.version).map((v) => earlier[v.id]).filter((x): x is Review => !!x)}
+        >
+          {verdictPanel}
+        </FileDesk>
+      )}
     </div>
+  );
+}
+
+function AudioIcon() {
+  return (
+    <svg class="desk-fileic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+      <path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2" />
+    </svg>
   );
 }
 
@@ -969,6 +1049,8 @@ function VerdictPanel(p: {
   note: string;
   setNote: (s: string) => void;
   anyEdits: boolean;
+  /** 3.2: the review holds audio; how many audio edits there are. */
+  audio: { edits: number } | null;
   editable: boolean;
   sent: boolean;
   now: number;
@@ -1037,20 +1119,44 @@ function VerdictPanel(p: {
             {verdict.error}
           </p>
         )}
-        <div class="desk-verdicts">
-          <button type="button" class="desk-approve" data-verdict="approved" onClick={() => p.choose('approved')}>
-            {p.anyEdits ? 'Approve with my edits' : 'Approve'}
-          </button>
-          <div class="desk-row2">
-            <button type="button" class="desk-btn" data-verdict="changes" onClick={() => p.choose('changes')}>
-              Request changes
+        {p.audio && p.audio.edits > 0 ? (
+          // 11.1: with an edit list, sending it is the main thing (it is "request changes").
+          <div class="desk-verdicts">
+            <button type="button" class="desk-approve" data-verdict="changes" onClick={() => p.choose('changes')}>
+              Send the edit list
             </button>
-            <button type="button" class="desk-btn ghost" data-verdict="rejected" onClick={() => p.choose('rejected')}>
-              Reject
-            </button>
+            <div class="desk-row2">
+              <button type="button" class="desk-btn" data-verdict="approved" onClick={() => p.choose('approved')}>
+                {p.anyEdits ? 'Approve with my text edits' : 'Approve as it is'}
+              </button>
+              <button type="button" class="desk-btn ghost" data-verdict="rejected" onClick={() => p.choose('rejected')}>
+                Reject
+              </button>
+            </div>
           </div>
-        </div>
-        <p class="desk-quiet">The session gets your verdict, note, comments and edits. It applies your edits to its own files.</p>
+        ) : (
+          <div class="desk-verdicts">
+            <button type="button" class="desk-approve" data-verdict="approved" onClick={() => p.choose('approved')}>
+              {p.anyEdits ? 'Approve with my edits' : p.audio ? 'Approve as it is' : 'Approve'}
+            </button>
+            <div class="desk-row2">
+              <button type="button" class="desk-btn" data-verdict="changes" onClick={() => p.choose('changes')}>
+                Request changes
+              </button>
+              <button type="button" class="desk-btn ghost" data-verdict="rejected" onClick={() => p.choose('rejected')}>
+                Reject
+              </button>
+            </div>
+          </div>
+        )}
+        {p.audio ? (
+          <p class="desk-quiet" data-audio-foot="">
+            Edits are a list of requests. Nothing is rendered until the agent makes the next version.
+            {p.anyEdits ? ' Your text edits go with them; the session applies those to its own files.' : ''}
+          </p>
+        ) : (
+          <p class="desk-quiet">The session gets your verdict, note, comments and edits. It applies your edits to its own files.</p>
+        )}
       </>
     );
   }

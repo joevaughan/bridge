@@ -59,6 +59,12 @@
 //   POST /__dev/review?comment=fail|ok          new comments fail with 500
 //   POST /__dev/review?reset=1                  defaults, log cleared, worlds rebuilt
 //   GET  /__dev/reviews                         {log:[what the browser sent], reviews:[as stored]}
+// Phase 3.2 (scenarios "rich" and "audio"): the producer on fyre (session au-producer) waits on v2
+// of an episode's mix (v1 answered with a cut, a note and a re-render). v2 holds the mix (no peaks:
+// the browser makes them), the script as text, and stings.wav (no timeline). The audio is a WAV
+// synthesised in review-audio.mjs. GET …/files/<n>/audio (Range), PUT …/media, edits as 10.2.
+//   POST /__dev/review?edit=fail|ok             edit saves (POST/PUT/DELETE …/edits) fail with 500
+//   POST /__dev/review?audio=404|bad|ok         audio answered 404 (as pruned), or bytes no browser plays
 //
 // Phase 2.3 (signed in): hosts carry `can` / `launch` (pyra launches and steers, feng steers,
 // fyre neither); sessions on pyra and feng carry `steer`. Launches: a folder under
@@ -81,6 +87,7 @@ import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
 import { decideScenario } from './decide-fixtures.mjs';
 import { session as makeSession } from './fixtures.mjs';
+import { audioDev, audioReviewsFor, resetAudioDev, serveAudio } from './review-audio.mjs';
 import { pendingCount, resetReviewDev, reviewApi, reviewDev, reviewLog, reviewsFor, sessionReview } from './review-mock.mjs';
 import { capsFor, dirs, folders, launch, launches, launchLog, publicLaunch, resetSteer, STEER_HOSTS, steerDev, steerLog, steerOp, trust } from './steer-mock.mjs';
 import { askSessions, asksFor, liveReport, orphanAsksFor, reportsFor, requestsFor, undeliveredFor } from './ask-fixtures.mjs';
@@ -91,8 +98,8 @@ const DEFAULT_SCENARIO = process.env.SCENARIO || 'rich';
 const DIST = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const PUBLIC = resolve(fileURLToPath(new URL('../../public/', import.meta.url)));
 const AUTH_MODES = new Set(['off', 'signedin', 'signedout', 'nohold']);
-export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror', 'decide', 'review']);
+export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror', 'decide', 'review', 'audio']);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.json': 'application/json' };
 
 // ---- one world per scenario ---------------------------------------------------
@@ -134,6 +141,12 @@ function world(name) {
       const ed = makeSession(registry, now, { id: 'rv-editor', pid: 'quills-and-swoon', host: 'fyre', label: 'quills-and-swoon/editor', cwd: 'E:\\src\\veoj\\quills-and-swoon', status: 'done', since: 14, prompt: 'Revise chapter 4 from the notes and submit it for review', detail: 'Submitted chapter 4 (v2) for review.' });
       sessions.push(ed);
       reviews = reviewsFor(now, ed.id);
+    }
+    // 3.2: the producer on fyre waits on v2 of an episode's mix ("rich" and "audio").
+    if (rich || name === 'audio') {
+      const pr = makeSession(registry, now, { id: 'au-producer', pid: 'sparks-and-shrapnel', host: 'fyre', label: 'sparks-and-shrapnel/producer', cwd: 'E:\\src\\veoj\\Lattice-Studio', status: 'done', since: 6, prompt: 'Apply the edit list to S01E01 and submit the new mix', detail: 'Submitted the S01E01 mix (v2) for review.' });
+      sessions.push(pr);
+      reviews = [...reviews, ...audioReviewsFor(now, pr.id)];
     }
     worlds.set(name, { name, registry, sessions, requests, asks, reports, orphans, undelivered, reviews, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
   }
@@ -402,17 +415,21 @@ const server = createServer(async (req, res) => {
     const q = url.searchParams;
     if (q.get('reset') === '1') {
       resetReviewDev();
+      resetAudioDev();
       worlds.delete('rich');
       worlds.delete('review');
+      worlds.delete('audio');
     }
+    if (q.has('edit')) audioDev.edit = q.get('edit') === 'fail' ? 'fail' : 'ok';
+    if (q.has('audio')) audioDev.audio = ['404', 'bad'].includes(q.get('audio')) ? q.get('audio') : 'ok';
     if (q.has('verdict')) reviewDev.verdict = ['ok', '409', '410', '500'].includes(q.get('verdict')) ? q.get('verdict') : 'ok';
     if (q.has('save')) reviewDev.save = q.get('save') === 'fail' ? 'fail' : 'ok';
     if (q.has('comment')) reviewDev.comment = q.get('comment') === 'fail' ? 'fail' : 'ok';
-    return json(res, 200, { ...reviewDev });
+    return json(res, 200, { ...reviewDev, ...audioDev });
   }
   if (p === '/__dev/reviews' && req.method === 'GET') {
     const w = world(url.searchParams.get('scenario') || scenarioOf(req));
-    return json(res, 200, { log: reviewLog, reviews: w.reviews });
+    return json(res, 200, { log: reviewLog, reviews: w.reviews.map((r) => ({ ...r, files: r.files.map(({ _bytes, ...f }) => f) })) });
   }
   if (p === '/__dev/steer' && req.method === 'POST') {
     const q = url.searchParams;
@@ -593,6 +610,8 @@ const server = createServer(async (req, res) => {
     // ---- 3.1 reviews ----
     if (p === '/api/reviews' || p.startsWith('/api/reviews/')) {
       if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      // 3.2: the audio bytes, with Range.
+      if (serveAudio(w.reviews, p, req, res)) return;
       const body = req.method === 'GET' || req.method === 'DELETE' ? null : await readJson(req);
       const emit = (ev) => {
         const data = JSON.stringify(ev);

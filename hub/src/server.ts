@@ -1,4 +1,5 @@
 import { startApp } from './app';
+import { storeMaxFromEnv } from './review';
 
 const port = Number(process.env.PORT) || 8700;
 const dataDir = process.env.DATA_DIR || '/data';
@@ -28,8 +29,11 @@ const signin = {
   OIDC_ALLOWED_GROUPS: process.env.OIDC_ALLOWED_GROUPS,
 };
 const signinOn = (process.env.OIDC_ISSUER ?? '').trim() !== '';
+// 3.2 (docs/PHASE3.md 10.3): the cap on the review audio store.
+const storeMax = storeMaxFromEnv(process.env.REVIEW_STORE_MAX_GB);
+if (storeMax.error) console.log(`config: ${storeMax.error}`);
 
-startApp({ port, dataDir, token, readToken, allowBackdate, uiDir: process.env.UI_DIR || undefined, registry, hostTokens, requireToken, signin })
+startApp({ port, dataDir, token, readToken, allowBackdate, uiDir: process.env.UI_DIR || undefined, registry, hostTokens, requireToken, signin, reviewStoreMax: storeMax.bytes })
   .then((app) => {
     // Unchanged from 1.1 when none of the 1.2 settings is present.
     const intake = hostTokens ? (token ? 'host+shared' : 'host') : token ? 'on' : 'off';

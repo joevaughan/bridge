@@ -38,7 +38,7 @@ import { Decisions, DecideTimings, parseHookRequest, DECIDE_BODY_MAX, DECISION_B
 import { AgentTools, ToolTimings, parseReport, parseAsk, reportItem, KINDS, TOOL_BODY_MAX, ANSWER_BODY_MAX } from './tools';
 import { isBlocking, isStale, toApi, interruptSession } from './state';
 import { Steering, SteerTimings, LAUNCH_BODY_MAX, STEER_BODY_MAX } from './steer';
-import { Reviews, ReviewTimings, parseReview, REVIEW_BODY_MAX, REVIEW_EDIT_BODY_MAX, REVIEW_SMALL_BODY_MAX } from './review';
+import { Reviews, ReviewTimings, parseReview, REVIEW_BODY_MAX, REVIEW_EDIT_BODY_MAX, REVIEW_SMALL_BODY_MAX, REVIEW_MEDIA_BODY_MAX } from './review';
 import { deriveProjectRole } from './state';
 
 export interface AppOptions {
@@ -80,6 +80,8 @@ export interface AppOptions {
   steerTimings?: Partial<SteerTimings>;
   /** Tests: the 3.1 review long-poll and waiting time-outs (PHASE3.md section 3). */
   reviewTimings?: Partial<ReviewTimings>;
+  /** 3.2: the cap on the audio store in bytes (REVIEW_STORE_MAX_GB, read in server.ts; default 20 GiB). */
+  reviewStoreMax?: number;
 }
 
 export interface RunningApp {
@@ -121,8 +123,10 @@ const REPORT_DISMISS_RE = /^\/api\/reports\/([^/]{1,100})\/dismiss$/;
 const LAUNCH_TRUST_RE = /^\/api\/launches\/([^/]{1,100})\/trust$/;
 const STEER_RE = /^\/api\/sessions\/([^/]{1,600})\/(prompt|interrupt|end|mode)$/;
 const HOST_FOLDERS_RE = /^\/api\/hosts\/([A-Za-z0-9._-]{1,64})\/(folders|dirs)$/;
-const REVIEW_HOOK_RE = /^\/hooks\/review(?:\/([A-Za-z0-9-]{1,64})(\/gone|\/file)?)?$/;
-const REVIEW_API_RE = /^\/api\/reviews\/([^/]{1,100})(?:\/(verdict|dismiss|comments|files)(?:\/([^/]{1,100}))?)?$/;
+const REVIEW_HOOK_RE = /^\/hooks\/review(?:\/([A-Za-z0-9-]{1,64})(\/gone|\/file|\/files\/([0-9]{1,2})\/content)?)?$/;
+const REVIEW_API_RE = /^\/api\/reviews\/([^/]{1,100})(?:\/(verdict|dismiss|comments|files|edits)(?:\/([^/]{1,100})(?:\/(audio|media))?)?)?$/;
+/** Every request but an audio upload must have arrived whole within this (it was the server's requestTimeout). */
+const REQUEST_ARRIVE_MS = 30_000;
 const REVIEWS_DEFAULT = 50;
 const REVIEWS_MAX = 200;
 const REPORTS_DEFAULT = 50;
@@ -166,7 +170,7 @@ const SEC_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
   'Content-Security-Policy':
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
 function digest(s: string): Buffer {
@@ -206,6 +210,27 @@ function clean(v: string | string[] | undefined, max: number): string {
   const s = Array.isArray(v) ? v[0] : v;
   if (typeof s !== 'string') return '';
   return s.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, '').trim().slice(0, max);
+}
+
+/**
+ * 408 and the connection closed if the request has not arrived whole within `ms`: what the server's
+ * requestTimeout did before 3.2 needed one request (an audio upload) to be allowed longer.
+ */
+function arriveWithin(req: http.IncomingMessage, res: http.ServerResponse, ms: number): () => void {
+  if (req.complete) return () => {};
+  const t = setTimeout(() => {
+    if (req.complete) return;
+    if (!res.headersSent) {
+      res.writeHead(408, { 'Content-Length': '0', Connection: 'close' });
+      res.end(() => req.socket?.destroy());
+    } else req.socket?.destroy();
+  }, ms);
+  t.unref();
+  const clear = () => clearTimeout(t);
+  req.once('end', clear);
+  req.once('close', clear);
+  res.once('close', clear);
+  return clear;
 }
 
 function empty(res: http.ServerResponse, code: number, extra: Record<string, string> = {}): void {
@@ -456,6 +481,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     },
     project: (r) => projectFields(registryState().registry, { host: r.host, label: r.label, cwd: r.cwd, project: deriveProjectRole(r.label, r.cwd).project }),
     timings: opts.reviewTimings,
+    // 3.2: audio lives under <DATA_DIR>/reviews (PHASE3.md 10.3).
+    storeDir: path.join(opts.dataDir, 'reviews'),
+    storeMax: opts.reviewStoreMax,
   });
 
   // ---- 2.3: launches and steering (PHASE2.md sections 14 to 16) ----------------------
@@ -955,6 +983,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return empty(res, 400);
     }
     const p = url.pathname;
+    // The whole request must arrive within 30 s (as the server's requestTimeout did). An audio upload is let off
+    // only once it is accepted and streaming; it then has its own idle limit (review.ts).
+    const noDeadline = arriveWithin(req, res, REQUEST_ARRIVE_MS);
     if (mode !== 'off') {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
@@ -964,7 +995,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (p === '/hooks/claude') return handleIntake(req, res);
     if (p === '/hooks/decide' || p.startsWith('/hooks/decide/')) return handleDecideHook(req, res, p);
     if (p === '/hooks/report' || p === '/hooks/ask' || p.startsWith('/hooks/ask/')) return handleToolHook(req, res, p);
-    if (p === '/hooks/reviews' || p === '/hooks/review' || p.startsWith('/hooks/review/')) return handleReviewHook(req, res, p, url);
+    if (p === '/hooks/reviews' || p === '/hooks/review' || p.startsWith('/hooks/review/')) return handleReviewHook(req, res, p, url, noDeadline);
     if (mode !== 'off') return signinHandler(req, res, url, p);
     // 2.1: decisions exist only in sign-in mode.
     if (
@@ -1073,7 +1104,16 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     // 3.1: a person's writes on a review. GETs are with the other reads below.
     const rvm = REVIEW_API_RE.exec(p);
     if (rvm && !(method === 'GET' || method === 'HEAD') && !(rvm[2] === undefined)) {
-      const [, rid, what, sub] = rvm;
+      const [, rid, what, sub, leaf] = rvm;
+      // 3.2: duration and peaks from the browser; the edit list of an audio file.
+      if (what === 'files' && sub !== undefined && leaf === 'media') return personAction(req, res, w, 'review', REVIEW_MEDIA_BODY_MAX, (raw) => reviews.putMedia(rid, sub, raw), 'PUT');
+      if (leaf !== undefined) {
+        req.resume();
+        return empty(res, 405, { Allow: 'GET, HEAD' });
+      }
+      if (what === 'edits' && sub === undefined) return personAction(req, res, w, 'review', REVIEW_SMALL_BODY_MAX, (raw, user) => reviews.addEdit(rid, raw, user));
+      if (what === 'edits' && method === 'DELETE') return personAction(req, res, w, 'review', 1024, () => reviews.deleteEdit(rid, sub!), 'DELETE');
+      if (what === 'edits') return personAction(req, res, w, 'review', REVIEW_SMALL_BODY_MAX, (raw) => reviews.editEdit(rid, sub!, raw), 'PUT');
       if (what === 'verdict' && sub === undefined) return personAction(req, res, w, 'verdict', REVIEW_SMALL_BODY_MAX, (raw, user) => reviews.verdict(rid, raw, user));
       if (what === 'dismiss' && sub === undefined) return personAction(req, res, w, 'dismiss', 1024, (_raw, user) => reviews.dismiss(rid, user));
       if (what === 'files' && sub !== undefined) return personAction(req, res, w, 'review', REVIEW_EDIT_BODY_MAX, (raw) => reviews.putFile(rid, sub, raw), 'PUT');
@@ -1144,6 +1184,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
           return json(res, r.status, r.body);
         }
         if (rg) {
+          // 3.2: the audio itself, to a signed-in person only (a host token was refused above).
+          if (rg[2] === 'files' && rg[3] !== undefined && rg[4] === 'audio') {
+            const r = reviews.audio(rg[1], rg[3], req, res);
+            if (r) json(res, r.status, r.body);
+            return;
+          }
           if (rg[2] !== undefined) return empty(res, 405, { Allow: 'POST, PUT, DELETE' });
           const r = reviews.get(rg[1]);
           return json(res, r.status, r.body);
@@ -1342,7 +1388,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
    * As /hooks/ask: own host token, ids seen only by their host, `{"state":"off"}` outside sign-in mode.
    * The 3 MB body limit is for `POST /hooks/review` only.
    */
-  function handleReviewHook(req: http.IncomingMessage, res: http.ServerResponse, p: string, url: URL): void {
+  function handleReviewHook(req: http.IncomingMessage, res: http.ServerResponse, p: string, url: URL, noDeadline: () => void): void {
     const notFound = () => {
       req.resume();
       json(res, 404, { error: 'not_found' });
@@ -1363,8 +1409,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     const m = REVIEW_HOOK_RE.exec(p);
     if (!m) return notFound();
-    const [, id, sub] = m;
-    const wantMethod = id && sub !== '/gone' ? 'GET' : 'POST';
+    const [, id, sub, position] = m;
+    const wantMethod = position !== undefined ? 'PUT' : id && sub !== '/gone' ? 'GET' : 'POST';
     if (req.method !== wantMethod) {
       req.resume();
       return empty(res, 405, { Allow: wantMethod });
@@ -1377,6 +1423,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       req.resume();
       return reviews.gone(own, id, res, notFound);
     }
+    // 3.2: the bytes of a needed audio file, streamed (PHASE3.md 9.2, 10.1).
+    if (id && position !== undefined) return reviews.upload(own, id, position, req, res, notFound, noDeadline);
     if (id && sub === '/file') {
       const paths = url.searchParams.getAll('path');
       const r = reviews.file(own, id, paths.length === 1 ? paths[0] : null, res, notFound);
@@ -1392,7 +1440,14 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       if (!buf) return;
       const r = parseReview(buf.toString('utf8'));
       if (!r.ok) return json(res, 400, { error: r.error, ...(r.path !== undefined ? { path: r.path } : {}) });
-      reviews.submit(own, r.body, res, notFound, () => json(res, 429, { error: 'rate_limited' }));
+      reviews.submit(
+        own,
+        r.body,
+        res,
+        notFound,
+        () => json(res, 429, { error: 'rate_limited' }),
+        () => json(res, 507, { error: 'store_full' }),
+      );
     });
   }
 
@@ -1638,7 +1693,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   // Only WebSocket upgrades reach 'upgrade'; any other Upgrade header (e.g. h2c) is served as a plain request, as before 1.3.
   const server = http.createServer({ shouldUpgradeCallback: (req) => /^websocket$/i.test(String(req.headers.upgrade ?? '').trim()) }, handler);
   server.on('upgrade', (req, socket, head) => live.handleUpgrade(req, socket, head));
-  server.requestTimeout = 30_000;
+  // 3.2: requestTimeout is per server, and an audio upload may take minutes; the 30 s limit on every other
+  // request is kept by arriveWithin() in handler(). Headers must still arrive within 15 s.
+  server.requestTimeout = 0;
   server.headersTimeout = 15_000;
   server.on('clientError', (_err, socket) => {
     if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');

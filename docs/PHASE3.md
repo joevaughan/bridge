@@ -8,7 +8,7 @@ is merged, as Phase 2 was.
 | Increment | What |
 | --- | --- |
 | **3.1** | Text review: submit, read, comment, edit, verdict, resubmit, diff |
-| 3.2 | Audio review (waveform, regions, re-renders). Not specified yet |
+| **3.2** | Audio review: listen, notes on a stretch, cuts and fades heard as a preview, the script in step, compare with the last mix |
 
 The look was agreed in the mock-up (`ReviewText` artboard of the Bridge
 design, 16 December 2026). `docs/PHASE2.md` sections 7 to 11 (the `ask` and
@@ -480,3 +480,343 @@ Changed because of the proof:
 Worth knowing: in a session in manual permission mode, applying Joe's edit
 raises Claude Code's ordinary edit permission dialog, and so a permission
 card on the Bridge.
+
+---
+
+# Increment 3.2: audio review
+
+The look was agreed in the mock-up (`ReviewAudio` artboard). The pilot is
+Sparks & Shrapnel in Lattice Studio on fyre
+(`E:\src\veoj\Lattice-Studio\shows\sparks_and_shrapnel\S01E01`): a script
+(`script.md`), one clip per spoken line (`takes/<hash>.wav`), a mix
+(`mix.wav`, 98 MB for nine minutes) and a master (`master.ogg`, 10 MB), made
+by `tools/studio.py`. Everything in 3.1 stands; this adds a second kind of
+file to a review.
+
+## Decisions (Joe, 18 December 2026)
+
+| Question | Decision |
+| --- | --- |
+| How the audio is made | Line by line (text to speech), then mixed |
+| First cut of the desk | Notes on a stretch; cuts and fades he can hear; the script in step with the audio; compare with the last version. Choosing between takes is later |
+| Who re-renders a line | The agent that submitted. It has ElevenLabs through its own MCP connection. The hub never calls ElevenLabs and holds no key |
+| Previews | In the browser. Cuts and fades are applied as he listens; no host renders anything for a preview |
+| Who applies the edit list | The agent, in its own pipeline, as in 3.1 |
+
+## 8. Safety rules for 3.2
+
+All of 3.1's rules, and:
+
+1. **Audio is stored as files, served only to a signed-in person**, never to
+   a host token (not even the host that sent it), with a fixed media type,
+   `nosniff`, and no way to be opened as a page.
+2. **The hub never decodes, converts or runs anything on audio.** It stores
+   bytes and serves ranges. Waveform peaks are numbers computed by the tool
+   server or the browser.
+3. **A preview is not a render.** Nothing Joe hears with cuts and fades
+   applied exists as a file anywhere. The result says so to the agent.
+4. **The store is bounded** (section 10.3): a size limit per file and per
+   review, a cap on the whole store, and audio removed 30 days after a
+   review is closed.
+
+## 9. The tools
+
+### 9.1 Audio files in `submit_for_review`
+
+A file whose name ends `.wav`, `.ogg`, `.oga`, `.opus`, `.mp3`, `.flac` or
+`.m4a` is an **audio file**. Anything else is text, as before. A review may
+mix the two (a script and its mix), up to 10 files, of which at most 4 audio.
+
+An audio file entry is `{"path", "label"?, "timeline"?}`:
+
+- `timeline`: the path of a JSON file inside the session's folder (same
+  reading rules as a text file, at most 512 KiB) that says what is heard
+  when. Optional; without it the desk has no script pane for that file.
+
+  ```json
+  [{"id": "1289311686b586e5", "start": 361.2, "end": 364.9, "kind": "line",
+    "who": "Gimbolt", "text": "It is a very good drawing of a sword, Marv."},
+   {"start": 21.0, "end": 25.1, "kind": "sfx", "text": "THEME STING: brass, gears, one enormous anvil hit."}]
+  ```
+
+  At most 2,000 cues. `start`/`end`: seconds from the start of the file,
+  `0 <= start < end`. `kind`: `line` | `sfx` | `music` | `other`. `text`: at
+  most 2,000 characters. `who`: at most 80. `id`: optional, at most 64
+  characters of `[A-Za-z0-9._-]`, unique in the file; it is how the same
+  line is recognised in the next version. The server refuses a timeline it
+  cannot read this way (`bad_timeline`, with the first reason), before
+  anything is sent.
+
+Reading rules for audio (as 2.4 where not said): inside the session's
+folder; a regular file; at most **256 MiB** each and **512 MiB** together;
+the first bytes must be those of the format its name claims (`RIFF…WAVE`,
+`OggS`, `fLaC`, an MP3 frame or `ID3`, `ftyp` for m4a): otherwise
+`not_audio`. The server computes the SHA-256 while reading, and never holds
+a whole file in memory.
+
+What the server works out, when it can:
+
+- **Duration:** for WAV from the header. Otherwise, with `ffprobe` on PATH,
+  from `ffprobe`. Otherwise null (the browser fills it in).
+- **Peaks:** 2,000 buckets across the file, each the lowest and highest
+  sample in it, scaled to -127..127: `{"v":1,"n":2000,"min":[…],"max":[…]}`.
+  For 16-bit PCM WAV with the standard library alone. Otherwise, with
+  `ffmpeg` on PATH, by decoding to mono 16-bit 8 kHz through a pipe (never a
+  temporary file). Otherwise null (the browser computes them). Running
+  `ffmpeg`/`ffprobe` is the only thing the server ever executes: the fixed
+  program name found on PATH, a fixed argument list, the file's resolved
+  path as one argument, a 120 s limit, output ignored beyond the numbers.
+
+### 9.2 Sending
+
+1. `POST /hooks/review` as before; an audio file's entry carries `"kind":
+   "audio"`, `path`, `label`, `sha256`, `bytes`, `format` (the extension
+   without the dot), `duration`, `peaks`, `timeline` (the parsed cues), and
+   **no `text`**. Text entries gain `"kind":"text"`. The answer lists what
+   the hub still needs: `{"state":"uploading"|"pending","id","version",
+   "need":[<positions>]}`. A file whose bytes the hub already holds for this
+   host (same SHA-256, in a review of the same thread) is not needed again.
+2. For each needed position: `PUT /hooks/review/<id>/files/<position>/content`
+   with the raw bytes, `Content-Length`, `Content-Type:
+   application/octet-stream` and `X-Bridge-Sha256`. Streamed from disk in
+   1 MiB pieces. `200 {"ok":true,"need":[…]}`.
+3. When nothing is needed the review is `pending` and appears on the
+   Bridge; only then does the wait begin. A progress notification goes out
+   during the upload as during the wait.
+4. An upload that fails is retried twice; then the tool posts `/gone` and
+   answers `The audio could not be sent to the Bridge (<why>), so nothing
+   was submitted for review.`
+
+### 9.3 The result
+
+As 2.5, with for each audio file, in place of a diff:
+
+```
+His edit list for <path> (<n>), in order of time:
+1. 0:21.0 to 0:25.1 (4.1 s) CUT: Trim the sting, it runs long
+   covers: [sfx] THEME STING: brass, gears, one enormous anvil hit.
+2. 3:05.0 to 3:35.0 (30.0 s) NOTE: The tangent repeats itself
+   covers: line "…" (Marv, id 22d5ec1491c472ff); line "…" (Gimbolt, id …); 4 more
+3. line at 6:01.2 (Gimbolt, id 1289311686b586e5) RE-RENDER: more weary. He has seen this sword before.
+   the line: "It is a very good drawing of a sword, Marv."
+4. line at 6:07.0 (Marv, id …) NOTE ON THE LINE: …
+5. 14:03.0 to 14:20.0 (17.0 s) FADE OUT
+<path>: no edits.
+```
+
+- `covers` lists the cues that overlap the stretch (at most 6 named, then
+  "n more"), when the file has a timeline.
+- After the lists, one line of JSON for tooling: `Edit list as JSON:
+  {"<path>": [{"kind","start","end","cue","text"}…]}`.
+- What to do, when any audio file has edits: `Apply his edit list in your
+  own pipeline and render a new version. He heard the cuts and fades as a
+  preview in his browser only: nothing has been rendered or changed. He
+  asked for the re-renders himself, on the Bridge. Then submit the new
+  version with revises="<id>".` (For `REJECTED`, the 3.1 sentence, with the
+  preview sentence before it when there are edits.)
+- `APPROVED` with marks on the audio: `He approved the audio as it is. His
+  marks on it are listed for the record: do not render a new version for
+  them unless he asks. Carry on.` The desk's button reads "Approve as it
+  is", and an approved mix is not re-rendered.
+- `review_file` on an audio path answers `<path> is audio: there is no text
+  to return. His edit list is in the review's result.`
+
+## 10. The hub
+
+### 10.1 Host side
+
+- `POST /hooks/review` accepts audio entries as 9.2. Checks: counts and
+  sizes; `format` one of the seven; `duration` null or 0 < d <= 6 hours;
+  `peaks` null or exactly the shape of 9.1; `timeline` null or valid as 9.1
+  (re-checked; cues sorted by `start`). The JSON body limit stays 3 MiB.
+- `PUT /hooks/review/<id>/files/<position>/content`: only for a file the hub
+  needs, from the host that owns the review; streamed to a temporary file in
+  the store while hashing; refused if longer than the `bytes` declared, and
+  at the end if the length or SHA-256 differs (`400 mismatch`, the partial
+  file removed). At most 2 uploads at a time per host.
+- A review still `uploading` 30 minutes after it was posted is dropped
+  whole. It is never shown to a person.
+
+### 10.2 A person's side
+
+- A review's files carry `kind`. An audio file carries, in place of `text`:
+  `format`, `bytes`, `duration`, `peaks`, `timeline`, `has_audio` (false
+  once pruned), and its `edits`.
+- `GET /api/reviews/<id>/files/<position>/audio`: the bytes, with `Range`
+  support (`206`, `Accept-Ranges: bytes`), the media type for its format,
+  `X-Content-Type-Options: nosniff`, `Content-Disposition: inline` with a
+  fixed safe file name, `Cache-Control: private, max-age=3600`. Sign-in
+  cookie only. `404` once pruned. The page's Content Security Policy gains
+  `media-src 'self'`.
+- `PUT /api/reviews/<id>/files/<position>/media` (`X-Bridge-Action:
+  review`): `{"duration"?, "peaks"?}` from the browser, each stored only if
+  the hub has none.
+- **Edits**, only while `pending`, at most 200 a review:
+  `POST /api/reviews/<id>/edits` `{"position", "kind", "start"?, "end"?,
+  "cue"?, "text"?}` → `201` the edit `{id, position, kind, start, end, cue,
+  text, created_at, updated_at, by}`; `PUT …/edits/<eid>` (any of `start`,
+  `end`, `text`, `kind` within its family); `DELETE …/edits/<eid>`.
+  - Stretch kinds `note`, `cut`, `fade_in`, `fade_out`: `start` and `end` in
+    seconds, `0 <= start < end <= duration + 1` (when the duration is
+    known). `note` needs `text`; the others may have it.
+  - Line kinds `line_note`, `rerender`: `cue` is the index of a `line` cue
+    in the file's timeline; the hub stores that cue's `start`, `end` and
+    `id` with the edit. `text` required (at most 2,000 characters).
+- The verdict fixes the edits with the rest. The answer a host collects
+  (`GET /hooks/review/<id>`) gives, per audio file: `path`, `kind`, `edits`
+  (each with its cue's `id`, `who` and `text` for line kinds) and
+  `timeline`. Never the audio.
+- Lists and sessions: a file's `kind`, and for the card `"audio": <count>`
+  beside `"files"`.
+
+### 10.3 The store
+
+- Audio lives under `<DATA_DIR>/reviews/<review id>/<position>.<format>`,
+  one file per SHA-256 per thread (a later version that reuses the bytes
+  points at the same file).
+- Removed 30 days after its review was answered or went (`has_audio`
+  false; the review, its edit list and its peaks stay for the 90 days).
+  Never while pending.
+- The whole store is capped at 20 GiB (`REVIEW_STORE_MAX_GB`). A submission
+  that would pass it is refused: `507 {"error":"store_full"}`, and the tool
+  says so.
+- Log lines carry sizes, formats and durations. Never a path, a cue or a
+  note.
+
+## 11. The screen
+
+### 11.1 The audio desk
+
+The same desk and header as text (back, who, title, versions, file tabs). A
+text file opens the text desk; an audio file opens this, as the mock-up:
+
+- **"… asks you to check"** box.
+- **Waveform:** the peaks across the full width, the played part in the
+  project's colour, a white playhead, a time axis. Click to move the
+  playhead. Regions for the edit list lie over it in their colours with a
+  short label above (red: cut; amber: note or re-render; grey: fade).
+  Without peaks yet: a flat line and "Reading the audio…", and the browser
+  works them out and saves them.
+- **Transport:** a large play/pause, the time and the length, and
+  **Preview my cuts and fades** (on whenever there are any; off plays the
+  mix exactly as submitted). Space plays and pauses when no text box has
+  the focus; left and right arrows move five seconds.
+- **Marking a stretch** (the gap Joe saw in the mock-up): drag across the
+  waveform. The stretch is highlighted and a bar appears under the waveform:
+  its times (each adjustable in tenths of a second), **Play it**, a text
+  box, and **Note**, **Cut**, **Fade in**, **Fade out**. One click adds it
+  to the edit list. Esc lets go of the stretch.
+- **The script, in step with the audio** (when the file has a timeline):
+  the cues in order, each with its time and speaker. The cue being heard is
+  marked and kept in view while playing (not while he is scrolling
+  himself). Clicking a cue moves the playhead to it. Each spoken line has
+  **Note** and **Re-render**: a text box opens under the line ("How should
+  it be said?"), and the request shows under the line and in the edit list.
+  Effects and music are shown quieter, and can be noted through the
+  waveform.
+- **Edit list** (side panel): everything he has marked, in order of time,
+  each with its colour, words and times. Clicking one moves the playhead
+  there; each can be reworded or removed.
+- **Verdict:** a note, then **Send the edit list** (when the list is not
+  empty; it is "request changes"), **Approve as it is**, **Reject**, with
+  the five second Undo. Under it: "Edits are a list of requests. Nothing is
+  rendered until the agent makes the next version."
+
+### 11.2 The preview
+
+Playback is the browser's own player on the stored file, so what he hears
+is the file itself. With the preview on, a cut is skipped (the playhead
+jumps its length; a jump is within about 50 ms of the mark), and a fade
+ramps the volume across its stretch. Overlapping cuts are joined. The time
+shown is always the time **in the submitted file**, so every mark stays
+where the agent will find it.
+
+### 11.3 Compare with the last version
+
+On a later version, when the version before has an audio file with the same
+path and its audio is still stored: a switch **This mix (v2) | Last mix
+(v1)** beside the transport. Switching while playing carries on from the
+same place: the same cue (by `id`) when both files have timelines, else the
+same time. The waveform, script and regions shown are those of the version
+being heard; edits can be made only on the open version. The last
+version's edit list is shown under "Asked for on v1", so he can check each
+was done.
+
+### 11.4 On the Bridge
+
+Cards and review rows say what a review holds ("1 audio file · 9:14", "2
+files"). Nothing else changes.
+
+### 11.5 Limits of the first cut
+
+One stereo or mono file per tab; no multitrack, no choosing between takes,
+no rendering. A file the browser cannot play (some `.m4a`, `.flac` in some
+browsers) says so and offers nothing to hear, though its script and edit
+list still work.
+
+## 12. Lattice Studio's side
+
+Not Bridge code: `docs/HANDOFF-3.2-lattice-studio.md` is a note for the
+Studio's own session. `studio.py` already works out where every line and
+effect lands (`mix_plan`); it needs to write that as the timeline of 9.1
+beside the mix (the take's hash as `id`), submit `master.ogg` with it, and
+turn an edit list into changes to `script.md`, `mix.json` and takes.
+
+## 13. Delivery for 3.2
+
+As 3.1: hub and screen first (inert until a host sends audio), then the
+tools, proven on fyre from their branch with a copy of the pilot episode.
+
+## 14. As built (where 3.2 is more exact than the text above)
+
+Checked together off-host on 18 December 2026: the real hub, the real
+`bridge_mcp.py` over stdio, and the built screen in headless Chromium
+playing real Ogg Vorbis from the hub. An Ogg with a timeline and its script
+submitted, peaks from the tool server, played, a cut marked by dragging and
+skipped in the preview, a re-render asked on a line, the edit list received
+by the tool with `covers`, a second version, the compare switch, approval. A
+98 MB WAV was hashed, measured and uploaded in 3 s on one machine. No cue,
+note or path in any log; no CSP violation.
+
+- **Submit.** The answer always carries `need` (`[]` when nothing is
+  needed). An `uploading` review is visible only to its own host; `/gone`
+  while uploading deletes it whole. `need` holds 0-based positions.
+- **Upload answers.** `200 {"ok":true,"need":[…]}`; `409 not_needed`, `409
+  in_progress`, `411`, `415`, `400 mismatch`, `429 too_many_uploads`, `408
+  timeout` (60 s with nothing arriving), `507 store_full`. The tool retries
+  a mismatch, a 5xx and a network error twice; every other refusal fails at
+  once. The hub's 30 s limit on a whole request no longer applies to an
+  accepted upload.
+- **Audio GET** also sends `Content-Security-Policy: default-src 'none';
+  sandbox` and `Referrer-Policy: no-referrer`. A malformed or multi-range
+  `Range` gets the whole file. Opus is served as `audio/ogg`.
+- **Edits** carry `cue_id` beside `cue` (the index). An empty text on a
+  stretch is stored as null. Errors: `bad_kind`, `bad_range`, `bad_cue`,
+  `bad_text`, `not_audio`, `no_such_file`, `too_many`, `bad_request`.
+  A comment or text draft on an audio file is `400 not_text`.
+- **What a host collects:** an audio file is `{kind, path, sha256, timeline,
+  edits}`; each edit `{kind, start, end, text, cue: null | {index, id, who,
+  text}}` in order of start.
+- **Lists and cards:** each file has `kind`; audio files also `format` and
+  `duration`; a row and a session's review have `audio` (a count), and the
+  session's review `duration` (the total known length).
+- **Media PUT** answers `{"ok":true,"set":[…]}` and works in any state but
+  `uploading`.
+- **The store.** Dismissing a review removes its audio at once. A file
+  shared with a later version stays while any version holds it. A version
+  that was dropped while uploading still uses up its number.
+- **Tools.** `ffprobe`/`ffmpeg` are found with `shutil.which`, given the
+  path as `file:<absolute path>`, and are the only programs the server can
+  start. A WAV that is not 16-bit PCM keeps its header's duration and gets
+  its peaks through `ffmpeg`. Unknown keys in a cue are dropped. When the
+  result will not fit, it drops in order: the largest text diffs, the
+  `covers` lines, the quoted lines, the JSON line, and says what it left
+  out. The server's `instructions` are 1,343 characters.
+- **Screen.** Fades: a fade in ramps from silence to full across its
+  stretch and a fade out from full to silence; outside the stretch the
+  level is full. A cut that runs to the end stops playback there. After an
+  edit is added only its words can be changed on the desk (remove it and
+  mark again to move it). Line numbers are per version; the agent goes by
+  cue ids. Compare is offered only while the last version's audio is still
+  stored. "Asked for on v1" is a list to read.
+
