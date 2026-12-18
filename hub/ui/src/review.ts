@@ -199,6 +199,23 @@ export function parseReviewEvent(v: unknown): ReviewEvent | null {
   return { id, thread: idOf(v.thread) || id, version: num(v.version, 1), session_id: typeof v.session_id === 'string' && v.session_id ? v.session_id : null, host: str(v.host), title: str(v.title), state: stateOf(v.state) };
 }
 
+// ---- where a pending review shows ---------------------------------------------------------
+
+/** The ids of the sessions that have a card: every session the hub lists except ended ones. */
+export function cardSessionIds(sessions: ReadonlyArray<{ id: string; status: string }>): Set<string> {
+  return new Set(sessions.filter((s) => s.status !== 'ended').map((s) => s.id));
+}
+
+/**
+ * The pending reviews that must be shown by themselves in Needs you: no session, a session the
+ * hub no longer lists, or one that has ended (a review outlives its session, and an ended
+ * session has no card to carry it). Seen on fyre, 18 December 2026: such a review was counted
+ * but shown nowhere in the bar.
+ */
+export function loneReviewsOf(list: ReviewItem[], cardIds: ReadonlySet<string>): ReviewItem[] {
+  return list.filter((r) => r.state === 'pending' && !(r.session_id && cardIds.has(r.session_id)));
+}
+
 // ---- words -------------------------------------------------------------------------------
 
 export function stateWords(r: Pick<ReviewItem, 'state' | 'verdict' | 'reason'>): string {

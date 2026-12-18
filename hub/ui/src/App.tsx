@@ -16,7 +16,7 @@ import { useLaunches } from './useLaunches';
 import { useReviews } from './useReviews';
 import { FeedTabs, LoneReviewCard, ReviewsPanel } from './Reviews';
 import { ReviewDesk } from './ReviewDesk';
-import { hashFor, reviewFromHash } from './review';
+import { cardSessionIds, hashFor, loneReviewsOf, reviewFromHash } from './review';
 import { NewSession, TrustAsk } from './NewSession';
 import { AskPanel, UndeliveredLine } from './Ask';
 import { folderName, orphanAsks } from './reports';
@@ -57,7 +57,9 @@ export function App() {
   const { asks: allAsks, undelivered: allUndelivered } = useAsks(!!acct.name, hub.lastAt);
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
   const dismissUndelivered = (id: string) => setDismissed((d) => new Set(d).add(id));
-  const sessionIds = useMemo(() => new Set(hub.sessions.map((x) => x.id)), [hub.sessions]);
+  // The sessions that have a card. An ended session is still in the hub's list but has none, so
+  // whatever hangs on a card (an undelivered answer, a pending review) must stand alone for it.
+  const sessionIds = useMemo(() => cardSessionIds(hub.sessions), [hub.sessions]);
   // Undelivered answers: under the session's card when it still exists, else in the group below.
   const undeliveredBySession = useMemo(() => {
     const m = new Map<string, typeof allUndelivered>();
@@ -93,7 +95,7 @@ export function App() {
   };
   // 3.1: reviews. The desk is open when the address says `#review=<id>`.
   const reviews = useReviews(!!acct.name, hub.reviewSeq, hub.connected);
-  const loneReviews = reviews.list.filter((r) => r.state === 'pending' && !(r.session_id && sessionIds.has(r.session_id)));
+  const loneReviews = loneReviewsOf(reviews.list, sessionIds);
   const [deskId, setDeskId] = useState<string | null>(() => reviewFromHash(location.hash));
   const deskFrom = useRef<HTMLElement | null>(null);
   const deskRef = useRef(deskId);

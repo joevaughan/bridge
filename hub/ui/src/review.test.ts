@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  askerWords, draftStep, draftWords, DRAFT_SAVED, fileLabel, goneWords, hashFor, parseComment, parseReview, parseReviewEvent, parseReviewItem,
+  askerWords, cardSessionIds, draftStep, draftWords, DRAFT_SAVED, fileLabel, goneWords, hashFor, loneReviewsOf, parseComment, parseReview, parseReviewEvent, parseReviewItem,
   parseReviewList, parseSessionReview, reviewFromHash, saveFailure, secondsLeft, stateWords, UNDO_MS, verdictBody, VERDICT_IDLE, verdictStep,
 } from './review';
 
@@ -9,6 +9,17 @@ const item = {
   title: 'Chapter 4, second draft', ask: 'Check the doorway', state: 'pending', waiting: true, verdict: null,
   files: [{ path: 'chapters/04.md', label: 'Chapter 4', bytes: 9000, edited: false }], comments: 2, at: '2026-12-18T10:00:00Z', answered_at: null,
 };
+
+describe('where a pending review shows', () => {
+  it('stands alone when its session has no card: none, unknown, or ended', () => {
+    const mk = (id: string, session_id: string | null, state = 'pending') => parseReviewItem({ ...item, id, session_id, state })!;
+    const cards = cardSessionIds([{ id: 'live', status: 'working' }, { id: 'done', status: 'done' }, { id: 'over', status: 'ended' }]);
+    expect([...cards].sort()).toEqual(['done', 'live']);
+    const list = [mk('a', 'live'), mk('b', 'over'), mk('c', 'unknown'), mk('d', null), mk('e', 'over', 'answered'), mk('f', 'done')];
+    // b: the session ended while its review waited (fyre, 18 December 2026: counted but shown nowhere)
+    expect(loneReviewsOf(list, cards).map((r) => r.id)).toEqual(['b', 'c', 'd']);
+  });
+});
 
 describe('hub shapes', () => {
   it('list items', () => {
