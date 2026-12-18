@@ -196,7 +196,8 @@ test('configuration: unset is off quietly; each fault logged once without the to
   try {
     assert.ok(on.logs.includes('controller: on for host feng (launches 2/h, prompts 30/h, answers 30/h, open sessions 4)'));
     const info = (await get(on, '/api/controller')).body;
-    assert.deepEqual(info, { state: 'on', paused: false, session: null, seen_s: null, limits: { launches: 2, prompts: 30, answers: 30, open_sessions: 4 }, used: { launches: 0, prompts: 0, answers: 0, open_sessions: 0 } });
+    assert.deepEqual(info, { state: 'on', paused: false, session: null, seen_s: null, limits: { launches: 2, prompts: 30, answers: 30, open_sessions: 4 }, used: { launches: 0, prompts: 0, answers: 0, open_sessions: 0 }, chat_max: 7974 });
+    assert.equal(CHAT_MAX, 8000 - CHAT_PREFIX.length);
   } finally {
     await on.close();
   }
@@ -282,6 +283,10 @@ test('hello: the controller host only; marks one session (replaced by a later he
     assert.deepEqual(await hello(c, CSID, 'pyra'), { status: 403, body: { error: 'wrong_host' } });
     assert.equal((await hello(c, CSID, 'FENG')).status, 200);
     assert.deepEqual((await hello(c)).body, { ok: true, paused: false, limits: { launches: 6, prompts: 30, answers: 30, open_sessions: 4 } });
+    // A hello that confirms the current mark is not recorded (it only renews the last-seen time).
+    await hello(c);
+    const hellos = () => (c.app as any).control.d.store.allControlLog().filter((r: any) => r.action === 'hello' && r.outcome === 'ok').length;
+    assert.equal(hellos(), 1);
     for (const bad of [{ v: 2, host: 'feng', session_id: CSID }, { v: 1, session_id: CSID }, { v: 1, host: 'feng', session_id: 7 }, '[]', 'nope']) {
       assert.equal((await ctl(c, 'POST', '/control/hello', bad)).status, 400, JSON.stringify(bad));
     }
@@ -301,12 +306,16 @@ test('hello: the controller host only; marks one session (replaced by a later he
     // A later hello replaces it; a null session id: no mark.
     const other = '0123abcd-0000-4000-8000-00000000fc02';
     await hello(c, other);
+    assert.equal(hellos(), 2, 'a different session is recorded');
     assert.equal((await get(c, '/api/controller')).body.session.id, other);
     assert.ok(!('controller' in (await get(c, '/api/sessions')).body.sessions.find((x: any) => x.id === CSID)));
     await hello(c, null);
     assert.equal((await get(c, '/api/controller')).body.session, null);
+    await hello(c, null);
+    assert.equal(hellos(), 3, 'a repeated hello without a session is not recorded either');
     // Ends with its session.
     await hello(c, CSID);
+    assert.equal(hellos(), 4);
     await event(c, CSID, 'SessionEnd', { reason: 'exit' }, 'feng');
     assert.equal((await get(c, '/api/controller')).body.session, null);
     // Ends after 24 hours without a /control request (reading /api/controller does not count).
@@ -323,6 +332,10 @@ test('hello: the controller host only; marks one session (replaced by a later he
     assert.equal(info.seen_s, 25 * 3600);
     c.app.control!.tick();
     assert.ok(c.logs.includes('control: mark ended (expired)'));
+    // A hello after the mark lapsed marks it again, and is recorded, even for the same session.
+    await hello(c, SID2);
+    assert.equal(hellos(), 6);
+    assert.equal((await get(c, '/api/controller')).body.session.id, SID2);
   } finally {
     await c.close();
   }
@@ -376,7 +389,12 @@ test('reads: status (needs from the same sources as Needs you, sessions, hosts),
     assert.equal(d.requests[0].tool, 'Bash');
     assert.deepEqual(d.questions[0].options, [{ label: 'Postgres', description: '' }, { label: 'SQLite', description: '' }]);
     assert.deepEqual(d.reports.map((r: any) => r.kind).sort(), ['blocked', 'done']);
-    assert.deepEqual(d.reviews, [{ id: rid, title: 'Chapter 1', ask: 'Too slow?', version: 1, since: d.reviews[0].since }]);
+    assert.deepEqual(d.reviews, [{ id: rid, title: 'Chapter 1', ask: 'Too slow?', version: 1, since: d.reviews[0].since, age_s: 0 }]);
+    c.clock.t += 90_000;
+    const d2 = (await ctl(c, 'GET', `/control/sessions/${SID}`)).body;
+    for (const k of ['requests', 'questions', 'reports', 'reviews', 'timeline']) assert.ok(d2[k].length > 0 && d2[k].every((x: any) => x.age_s >= 90), k);
+    assert.ok(d2.requests[0].since && d2.timeline[0].ts);
+    assert.equal((await ctl(c, 'GET', `/control/questions/${q.id}`)).body.age_s, 90);
     assert.ok(!JSON.stringify(d).includes('Chapter one.'), 'no review file text');
     assert.ok(d.timeline.length >= 2 && d.timeline.length <= 20);
     assert.deepEqual(await ctl(c, 'GET', '/control/sessions/nope'), { status: 404, body: { error: 'not_found' } });
@@ -386,8 +404,9 @@ test('reads: status (needs from the same sources as Needs you, sessions, hosts),
     assert.equal((await ctl(c, 'GET', `/control/questions/${crypto.randomUUID()}`)).status, 404);
     // Places: modes cut to default and plan.
     const pl = (await ctl(c, 'GET', '/control/places')).body;
-    assert.deepEqual(pl.hosts, [{ host: 'pyra', modes: ['default', 'plan'], default_mode: 'default', roots: ['/home/joe'] }]);
-    assert.deepEqual(pl.projects.find((p: any) => p.id === 'lattice').hosts, ['pyra', 'fyre']);
+    assert.deepEqual(pl.hosts, [{ host: 'pyra', online: true, can: { launch: true, steer: true }, launch: { modes: ['default', 'plan'], default_mode: 'default', roots: ['/home/joe'] } }]);
+    assert.deepEqual(pl.projects.find((p: any) => p.id === 'lattice'), { id: 'lattice', name: 'Lattice', hosts: [{ host: 'pyra', folder: '/home/joe/src/lattice' }, { host: 'fyre', folder: 'E:\\src\\veoj\\lattice' }] });
+    assert.deepEqual(pl.projects.find((p: any) => p.id === 'sparks').hosts, [{ host: null, folder: '/home/joe/lattice' }]);
     void a;
   } finally {
     await c.close();
@@ -459,6 +478,14 @@ test('prompt and interrupt: as the person routes; the steer log and the timeline
     assert.equal(tl2[0].kind, 'working');
     assert.ok(!('by' in tl2[0]));
     assert.deepEqual(await ctl(c, 'POST', `/control/sessions/${SID}/interrupt`, {}), { status: 200, body: { ok: true, outcome: 'interrupted' } });
+    const ti = (await get(c, '/api/timeline')).body.items[0];
+    assert.deepEqual([ti.kind, ti.to_status, ti.by], ['interrupted', 'interrupted', 'controller']);
+    // A person's interrupt: by the person.
+    await event(c, SID, 'UserPromptSubmit', { prompt: 'more' });
+    a.setPane('%7', { state: 'working' });
+    assert.equal((await act(c, 'POST', `/api/sessions/${SID}/interrupt`, 'steer', {})).status, 200);
+    const tp = (await get(c, '/api/timeline')).body.items[0];
+    assert.deepEqual([tp.kind, tp.by], ['interrupted', 'joe']);
     const log = (await get(c, '/api/steer-log')).body.items;
     assert.deepEqual(log.filter((x: any) => x.username === 'controller').map((x: any) => x.action).sort(), ['interrupt', 'prompt']);
     // Same answers as the person routes for the refusals.
@@ -466,9 +493,11 @@ test('prompt and interrupt: as the person routes; the steer log and the timeline
     assert.deepEqual(await ctl(c, 'POST', `/control/sessions/${SID}/prompt`, { text: 'x'.repeat(8001) }), { status: 400, body: { error: 'bad_text' } });
     assert.equal((await ctl(c, 'POST', '/control/sessions/nope/prompt', { text: 'hello' })).status, 404);
     assert.equal((await ctl(c, 'GET', `/control/sessions/${SID}/prompt`)).status, 405);
-    const acts = (await get(c, '/api/controller/activity')).body.items.map((i: any) => [i.action, i.outcome]);
+    const items = (await get(c, '/api/controller/activity')).body.items;
+    const acts = items.map((i: any) => [i.action, i.outcome]);
     assert.deepEqual(acts.slice(0, 4), [['prompt', 'no such session'], ['prompt', 'bad_text'], ['prompt', 'refused_prefix'], ['interrupt', 'ok']]);
-    assert.equal((await get(c, '/api/controller')).body.used.prompts, 5, 'interrupts count with prompts; every attempt past the limit check counts');
+    assert.deepEqual([items[3].project, items[3].role, items[3].label, items[3].cwd], ['lattice', '', '', '/home/joe/lattice'], 'the session at the time');
+    assert.equal((await get(c, '/api/controller')).body.used.prompts, 2, 'interrupts count with prompts; refusals do not count');
   } finally {
     await c.close();
   }
@@ -483,7 +512,15 @@ test('answer: a pending ask only; the asking session reads the controller line f
     const r = await ctl(c, 'POST', `/control/questions/${q.id}/answer`, { text: `SQLite, ${SECRET}`, option: 1 });
     assert.deepEqual(r, { status: 200, body: { ok: true, state: 'waiting' } });
     const got = (await decideCall(c.base, `/hooks/ask/${q.id}`, { token: PYRA_TOKEN, host: 'pyra' })).body;
-    assert.deepEqual(got, { state: 'answered', answer: { text: `${CONTROLLER_ANSWER_LINE}\nSQLite, ${SECRET}`, option: 1 } });
+    assert.deepEqual(got, { state: 'answered', answer: { text: `${CONTROLLER_ANSWER_LINE}\nSQLite, ${SECRET}`, option: 1, by: 'controller' } });
+    // The session's card can show it (persons only).
+    await event(c, SID, 'SessionStart', {});
+    const card = (await get(c, '/api/sessions')).body.sessions.find((x: any) => x.id === SID);
+    assert.deepEqual(card.answered_by_controller, { id: q.id, question: 'Which database?', answer: { text: `SQLite, ${SECRET}`, option: 1, option_label: 'SQLite' }, at: card.answered_by_controller.at });
+    const hostCard = (await get(c, '/api/sessions', { Authorization: `Bearer ${PYRA_TOKEN}` })).body.sessions.find((x: any) => x.id === SID);
+    assert.ok(!('answered_by_controller' in hostCard));
+    const act1 = (await get(c, '/api/controller/activity')).body.items[0];
+    assert.deepEqual([act1.option, act1.option_label, act1.label, act1.cwd, act1.project, act1.role], [1, 'SQLite', 'lattice/dev', '/home/joe/src/lattice', 'lattice', 'dev']);
     assert.equal(CONTROLLER_ANSWER_LINE, "Answer from the Bridge's controller (Joe's agent), not typed by Joe:");
     const answered = (await get(c, '/api/asks')).body.answered;
     assert.deepEqual([answered[0].id, answered[0].answer.text, answered[0].by, answered[0].answered_by], [q.id, `SQLite, ${SECRET}`, 'controller', 'controller']);
@@ -494,7 +531,9 @@ test('answer: a pending ask only; the asking session reads the controller line f
     await ask(c, q2);
     await act(c, 'POST', `/api/asks/${q2.id}/answer`, 'answer', { text: 'Postgres' });
     const p2 = (await decideCall(c.base, `/hooks/ask/${q2.id}`, { token: PYRA_TOKEN, host: 'pyra' })).body;
-    assert.deepEqual(p2.answer, { text: 'Postgres', option: null });
+    assert.deepEqual(p2.answer, { text: 'Postgres', option: null, by: 'joe' });
+    // Still the controller's answer on the card (the person's does not replace it).
+    assert.equal((await get(c, '/api/sessions')).body.sessions.find((x: any) => x.id === SID).answered_by_controller.id, q.id);
     assert.ok(!('by' in (await get(c, '/api/asks')).body.answered.find((x: any) => x.id === q2.id)));
     // A bad answer is the person route's code.
     const q3 = askBody();
@@ -502,6 +541,8 @@ test('answer: a pending ask only; the asking session reads the controller line f
     assert.deepEqual(await ctl(c, 'POST', `/control/questions/${q3.id}/answer`, { text: 'x', option: 5 }), { status: 400, body: { error: 'bad_answer', reason: 'option is not one of the question\'s options' } });
     const act0 = (await get(c, '/api/controller/activity')).body.items.find((i: any) => i.action === 'answer' && i.outcome === 'ok');
     assert.equal(act0.text, `SQLite, ${SECRET}`);
+    c.clock.t += 25 * 3600_000;
+    assert.equal((await get(c, '/api/sessions')).body.sessions.find((x: any) => x.id === SID).answered_by_controller, null, 'after 24 h');
   } finally {
     await c.close();
   }
@@ -530,9 +571,25 @@ test('limits: sliding one-hour windows from the record, kept across a restart; 4
     assert.equal((await get(c, '/api/controller')).body.used.answers, 2);
     clock.t += 40 * 60_000 + 1000;
     assert.equal((await ctl(c, 'POST', `/control/questions/${q.id}/answer`, { text: 'ok' })).status, 200);
-    // Launches: refusals before the limit check do not count.
+    // Launches: no refusal counts, the hub's own or the agent's; a limit refusal names its limit in the activity list.
     assert.equal((await ctl(c, 'POST', '/control/launches', { host: 'pyra', cwd: '/x', mode: 'auto' })).status, 403);
+    assert.equal((await ctl(c, 'POST', '/control/launches', { host: 'pyra', cwd: '/home/joe/x' })).status, 409, 'host_offline');
+    await c.agent({ caps: CAPS, launch: LAUNCH_HELLO });
+    assert.deepEqual(await ctl(c, 'POST', '/control/launches', { host: 'pyra', cwd: '/home/joe/x', project: 'lattice', role: 'Bad Role' }), { status: 400, body: { error: 'bad_role' } });
+    assert.deepEqual(await ctl(c, 'POST', '/control/launches', { host: 'pyra', cwd: '/etc' }), { status: 400, body: { error: 'outside_roots' } });
     assert.equal((await get(c, '/api/controller')).body.used.launches, 0);
+    assert.equal((await ctl(c, 'POST', '/control/launches', { host: 'pyra', cwd: '/home/joe/x', project: 'lattice', role: 'dev' })).status, 201);
+    assert.equal((await get(c, '/api/controller')).body.used.launches, 1);
+    const la = (await get(c, '/api/controller/activity')).body.items[0];
+    assert.deepEqual([la.project, la.role, la.label, la.cwd], ['lattice', 'dev', 'lattice/dev', '/home/joe/x']);
+    const q2 = askBody();
+    await ask(c, q2);
+    await ctl(c, 'POST', `/control/questions/${q2.id}/answer`, { text: 'ok' });
+    const q3 = askBody();
+    await ask(c, q3);
+    assert.equal((await ctl(c, 'POST', `/control/questions/${q3.id}/answer`, { text: 'ok' })).status, 429);
+    const lim = (await get(c, '/api/controller/activity')).body.items[0];
+    assert.deepEqual([lim.outcome, lim.limit], ['limit', 'answers']);
   } finally {
     await c.close();
   }
@@ -589,6 +646,7 @@ test('chat: refused without a marked session, an unsteerable one or while busy; 
     assert.deepEqual(await act(c, 'POST', '/api/controller/chat', 'chat', { text: 'hi' }), { status: 409, body: { error: 'not_steerable' } });
     const f = await feng(c);
     await act(c, 'POST', '/api/controller/pause', 'controller', { paused: true });
+    assert.equal(CHAT_MAX, 7974);
     for (const bad of [{ text: '' }, { text: '   ' }, { text: 'x'.repeat(CHAT_MAX + 1) }, { text: 'esc\u001b' }, { other: 1 }, { text: 3 }]) {
       assert.equal((await act(c, 'POST', '/api/controller/chat', 'chat', bad)).status, 400, JSON.stringify(bad));
     }
@@ -636,8 +694,10 @@ test('chat: refused without a marked session, an unsteerable one or while busy; 
     assert.equal((await get(c, '/api/controller/chat?before=nope')).status, 400);
     // The record: chat in and out without text; not counted.
     const acts = (await get(c, '/api/controller/activity')).body.items;
-    assert.ok(acts.some((i: any) => i.action === 'chat_in' && i.text === null && i.by === 'joe'));
-    assert.ok(acts.some((i: any) => i.action === 'chat_out' && i.text === null));
+    assert.ok(!acts.some((i: any) => i.action === 'chat_in' || i.action === 'chat_out'), 'chat has its own list');
+    const rows = (c.app as any).control.d.store.allControlLog();
+    assert.ok(rows.some((i: any) => i.action === 'chat_in' && i.text === null && i.by === 'joe'));
+    assert.ok(rows.some((i: any) => i.action === 'chat_out' && i.text === null));
     assert.equal((await get(c, '/api/controller')).body.used.prompts, 0, 'chat is Joe, not the controller');
   } finally {
     await c.close();

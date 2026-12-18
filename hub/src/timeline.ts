@@ -2,7 +2,7 @@
 import { Session, excerpt } from './state';
 import { Registry, projectFields } from './registry';
 
-export type TransitionKind = 'started' | 'working' | 'asked' | 'finished' | 'ended' | 'dismissed';
+export type TransitionKind = 'started' | 'working' | 'asked' | 'finished' | 'ended' | 'dismissed' | 'interrupted';
 
 export const SUMMARY_MAX = 140;
 

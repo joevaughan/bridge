@@ -167,6 +167,8 @@ export interface SteerDeps {
   launchEvent: (ev: { id: string; host: string; state: string; cwd: string; code?: string }) => void;
   changed: () => void;
   interrupt: (s: Session, nowIso: string) => Session;
+  /** 4.1: an interrupt from the Bridge took: a timeline item, `by` who did it. */
+  interrupted?: (prev: Session, next: Session, by: string) => void;
   timings?: Partial<SteerTimings>;
 }
 
@@ -543,7 +545,7 @@ export class Steering {
     if (r.kind === 'ok') {
       const v = r.value;
       log(String(v.outcome ?? v.mode ?? 'ok'), detail, length);
-      if (action === 'interrupt' && v.outcome === 'interrupted') this.markInterrupted(s.id);
+      if (action === 'interrupt' && v.outcome === 'interrupted') this.markInterrupted(s.id, username);
       if (action === 'mode' && typeof v.mode === 'string') this.storeMode(s.id, v.mode);
       return { status: 200, body: { ok: true, ...v } };
     }
@@ -560,9 +562,12 @@ export class Steering {
     return { status: 504, body: { error: 'timeout' } };
   }
 
-  private markInterrupted(id: string): void {
+  private markInterrupted(id: string, by: string): void {
     const cur = this.d.session(id);
-    if (cur) this.d.updateSession(this.d.interrupt(cur, this.iso()));
+    if (!cur) return;
+    const next = this.d.interrupt(cur, this.iso());
+    this.d.updateSession(next);
+    this.d.interrupted?.(cur, next, by);
   }
 
   private storeMode(id: string, mode: string): void {

@@ -627,8 +627,10 @@ export class AgentTools {
         this.d.log(`ask: ${logSafe(row.host)} ${row.id.slice(0, 8)} answer delivered`);
       }
       // 4.1: an answer from the controller says so to the asking agent; the stored text stays its own.
-      const text = row.answered_actor === 'controller' ? `${CONTROLLER_ANSWER_LINE}\n${row.answer_text ?? ''}` : row.answer_text;
-      return { state: 'answered', ...id, answer: { text, option: row.answer_option } };
+      // `by` lets a tool server word the result itself (and drop the line); older ones just show the text.
+      const ctl = row.answered_actor === 'controller';
+      const text = ctl ? `${CONTROLLER_ANSWER_LINE}\n${row.answer_text ?? ''}` : row.answer_text;
+      return { state: 'answered', ...id, answer: { text, option: row.answer_option, by: ctl ? 'controller' : 'joe' } };
     }
     return { state: 'pending', ...id };
   }

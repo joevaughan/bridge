@@ -131,6 +131,8 @@ export interface ControlLogRow {
   counted: number;
   /** A person's username for pause, resume and chat_in; `controller` otherwise. */
   by: string;
+  /** JSON of what the activity list shows beside it (limit, project, role, label, cwd, option, option_label). */
+  extra?: string | null;
 }
 
 /** 4.1 (PHASE4.md 4.1): a chat message between Joe and the controller's session. */
@@ -438,6 +440,8 @@ export class Store {
     if (!acols.some((c) => c.name === 'answered_actor')) this.db.exec('ALTER TABLE asks ADD COLUMN answered_actor TEXT');
     const lacols = this.db.prepare('PRAGMA table_info(launches)').all() as Array<{ name: string }>;
     if (!lacols.some((c) => c.name === 'actor')) this.db.exec('ALTER TABLE launches ADD COLUMN actor TEXT');
+    const ccols = this.db.prepare('PRAGMA table_info(control_log)').all() as Array<{ name: string }>;
+    if (!ccols.some((c) => c.name === 'extra')) this.db.exec('ALTER TABLE control_log ADD COLUMN extra TEXT');
     const tcols = this.db.prepare('PRAGMA table_info(transitions)').all() as Array<{ name: string }>;
     if (!tcols.some((c) => c.name === 'by')) this.db.exec('ALTER TABLE transitions ADD COLUMN by TEXT');
     const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
@@ -712,18 +716,24 @@ export class Store {
 
   addControlLog(r: Omit<ControlLogRow, 'id'>): number {
     const x = this.db
-      .prepare('INSERT INTO control_log (ts, action, host, session_id, target, outcome, text, counted, by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(r.ts, r.action, r.host, r.session_id, r.target, r.outcome, r.text, r.counted, r.by);
+      .prepare('INSERT INTO control_log (ts, action, host, session_id, target, outcome, text, counted, by, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.ts, r.action, r.host, r.session_id, r.target, r.outcome, r.text, r.counted, r.by, r.extra ?? null);
     return Number(x.lastInsertRowid);
   }
 
-  /** Newest first; `before` an exclusive id. */
+  /** Newest first; `before` an exclusive id. Chat rows (chat_in, chat_out) are left out: chat has its own list. */
   listControlLog(limit: number, before?: number): ControlLogRow[] {
+    const chat = "action NOT IN ('chat_in', 'chat_out')";
     return (
       before === undefined
-        ? this.db.prepare('SELECT * FROM control_log ORDER BY id DESC LIMIT ?').all(limit)
-        : this.db.prepare('SELECT * FROM control_log WHERE id < ? ORDER BY id DESC LIMIT ?').all(before, limit)
+        ? this.db.prepare(`SELECT * FROM control_log WHERE ${chat} ORDER BY id DESC LIMIT ?`).all(limit)
+        : this.db.prepare(`SELECT * FROM control_log WHERE ${chat} AND id < ? ORDER BY id DESC LIMIT ?`).all(before, limit)
     ) as unknown as ControlLogRow[];
+  }
+
+  /** Every row, oldest first (tests). */
+  allControlLog(): ControlLogRow[] {
+    return this.db.prepare('SELECT * FROM control_log ORDER BY id').all() as unknown as ControlLogRow[];
   }
 
   /** Counted acts of these actions since `sinceIso`, oldest first (their times). */

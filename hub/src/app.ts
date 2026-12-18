@@ -383,7 +383,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     // 2.1: `request` only while one is shown, and only ever for a signed-in person (never a host token).
     // 2.2: likewise `ask` (a pending question) and `report` (the latest report).
-    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes && !reviews.anyPending && !control?.anyFields) return base;
+    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes && !reviews.anyPending && !control) return base;
+    // 4.1: each session's latest controller-answered question (24 h), looked up once per call.
+    const answered = control ? control.answeredBySession() : null;
     return base.map((s) => {
       const request = decisions.any ? decisions.requestFor(s.id, s.host) : undefined;
       const f = tools.anyFields ? tools.fieldsFor(s.id, s.host) : {};
@@ -393,8 +395,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       // 3.1: `review` (the oldest pending one) and `reviews_pending`, for a person only.
       const rv = reviews.anyPending ? reviews.fieldsFor(s.id, s.host) : {};
       // 4.1: `controller: true` (its own session) and `started_by: "controller"`, for a person only.
-      const cf = control?.anyFields ? control.fieldsFor(s) : {};
-      return n || request || f.ask || f.report || st || rv.review || cf.controller || cf.started_by
+      const cf = control ? control.fieldsFor(s, answered!) : {};
+      return n || request || f.ask || f.report || st || rv.review || control
         ? {
             ...s,
             ...(n ? { needs_you: true } : {}),
@@ -522,6 +524,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     },
     changed: () => scheduleBroadcast(),
     interrupt: interruptSession,
+    // 4.1: an interrupt from the Bridge is a timeline item, `by` the controller or the person.
+    interrupted: (prev, next, by) =>
+      recordTransition({ ts: next.status_since, session_id: next.id, host: next.host, from_status: prev.status, to_status: 'interrupted', kind: 'interrupted', summary: '', by }),
     timings: opts.steerTimings,
   });
 
@@ -653,7 +658,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   /** 2.1: a person's streams get `request`; host-token streams (agent-shell's tray) never do. */
   function payloads(): { person: string; other: string; key: string } {
     const other = statePayload(false);
-    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected || reviews.anyPending || control?.anyFields ? statePayload(true) : other;
+    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected || reviews.anyPending || control ? statePayload(true) : other;
     return { person, other, key: person === other ? other : person + '\u0000' + other };
   }
 
@@ -672,7 +677,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   function recordTransition(nt: NewTransition | null): void {
     if (!nt) return;
     // 4.1: the `working` transition a controller prompt caused carries `by: "controller"`.
-    const by = control?.tagTransition(nt);
+    const by = nt.by ? null : control?.tagTransition(nt);
     if (by) nt = { ...nt, by };
     const t: Transition = store.saveTransition(nt);
     if (clients.size === 0) return;

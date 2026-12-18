@@ -23,7 +23,7 @@
 import * as crypto from 'node:crypto';
 import type { Store, ControlLogRow, ChatRow, LaunchRow } from './db';
 import type { Steering } from './steer';
-import { checkText } from './steer';
+import { checkText, TEXT_MAX } from './steer';
 import type { AgentTools } from './tools';
 import type { Reviews } from './review';
 import type { Decisions } from './decide';
@@ -145,8 +145,8 @@ export const DEFAULT_CONTROL_TIMINGS: ControlTimings = { deliverMs: 30_000, repl
 
 /** Section 4.1: the line put before Joe's text when it is typed into the controller's session. */
 export const CHAT_PREFIX = '[From Joe, on the Bridge] ';
-/** A chat message, with the prefix, must fit the 8,000 characters a prompt may have (steer.ts). */
-export const CHAT_MAX = 8000 - CHAT_PREFIX.length;
+/** A chat message, with the prefix, must fit the characters a prompt may have (steer.ts TEXT_MAX): 7,974. */
+export const CHAT_MAX = TEXT_MAX - CHAT_PREFIX.length;
 export const CHAT_BODY_MAX = 64 * 1024;
 export const CONTROL_BODY_MAX = 64 * 1024;
 /** The reply stored from `last_assistant_message`: at most 32 KiB of UTF-8. */
@@ -264,8 +264,12 @@ export class Control {
 
   /** Any authenticated /control request: the controller was seen. */
   touch(): void {
+    this.markHeldBefore = this.mark() !== null;
     this.d.store.setControllerState('seen', this.iso());
   }
+
+  /** Set by touch(): whether the mark held before this request renewed the last-seen time. */
+  private markHeldBefore = false;
 
   seenS(): number | null {
     const seen = this.d.store.getControllerState('seen');
@@ -273,12 +277,40 @@ export class Control {
   }
 
   /** Session fields for a signed-in person: `controller: true` and `started_by: "controller"`. */
-  fieldsFor(s: { id: string; host: string }): { controller?: true; started_by?: 'controller' } {
+  fieldsFor(s: { id: string; host: string }, answered: Map<string, Obj>): { controller?: true; started_by?: 'controller'; answered_by_controller: Obj | null } {
     const m = this.mark();
     return {
       ...(m && m.session_id === s.id && m.host === s.host.toLowerCase() ? { controller: true as const } : {}),
       ...(this.started.has(s.id) ? { started_by: 'controller' as const } : {}),
+      answered_by_controller: answered.get(s.host.toLowerCase() + '\u0000' + s.id) ?? null,
     };
+  }
+
+  /** Each session's most recent question the controller answered in the last 24 hours (host + session id -> it). */
+  answeredBySession(): Map<string, Obj> {
+    const out = new Map<string, Obj>();
+    for (const a of this.d.store.answeredAsks(new Date(this.d.now() - 24 * HOUR).toISOString(), 1000)) {
+      if (a.answered_actor !== 'controller' || a.session_id === null) continue;
+      const k = a.host + '\u0000' + a.session_id;
+      if (out.has(k)) continue;
+      out.set(k, {
+        id: a.id,
+        question: excerpt(a.question, DETAIL_MAX),
+        answer: { text: a.answer_text, option: a.answer_option, option_label: this.optionLabel(a.options, a.answer_option) },
+        at: a.answered_at,
+      });
+    }
+    return out;
+  }
+
+  private optionLabel(options: string | null, i: number | null): string | null {
+    if (options === null || i === null) return null;
+    try {
+      const o = JSON.parse(options) as Array<{ label?: unknown }>;
+      return typeof o[i]?.label === 'string' ? (o[i].label as string) : null;
+    } catch {
+      return null;
+    }
   }
 
   get anyFields(): boolean {
@@ -287,8 +319,9 @@ export class Control {
 
   // ---- the record ----
 
-  private record(r: Omit<ControlLogRow, 'id' | 'ts'>): number {
-    const id = this.d.store.addControlLog({ ...r, ts: this.iso() });
+  private record(r: Omit<ControlLogRow, 'id' | 'ts'>, extra: Obj | null = null): number {
+    const clean = extra ? Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined)) : null;
+    const id = this.d.store.addControlLog({ ...r, ts: this.iso(), extra: clean && Object.keys(clean).length ? JSON.stringify(clean) : null });
     const len = r.text !== null ? ` (${r.text.length} characters)` : '';
     this.d.log(`control: ${r.action}${r.host ? ` ${logSafe(r.host)}` : ''}${r.session_id ? ` session ${logSafe(r.session_id.slice(0, 8))}` : ''}${r.target ? ` ${logSafe(r.target.slice(0, 8))}` : ''} -> ${logSafe(r.outcome)}${len}${r.by !== 'controller' ? ` by ${logSafe(r.by)}` : ''}`);
     this.d.event('controller', { paused: this.paused });
@@ -336,30 +369,37 @@ export class Control {
    */
   private async act(
     action: ActAction,
-    ctx: { host: string | null; session_id: string | null; target: string | null; text: string | null },
+    ctx: { host: string | null; session_id: string | null; target: string | null; text: string | null; extra?: Obj },
     limit: LimitName,
     pre: () => Reply | null,
     run: () => Promise<{ reply: Reply; session_id?: string | null; target?: string | null }>,
   ): Promise<Reply> {
-    const rec = (outcome: string, counted: number, more: { session_id?: string | null; target?: string | null } = {}) =>
-      this.record({ action, host: ctx.host, session_id: more.session_id ?? ctx.session_id, target: more.target ?? ctx.target, outcome, text: ctx.text, counted, by: 'controller' });
+    const rec = (outcome: string, counted: number, more: { session_id?: string | null; target?: string | null; limit?: string } = {}) =>
+      this.record(
+        { action, host: ctx.host, session_id: more.session_id ?? ctx.session_id, target: more.target ?? ctx.target, outcome, text: ctx.text, counted, by: 'controller' },
+        { ...(ctx.extra ?? {}), ...(more.limit ? { limit: more.limit } : {}) },
+      );
     if (this.paused) {
       rec('paused', 0);
       return { status: 423, body: { error: 'paused' } };
     }
     const p = pre();
     if (p) {
-      rec(String((p.body as { error?: unknown }).error ?? p.status), 0);
+      const b = p.body as { error?: unknown; limit?: unknown };
+      rec(String(b.error ?? p.status), 0, typeof b.limit === 'string' ? { limit: b.limit } : {});
       return p;
     }
     const over = this.overLimit(limit);
     if (over) {
-      rec('limit', 0);
+      rec('limit', 0, { limit });
       return over;
     }
     const r = await run();
     const outcome = r.reply.status < 300 ? 'ok' : String((r.reply.body as { error?: unknown }).error ?? r.reply.status);
-    rec(outcome, 1, { session_id: r.session_id, target: r.target });
+    // Counted only when it reached a host (2xx) or its outcome is unknown (a relay time-out, 504); a refusal
+    // by the hub's checks or by the agent costs nothing (it is still recorded).
+    const counted = r.reply.status < 300 || r.reply.status === 504 ? 1 : 0;
+    rec(outcome, counted, { session_id: r.session_id, target: r.target });
     return r.reply;
   }
 
@@ -378,13 +418,18 @@ export class Control {
       this.record({ action: 'hello', host, session_id: sid, target: null, outcome: 'wrong_host', text: null, counted: 0, by: 'controller' });
       return { status: 403, body: { error: 'wrong_host' } };
     }
-    const before = this.d.store.getControllerState('mark_session');
+    // Whether the mark held before this request touched the last-seen time (app.ts touches first).
+    const held = this.markHeldBefore;
+    const before = held ? this.d.store.getControllerState('mark_session') : null;
     // One session at a time: a later hello replaces the mark. A null session id: no mark (and no chat).
     this.d.store.setControllerState('mark_session', sid);
     this.d.store.setControllerState('mark_host', sid === null ? null : host);
-    this.d.store.setControllerState('mark_at', this.iso());
-    this.record({ action: 'hello', host, session_id: sid, target: null, outcome: 'ok', text: null, counted: 0, by: 'controller' });
-    if (before !== sid) this.d.changed();
+    // A hello that only confirms the current mark is not recorded (the tool server repeats its hello).
+    if (before !== sid) {
+      this.d.store.setControllerState('mark_at', this.iso());
+      this.record({ action: 'hello', host, session_id: sid, target: null, outcome: 'ok', text: null, counted: 0, by: 'controller' });
+      this.d.changed();
+    }
     return { status: 200, body: { ok: true, paused: this.paused, limits: this.limits } };
   }
 
@@ -472,23 +517,24 @@ export class Control {
     const s = this.d.session(id);
     if (!s) return { status: 404, body: { error: 'not_found' } };
     const h = s.host.toLowerCase();
+    const age = (iso: string) => Math.max(0, Math.floor((this.d.now() - Date.parse(iso)) / 1000));
     const requests = this.d.decisions
       .pendingList()
       .filter((r) => r.session_id === s.id && r.host === h)
-      .map((r) => ({ id: r.id, tool: r.tool, since: r.since }));
+      .map((r) => ({ id: r.id, tool: r.tool, since: r.since, age_s: age(r.since) }));
     const questions = this.d.tools
       .pendingList()
       .filter((a) => a.session_id === s.id && a.host === h)
-      .map((a) => ({ id: a.id, question: a.question, context: a.context, options: a.options, agent: a.agent, since: a.since }));
+      .map((a) => ({ id: a.id, question: a.question, context: a.context, options: a.options, agent: a.agent, since: a.since, age_s: age(a.since) }));
     const reports = this.d.store
       .listReports({ limit: 200, sessionId: s.id })
       .filter((r) => r.host === h && r.read_at === null)
-      .map((r) => ({ id: r.id, kind: r.kind, title: r.title, summary: r.summary, next: r.next, at: r.created_at }));
+      .map((r) => ({ id: r.id, kind: r.kind, title: r.title, summary: r.summary, next: r.next, at: r.created_at, age_s: age(r.created_at) }));
     const reviews = this.d.reviews
       .pendingItems()
       .filter((r) => r.session_id === s.id && r.host === h)
-      .map((r) => ({ id: r.id, title: r.title, ask: r.ask, version: r.version, since: r.since }));
-    const timeline = this.d.store.sessionTransitions(s.id, 20).map((t: Transition) => ({ id: t.id, ts: t.ts, kind: t.kind, from_status: t.from_status, to_status: t.to_status, summary: t.summary, ...(t.by ? { by: t.by } : {}) }));
+      .map((r) => ({ id: r.id, title: r.title, ask: r.ask, version: r.version, since: r.since, age_s: age(r.since) }));
+    const timeline = this.d.store.sessionTransitions(s.id, 20).map((t: Transition) => ({ id: t.id, ts: t.ts, kind: t.kind, from_status: t.from_status, to_status: t.to_status, summary: t.summary, age_s: age(t.ts), ...(t.by ? { by: t.by } : {}) }));
     return { status: 200, body: { session: this.sessionOut(s), requests, questions, reports, reviews, timeline } };
   }
 
@@ -516,6 +562,7 @@ export class Control {
         options,
         state: a.state,
         since: a.created_at,
+        age_s: Math.max(0, Math.floor((this.d.now() - Date.parse(a.created_at)) / 1000)),
         ...(a.state === 'answered' || a.answered_at ? { answer: { text: a.answer_text, option: a.answer_option, by: a.answered_actor === 'controller' ? 'controller' : 'joe' } } : {}),
       },
     };
@@ -526,20 +573,19 @@ export class Control {
     const hosts: Obj[] = [];
     for (const h of this.d.hosts().sort()) {
       const a = this.d.live.hostAgent(h);
-      if (!a || !a.caps.has('launch') || !a.hello.launch) continue;
-      const modes = a.hello.launch.modes.filter((m) => ALLOWED_MODES.includes(m));
-      if (modes.length === 0) continue;
-      const def = modes.includes(a.hello.launch.default_mode) ? a.hello.launch.default_mode : modes.includes('default') ? 'default' : modes[0];
-      hosts.push({ host: h, modes, default_mode: def, roots: [...a.hello.launch.roots] });
+      let launch: Obj | null = null;
+      if (a && a.caps.has('launch') && a.hello.launch) {
+        const modes = a.hello.launch.modes.filter((m) => ALLOWED_MODES.includes(m));
+        if (modes.length > 0) {
+          const def = modes.includes(a.hello.launch.default_mode) ? a.hello.launch.default_mode : modes.includes('default') ? 'default' : modes[0];
+          launch = { modes, default_mode: def, roots: [...a.hello.launch.roots] };
+        }
+      }
+      hosts.push({ host: h, online: a !== null, can: { launch: a?.caps.has('launch') === true, steer: a?.caps.has('steer') === true }, launch });
     }
     const reg = this.d.registry();
-    const projects = (reg?.projects ?? []).map((p) => ({
-      id: p.id,
-      name: p.name,
-      workspace: p.workspace,
-      hosts: [...new Set(p.paths.map((x) => x.host?.toLowerCase()).filter((x): x is string => !!x))],
-      folders: p.paths.map((x) => ({ host: x.host?.toLowerCase() ?? null, path: x.path })),
-    }));
+    // A folder with no host in the registry is for any host: `host: null`.
+    const projects = (reg?.projects ?? []).map((p) => ({ id: p.id, name: p.name, hosts: p.paths.map((x) => ({ host: x.host?.toLowerCase() ?? null, folder: x.path })) }));
     return { status: 200, body: { hosts, projects } };
   }
 
@@ -549,9 +595,18 @@ export class Control {
     const host = o && typeof o.host === 'string' ? o.host.toLowerCase().slice(0, 64) : null;
     const text = o && typeof o.prompt === 'string' ? o.prompt.slice(0, ACT_TEXT_MAX) : null;
     const mode = o && o.mode !== undefined && o.mode !== null ? o.mode : 'default';
+    const s40 = (v: unknown) => (typeof v === 'string' ? v.slice(0, 40) : undefined);
+    const project = s40(o?.project);
+    const role = s40(o?.role);
+    const extra: Obj = {
+      project: project ?? null,
+      role: role ?? null,
+      label: project ? (role ? `${project}/${role}` : project) : '',
+      cwd: o && typeof o.cwd === 'string' ? o.cwd.slice(0, 4096) : null,
+    };
     return this.act(
       'launch',
-      { host, session_id: null, target: null, text },
+      { host, session_id: null, target: null, text, extra },
       'launches',
       () => {
         if (!o) return { status: 400, body: { error: 'bad_request' } };
@@ -584,7 +639,7 @@ export class Control {
     }
     return this.act(
       action,
-      { host: s ? s.host : null, session_id: id.slice(0, 200), target: null, text },
+      { host: s ? s.host : null, session_id: id.slice(0, 200), target: null, text, extra: s ? { project: s.project, role: s.role, label: s.label, cwd: s.cwd } : {} },
       'prompts',
       () => {
         if (this.self(id)) return { status: 409, body: { error: 'self' } };
@@ -603,9 +658,19 @@ export class Control {
     const a = this.d.tools.getAsk(id);
     const o = parse(raw);
     const text = o && typeof o.text === 'string' ? o.text.slice(0, ACT_TEXT_MAX) : null;
+    const option = o && typeof o.option === 'number' && Number.isInteger(o.option) ? o.option : null;
+    const extra: Obj = a
+      ? {
+          ...this.where(a.host, a.session_id, a.label, a.cwd),
+          label: a.label,
+          cwd: a.cwd,
+          option,
+          ...(a.options ? { option_label: this.optionLabel(a.options, option) } : {}),
+        }
+      : { option };
     return this.act(
       'answer',
-      { host: a ? a.host : null, session_id: a ? a.session_id : null, target: a ? a.id : id.slice(0, 100), text },
+      { host: a ? a.host : null, session_id: a ? a.session_id : null, target: a ? a.id : id.slice(0, 100), text, extra },
       'answers',
       () => {
         if (!a) return { status: 404, body: { error: 'not_found' } };
@@ -644,7 +709,7 @@ export class Control {
       const s = this.d.session(m.session_id);
       session = { id: m.session_id, host: m.host, status: s ? s.status : 'unknown', steer: s ? this.d.steering.sessionSteer(s) : false };
     }
-    return { state: 'on', paused: this.paused, session, seen_s: this.seenS(), limits: this.limits, used: this.used() };
+    return { state: 'on', paused: this.paused, session, seen_s: this.seenS(), limits: this.limits, used: this.used(), chat_max: CHAT_MAX };
   }
 
   /** `POST /api/controller/pause` `{"paused":bool}`. */
@@ -659,17 +724,15 @@ export class Control {
 
   /** `GET /api/controller/activity?before=<id>`: newest first, 50 a page, with the text. */
   activity(before: number | undefined): Reply {
-    const items = this.d.store.listControlLog(PAGE, before).map((r) => ({
-      id: r.id,
-      at: r.ts,
-      action: r.action,
-      host: r.host,
-      session_id: r.session_id,
-      target: r.target,
-      outcome: r.outcome,
-      text: r.text,
-      by: r.by,
-    }));
+    const items = this.d.store.listControlLog(PAGE, before).map((r) => {
+      let extra: Obj = {};
+      try {
+        extra = r.extra ? (JSON.parse(r.extra) as Obj) : {};
+      } catch {
+        extra = {};
+      }
+      return { id: r.id, at: r.ts, action: r.action, host: r.host, session_id: r.session_id, target: r.target, outcome: r.outcome, text: r.text, by: r.by, ...extra };
+    });
     return { status: 200, body: { items } };
   }
 
