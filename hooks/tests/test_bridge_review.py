@@ -241,8 +241,11 @@ class ResultText(unittest.TestCase):
         ends = {("approved", False): "Nothing to apply. Carry on.",
                 ("approved", True): "then carry on.",
                 ("changes", False): 'Address his note and comments, then submit the new version with revises="%s".' % RID,
-                ("rejected", False): 'Address his note and comments, then submit the new version with revises="%s".' % RID,
-                ("rejected", True): 'submit the new version with revises="%s".' % RID}
+                ("rejected", False): 'What to do: Joe rejected this. Tell him in the conversation what you will do next, '
+                                     'and do not submit it again unless he asks; if he does, pass revises="%s".' % RID,
+                ("rejected", True): 'What to do: Apply his edits to your files exactly (review_file returns his full '
+                                    'text of a file). Joe rejected this. Tell him in the conversation what you will do '
+                                    'next, and do not submit it again unless he asks; if he does, pass revises="%s".' % RID}
         for (v, e), end in ends.items():
             t = self.build(verdict(v, e, note=None, comments=[]))
             self.assertTrue(t.endswith(end), (v, e))

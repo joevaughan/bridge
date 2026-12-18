@@ -1263,6 +1263,13 @@ def build_result(review_id, v, sha_now, limit=RESULT_MAX):
     if v["verdict"] == "approved":
         todo = ("Apply his edits to your files exactly (review_file returns his full text of a file), then carry on."
                 if edited else "Nothing to apply. Carry on.")
+    elif v["verdict"] == "rejected":
+        # A rejection is not a request for another version (fyre, 18 December 2026: the old text
+        # told the model to resubmit, and it rightly did not).
+        again = ('Joe rejected this. Tell him in the conversation what you will do next, and do not submit it '
+                 'again unless he asks; if he does, pass revises="%s".' % rid)
+        todo = (("Apply his edits to your files exactly (review_file returns his full text of a file). " + again)
+                if edited else again)
     elif edited:
         todo = ('Apply his edits to your files exactly (review_file returns his full text of a file), then address '
                 'his note and comments, and submit the new version with revises="%s".' % rid)
