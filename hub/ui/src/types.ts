@@ -142,7 +142,7 @@ export interface Registry {
   projects: Project[];
 }
 
-export type TimelineKind = 'started' | 'working' | 'asked' | 'finished' | 'ended' | 'dismissed';
+export type TimelineKind = 'started' | 'working' | 'asked' | 'finished' | 'ended' | 'dismissed' | 'interrupted';
 
 export interface TimelineItem {
   id: number;
