@@ -163,17 +163,21 @@ class Refusal(Exception):
 
 # --------------------------------------------------------------------------- words
 
-def age(seconds) -> str:
+def age(seconds, ago=False) -> str:
+    """An age in words. With `ago`, a phrase that stands alone: "just now", "3 minutes ago"."""
+    tail = " ago" if ago else ""
     try:
         s = max(0, int(seconds))
     except (TypeError, ValueError):
-        return "some time"
+        return "some time" + tail
+    if s < 30:
+        return "just now"
     if s < 60:
-        return "just now" if s < 30 else "under a minute"
+        return "under a minute" + tail
     for unit, n in (("day", 86400), ("hour", 3600), ("minute", 60)):
         if s >= n:
             k = s // n
-            return "%d %s%s" % (k, unit, "" if k == 1 else "s")
+            return "%d %s%s%s" % (k, unit, "" if k == 1 else "s", tail)
     return "just now"
 
 
@@ -639,7 +643,7 @@ class Server:
                 parts = []
                 for s in groups[proj]:
                     st_ = (self.plain(s.get("status"), 40) or "status unknown").replace("_", " ")
-                    when = ("ended %s ago" % age(s.get("since_s"))) if st_.lower() in CLOSED else \
+                    when = ("ended %s" % age(s.get("since_s"), True)) if st_.lower() in CLOSED else \
                         "%s for %s" % (st_, age(s.get("since_s")))
                     marks = [m for m, on in (("this is you", s.get("self")),
                                              ("started by you", s.get("started_by") == "controller"),
@@ -699,7 +703,7 @@ class Server:
             own.append("Permission requests are for Joe on the Bridge; the controller cannot decide them.")
         for i, q in enumerate(qs, 1):
             ids.append("question %s" % self.plain(q.get("id"), 128))
-            framed.append("Question %d (id %s, asked %s ago): %s" % (i, short(q.get("id")), age(q.get("age_s")),
+            framed.append("Question %d (id %s, asked %s): %s" % (i, short(q.get("id")), age(q.get("age_s"), True),
                                                                       self.words.agent(q.get("question"))))
             ctx = self.words.agent(q.get("context"), 4000)
             if ctx:
@@ -714,18 +718,18 @@ class Server:
             inp = q.get("input")
             if isinstance(inp, dict):
                 inp = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
-            framed.append("Permission request for %s (%s ago): %s" % (tool, age(q.get("age_s")),
+            framed.append("Permission request for %s (%s): %s" % (tool, age(q.get("age_s"), True),
                                                                      self.words.agent(inp, 500, one_line=True)))
         for q in reps:
-            framed.append("Report (%s, %s ago): %s" % (self.words.agent(q.get("kind"), 20, one_line=True),
-                                                       age(q.get("age_s")),
+            framed.append("Report (%s, %s): %s" % (self.words.agent(q.get("kind"), 20, one_line=True),
+                                                       age(q.get("age_s"), True),
                                                        self.words.agent(q.get("title"), 280, one_line=True)))
             for key, label in (("summary", "  "), ("next", "  Next: ")):
                 t = self.words.agent(q.get(key), 2000)
                 if t:
                     framed.append(label + t)
         for q in revs:
-            framed.append("Review waiting (%s): %s" % ("sent %s ago" % age(q.get("age_s")),
+            framed.append("Review waiting (%s): %s" % ("sent %s" % age(q.get("age_s"), True),
                                                        self.words.agent(q.get("title"), 120, one_line=True)))
             a = self.words.agent(q.get("ask"), 2000)
             if a:
@@ -735,7 +739,7 @@ class Server:
             for t in tl:
                 words = t.get("text") or t.get("summary") or t.get("title") or t.get("detail") or ""
                 by = " (by the controller)" if t.get("by") == "controller" else ""
-                framed.append("- %s ago, %s%s: %s" % (age(t.get("age_s")), self.words.agent(t.get("kind"), 40, True)
+                framed.append("- %s, %s%s: %s" % (age(t.get("age_s"), True), self.words.agent(t.get("kind"), 40, True)
                                                        or "event", by, self.words.agent(words, 280, one_line=True)))
         own.append("ids: " + "; ".join(ids))
         text = "\n".join(own + ([FRAME] + framed if framed else []))
