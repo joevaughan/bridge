@@ -63,7 +63,7 @@ export function NewSession(p: {
           <span class="grow" />
           <CloseButton onClose={p.onClose} what="new session" />
         </div>
-        <p class="dh-hint">Ordinary Claude Code in tmux on the host, the same as one you start by hand.</p>
+        <p class="dh-hint">Ordinary Claude Code in tmux on the host (psmux on Windows), the same as one you start by hand.</p>
       </header>
       {hosts.length === 0 ? (
         <div class="ns-body">
@@ -494,7 +494,7 @@ function Progress({
       <ol class="ns-steps">
         <li class={'ns-step s-' + step('start')}>
           <i class="ns-dot" aria-hidden="true" />
-          <span>Starting Claude Code in tmux</span>
+          <span>Starting Claude Code</span>
         </li>
         {(sawTrust.current || launch.state === 'needs_trust') && (
           <li class={'ns-step s-' + step('trust')}>

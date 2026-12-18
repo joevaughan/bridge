@@ -99,7 +99,7 @@ Status values and what moves a session into them:
 | Status | Lane | Entered on |
 | --- | --- | --- |
 | `ready` | — | `SessionStart` (any source) when the session is new or was `ended` |
-| `working` | Working | `UserPromptSubmit`; `PostToolUse`; `PostToolUseFailure`; `PermissionDenied`; `SubagentStart`; `SubagentStop` |
+| `working` | Working | `UserPromptSubmit`; `PostToolUse`; `PostToolUseFailure`; `PermissionDenied` |
 | `needs_permission` | **Needs you** (blocking) | `PermissionRequest`; `Notification` `permission_prompt` |
 | `needs_input` | **Needs you** (blocking) | `PreToolUse` for `AskUserQuestion` or `ExitPlanMode`; `Notification` `elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input` |
 | `done` | Your turn | `Stop` |
@@ -121,6 +121,15 @@ Rules:
 - `Notification idle_prompt` sets `idle = true` when status is `done`; any
   move to `working` clears `idle`.
 - `SubagentStart` increments `subagents`, `SubagentStop` decrements (floor 0).
+  Neither changes the status, in any status. (Until 18 December 2026 they
+  moved a session to `working`. Claude Code also sends them for short helpers
+  of its own after a turn has finished, about a second after `Stop` and again
+  after about three minutes of quiet, so every finished session went back to
+  Working and lost its `detail`. Work after a finished turn shows as a
+  `UserPromptSubmit`, which is also how a background agent's result arrives,
+  or as a tool event.) Known limit: whether those helpers send a
+  `SubagentStart` to match their `SubagentStop` is not measured, so the
+  counter can be one low while a real background agent runs.
   Events carrying `agent_id` (i.e. fired inside a subagent) still apply to
   the parent session's row.
 - `Stop` while `subagents > 0` or with a non-empty `background_tasks` still
