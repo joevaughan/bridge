@@ -104,6 +104,25 @@ def tmux_session(env):
     return name if isinstance(name, str) and _SESSION_RE.fullmatch(name) else None
 
 
+def declared_pane(env):
+    """(pane, socket, session) declared by the program that hosts the session, or None.
+
+    For a session that runs in a terminal its host can type into but that is not tmux or psmux
+    (agent-shell's own Chat session, 4.1). Setting TMUX there would change how Claude Code itself
+    behaves, so the host says where the session is with three variables of its own:
+    BRIDGE_PANE, BRIDGE_PANE_SOCKET and BRIDGE_PANE_SESSION. All three must be present and pass
+    the same rules as the tmux values; real tmux or psmux, when present, always wins."""
+    pane, sock, name = env.get("BRIDGE_PANE"), env.get("BRIDGE_PANE_SOCKET"), env.get("BRIDGE_PANE_SESSION")
+    if not isinstance(pane, str) or not _PANE_RE.fullmatch(pane):
+        return None
+    if not isinstance(sock, str) or not sock.startswith("/") or len(sock) > 255 \
+            or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in sock):
+        return None
+    if not isinstance(name, str) or not _SESSION_RE.fullmatch(name):
+        return None
+    return pane, sock, name
+
+
 def with_tmux(body: bytes, env) -> bytes:
     """The event with "tmux_pane" and "tmux_socket" (and "tmux_session" under psmux) added at the
     end of the top-level object.
@@ -111,6 +130,9 @@ def with_tmux(body: bytes, env) -> bytes:
     Spliced into the original bytes, so everything Claude Code sent is unchanged; the body is
     returned as it was when there is no valid pair, it is not a JSON object, or it has the keys."""
     pair = tmux_pair(env)
+    declared = None if pair else declared_pane(env)
+    if declared:
+        pair = declared[:2]
     if not pair:
         return body
     try:
@@ -124,7 +146,7 @@ def with_tmux(body: bytes, env) -> bytes:
         return body
     head = head[:-1]
     sep = b"," if obj else b""
-    name = tmux_session(env)
+    name = declared[2] if declared else tmux_session(env)
     session = ',"tmux_session":%s' % json.dumps(name) if name else ""
     extra = '"tmux_pane":%s,"tmux_socket":%s%s}' % (json.dumps(pair[0]), json.dumps(pair[1]), session)
     return head + sep + extra.encode("utf-8")

@@ -235,7 +235,11 @@ test('tmux_session: absent (real tmux) sends no session; malformed is dropped al
     await event(c, SID2, 'SessionStart', { tmux_pane: '%3', tmux_socket: PSMUX_SOCKET, tmux_session: 'kept' }, 'pyra');
     const rows = c.app.steering as any;
     assert.equal(rows.panes.get(SID2).session, 'kept');
+    // 4.1: an end reported from outside the pane (agent-shell's voice shares the Chat's session id) keeps it;
+    // the session's own end, which carries its pane, clears it.
     await event(c, SID2, 'SessionEnd', {}, 'pyra');
+    assert.equal(rows.panes.get(SID2).session, 'kept');
+    await event(c, SID2, 'SessionEnd', { tmux_pane: '%3', tmux_socket: PSMUX_SOCKET, tmux_session: 'kept' }, 'pyra');
     assert.equal(rows.panes.get(SID2), undefined);
     assert.deepEqual(await call(c, `/api/sessions/${SID2}/prompt`, 'steer', { text: 'hello there' }), { status: 409, body: { error: 'not_steerable' } });
   } finally {

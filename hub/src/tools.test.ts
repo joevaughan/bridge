@@ -245,6 +245,7 @@ test('nothing changes without a report or question; with them, persons get the t
       for (const t of ['Q-TEXT', 'C-TEXT', 'R-TITLE', 'R-SUMMARY', '"ask"', '"report"']) assert.ok(!asHost.raw.includes(t), `${t} in ${path} as host`);
       assert.equal(asHost.s.status, 'needs_input', 'a host token sees it as needs_input');
       assert.equal(asHost.s.needs_you, true);
+      assert.equal(asHost.s.bridge_need, 'question', 'a pending question comes before a blocked report');
       assert.equal(asHost.s.detail, 'Waiting.', 'detail as Phase 1 would show it');
       const asPerson = await sessionOf(c, { Cookie: c.cookie }, SID, path);
       assert.equal(asPerson.s.ask.question, 'Q-TEXT?');
@@ -556,6 +557,9 @@ test('a blocked report keeps its session needing you until read, or until a new 
     for (const h of [{ Cookie: c.cookie }, HOST]) assert.equal((await get(c, '/api/waiting', h)).body.blocking, 1);
     const hostView = await get(c, '/api/waiting', HOST);
     assert.ok(!hostView.raw.includes('B-TITLE') && !hostView.raw.includes('"report"'));
+    // 4.1: a host is told why in one word (for agent-shell's spoken sentence), a person is not sent the field.
+    assert.equal(hostView.body.sessions[0].bridge_need, 'blocked');
+    assert.ok(!(await get(c, '/api/sessions')).raw.includes('bridge_need'));
     await act(c, `/api/reports/${r1.body.id}/read`, 'read');
     assert.equal((await get(c, '/api/waiting', HOST)).body.blocking, 0);
     await postReport(k, reportBody({ session_id: SID }, { kind: 'blocked' }));

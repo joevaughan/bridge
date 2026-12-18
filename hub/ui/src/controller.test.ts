@@ -107,6 +107,11 @@ describe('chat state in words', () => {
     expect(w('weird_code')).toBe('Not delivered: the hub answered "weird_code".');
     expect(w('')).toBe('Not delivered: the hub did not say why.');
     expect(failureWords('unreachable')).toBe('the hub could not be reached.');
+    // the agent-shell Chat session's own refusals (fyre, 4.1)
+    expect(failureWords('input_not_empty', 'fyre')).toBe("something is typed in the agent's Chat box on fyre. Send or clear it there, then send again.");
+    expect(failureWords('dialog_open')).toBe("a dialog is open in the agent's Chat session. Answer it there first.");
+    expect(failureWords('state_changed')).toBe("the agent's Chat screen was not as expected, so nothing was sent. Try again.");
+    expect(failureWords('refused_prefix')).toBe('messages that start with ! or / are not sent from the Bridge.');
   });
   it('refusal codes from status and body', () => {
     expect(refusalCode(409, { error: 'busy' })).toBe('busy');

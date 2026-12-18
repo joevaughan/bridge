@@ -370,10 +370,15 @@ export class AgentTools {
 
   /** "Needing you": a pending question, or an unread blocked report not yet followed by a new prompt. */
   needsYou(sessionId: string, host: string): boolean {
+    return this.needKind(sessionId, host) !== null;
+  }
+
+  /** Why the session needs you, without any text: a pending question first, else an unread blocked report. */
+  needKind(sessionId: string, host: string): 'question' | 'blocked' | null {
     const k = skey(host.toLowerCase(), sessionId);
-    for (const l of this.pending.values()) if (l.row.session_id === sessionId && l.row.host === host.toLowerCase()) return true;
-    for (const v of this.blocked.values()) if (v === k) return true;
-    return false;
+    for (const l of this.pending.values()) if (l.row.session_id === sessionId && l.row.host === host.toLowerCase()) return 'question';
+    for (const v of this.blocked.values()) if (v === k) return 'blocked';
+    return null;
   }
 
   /** For a signed-in person only. A question or report shows only on a session of the host that made it. */
