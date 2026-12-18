@@ -179,15 +179,25 @@ function footerItems(l: string): string[] | null {
 
 const OPTION = /^(❯\s*)?(\d{1,2})\.\s+\S/;
 const POINTED = /^❯\s*/;
+/**
+ * The pointer of the INPUT BOX's first line. Claude Code draws it as ">" where it takes the terminal
+ * not to have the glyph: agent-shell's own Chat pty on Windows shows ">" then a no-break space, with
+ * no "❯" anywhere on the screen (read from the live screen on fyre, 18 December 2026, Claude Code
+ * 2.1.352). Only the box, found between its two rules, is read this way; the pointer of a dialog's
+ * options stays "❯" alone, so a dialog drawn with ">" reads as unknown and nothing acts on it.
+ */
+const BOX_POINTED = /^[❯>]\s*/;
 
-/** The typed (non-dimmed) text of the input box's lines, the ❯ removed. */
+/** The typed (non-dimmed) text of the input box's lines, the pointer (❯ or >) removed. */
 function boxText(boxRaw: string[]): string {
   let typed = "";
   boxRaw.forEach((raw, idx) => {
     let cells = parseSgrLine(raw);
     if (idx === 0) {
-      const k = cells.findIndex((c) => c.ch === "❯");
-      cells = cells.slice(k + 1);
+      // The pointer is the first thing on the line that is not a space or a box side.
+      const k = cells.findIndex((c) => c.ch === "❯" || c.ch === ">");
+      const before = k < 0 ? "x" : cells.slice(0, k).map((c) => c.ch).join("").replace(/[\s│┃|]/g, "");
+      if (before === "") cells = cells.slice(k + 1);
     }
     const t = cells
       .map((c) => (c.dim ? " " : c.ch))
@@ -260,7 +270,7 @@ export function classifyPane(capture: string): Classification {
       }
     }
   }
-  const box = r1 >= 0 && r2 - r1 >= 2 && POINTED.test(L[r1 + 1]);
+  const box = r1 >= 0 && r2 - r1 >= 2 && BOX_POINTED.test(L[r1 + 1]);
 
   // ---- the live region: after the last turn-done line.
   let liveStart = Math.max(0, n - 40);
@@ -273,7 +283,7 @@ export function classifyPane(capture: string): Classification {
   // A second rule + "❯" pair above the box in the live area: two input boxes.
   // A status script that prints a rule and a ❯ line could draw a fake box
   // under the real one and so hide what is typed in the real one.
-  if (box) for (let i = liveStart; i < r1 - 1; i++) if (TOP_RULE.test(L[i]) && POINTED.test(L[i + 1])) return UNKNOWN("two input boxes");
+  if (box) for (let i = liveStart; i < r1 - 1; i++) if (TOP_RULE.test(L[i]) && BOX_POINTED.test(L[i + 1])) return UNKNOWN("two input boxes");
 
   const region: { i: number; l: string }[] = [];
   for (let i = liveStart; i < n; i++) if (!(box && i > r1 && i < r2) && !(box && i > r2)) region.push({ i, l: L[i] });
@@ -415,7 +425,7 @@ export function classifyPane(capture: string): Classification {
             m1 = i;
             break;
           }
-        if (m1 < 0 || m2 - m1 < 2 || !POINTED.test(L[m1 + 1])) break;
+        if (m1 < 0 || m2 - m1 < 2 || !BOX_POINTED.test(L[m1 + 1])) break;
         const typed = boxText(rawLines.slice(m1 + 1, m2));
         return { ...UNKNOWN("slash-command list below the input box"), slashMenu: true, ...(typed ? { inputText: typed } : {}) };
       }

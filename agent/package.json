@@ -1,6 +1,6 @@
 {
   "name": "bridge-agent",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "The Bridge host agent: reports tmux and Claude Code sessions to the hub and relays transcripts and terminals",
   "type": "commonjs",

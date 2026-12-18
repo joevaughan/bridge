@@ -243,3 +243,42 @@ test("input box: a session's name written into the right end of the TOP rule is 
   const two = [named, "❯\u00a0fake", plain, named, "❯\u00a0", plain, ...status].join("\n");
   assert.equal(classifyPane(two).state, "unknown");
 });
+
+test("input box: the pointer drawn as \">\" (agent-shell's Chat pty on fyre, read from the live screen 18 December 2026)", () => {
+  // The bottom of that screen, byte for byte apart from the wrapping: 193 columns, the session's name in
+  // the top rule, ">" and a no-break space as the pointer, and no "❯" anywhere.
+  const G = "\x1b[38;2;136;136;136m";
+  const R = "\x1b[0m";
+  const top = G + "─".repeat(167) + " bridge-agent-shell-fyre ─" + R;
+  const bottom = G + "─".repeat(193) + R;
+  const status = [
+    "  \x1b[36;1mmy-agent\x1b[38;2;168;168;168;22;2m  \x1b[35;22m? main\x1b[38;2;168;168;168;2m  Sonnet 5  \x1b[33;22m77%\x1b[38;2;168;168;168;2m  5h 15%  7d 45%  $39.22" + R,
+    "  \x1b[38;2;255;193;7m⏵⏵ auto mode on \x1b[38;2;168;168;168m(shift+tab to cycle) · ← 1 agent" + R,
+  ];
+  const hist = [
+    "\x1b[38;2;168;168;168;48;2;50;50;50m>\u00a0\x1b[38;2;255;255;255mhowdy" + R,
+    "",
+    "● Still here, still waiting on you — what's up?",
+    "",
+    "\x1b[38;2;168;168;168m✻" + R + " \x1b[38;2;168;168;168mCogitated for 3s · done 21:06" + R,
+    "",
+  ];
+  const scr = (input: string, h = hist) => [...h, top, input, bottom, ...status].join("\n");
+  const empty = classifyPane(scr(">\u00a0"));
+  assert.deepEqual([empty.state, empty.mode, empty.inputEmpty], ["idle", "auto", true], empty.detail);
+  const typed = classifyPane(scr(">\u00a0[From Joe, on the Bridge] hi hi"));
+  assert.deepEqual([typed.state, typed.inputEmpty, typed.inputText], ["idle", false, "[From Joe, on the Bridge] hi hi"]);
+  // A ">" the user typed is part of the text, not a second pointer.
+  assert.equal(classifyPane(scr(">\u00a0> quoted")).inputText, "> quoted");
+  // Two lines of typed text.
+  assert.equal(classifyPane(scr(">\u00a0first\n  second")).inputText, "first\nsecond");
+  // While a turn runs: working, box still read.
+  const working = [...hist.slice(0, 2), "● Thinking it over", "", "✶ Cogitating… (3s · esc to interrupt)", "", top, ">\u00a0", bottom, status[0], "  \x1b[38;2;255;193;7m⏵⏵ auto mode on \x1b[38;2;168;168;168m(shift+tab to cycle) · esc to interrupt" + R].join("\n");
+  assert.equal(classifyPane(working).state, "working", classifyPane(working).detail);
+  // A dialog whose options are pointed with ">" is not read as a known dialog with a pointer: never idle.
+  const dialog = [...hist, " Do you want to proceed?", " > 1. Yes", "   2. No", "", " Esc to cancel"].join("\n");
+  assert.notEqual(classifyPane(dialog).state, "idle");
+  // The "❯" box reads exactly as before.
+  const heavy = classifyPane([...hist, top, "❯\u00a0", bottom, ...status].join("\n"));
+  assert.deepEqual([heavy.state, heavy.inputEmpty], ["idle", true]);
+});
