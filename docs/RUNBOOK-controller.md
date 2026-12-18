@@ -66,18 +66,33 @@ speaking up) is separate work by the fyre session
    on `main`:
 
    ```powershell
-   .\install.ps1 controller install -Dir C:\Users\joev.8TY20\my-agent --host fyre --url https://bridge.8ty20.net --token-file $HOME\.bridge-controller-token
+   .\install.ps1 controller install -Dir C:\Users\joev.8TY20\my-agent -Allow all --host fyre --url https://bridge.8ty20.net --token-file $HOME\.bridge-controller-token
    .\install.ps1 controller status
    ```
 
-   `status` should say the token file is readable, the hub answers, and the
-   tools are registered for `C:\Users\joev.8TY20\my-agent` and for no other
-   folder.
+   `-Allow` says which of the tools the agent may use without Claude Code
+   asking first (by voice the question is asked aloud, and it shows on the
+   Bridge as a permission card):
 
-3. **Restart the agent's Chat session** in agent-shell (so Claude Code
-   loads the new tools). The first time it uses a Bridge tool, Claude Code
-   asks whether to allow it: answer "don't ask again" for the tools you are
-   happy for it to use freely.
+   | `-Allow` | Runs without asking | Asks each time |
+   | --- | --- | --- |
+   | `all` | everything: reading, starting sessions, prompting, interrupting, answering | nothing |
+   | `reads` (the default) | reading the Bridge | starting, prompting, interrupting, answering |
+   | `none` | nothing | everything |
+
+   `all` is what was decided for 4.1 (18 December 2026). It is written to
+   `C:\Users\joev.8TY20\my-agent\.claude\settings.local.json` and affects
+   no other folder. Run the install line again with another value to
+   change it.
+
+   `status` should say the token file is readable, the hub answers, the
+   tools are registered for `C:\Users\joev.8TY20\my-agent` and for no other
+   folder, and which tools run without asking.
+
+3. **Restart the agent's Chat session** in agent-shell: type `/exit` in
+   the Chat tab, then press Enter in the ended tab to start it again (so
+   Claude Code loads the new tools and settings). Restart the Voice piece
+   too if it is running.
 
 4. **Check.** In the Chat tab, ask: "What needs me on the Bridge?" It
    should answer from `bridge_status`. On the Bridge, the Controller chip

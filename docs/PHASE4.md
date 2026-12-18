@@ -313,28 +313,37 @@ watch and keys terminal for the Bridge but cannot be prompted or
 interrupted through the host agent (that is psmux only); nothing can make
 the agent speak unasked.
 
-To measure on fyre first (short spike, results in a PR):
+Measured on fyre on 18 December 2026 (`docs/SPIKE-4.1-fyre.md`):
 
-1. Does the Chat session see an MCP server registered for the agent's
-   folder only (`claude mcp add-json --scope local`, run in the agent
-   root), and do other sessions on fyre not see it?
-2. Does backtalk's SDK client see it too? If not, what is the smallest
-   change in `backtalk-local` that gives it the same server?
-3. Do hook events (`UserPromptSubmit`, `Stop` with
-   `last_assistant_message`) reach the hub from the Chat session for a
-   prompt typed into its pty by a program?
-4. Can agent-shell make backtalk say one given sentence without a model
-   turn? If not, what is the smallest way.
+1. A local-scope registration made in the agent root is seen by the Chat
+   session, by voice with no change to backtalk, and by sessions in other
+   folders of the agent's own git repository. No session outside that
+   repository sees it, a nested repository such as `backtalk` included.
+2. Voice asks aloud before any tool that is not on Claude Code's allow
+   list (in its `ask` mode), and that request also shows on the Bridge.
+   The installer's `--allow` (section 10) therefore decides what the
+   controller does unasked by voice: `reads` for the three reading tools,
+   `all` for all seven.
+3. Hook events for a prompt typed into the Chat pty by a program, and for
+   voice turns, reach the hub under the one session id, with the prompt and
+   the last reply. A prompt written with its Enter in one write is taken as
+   a paste when long and is not submitted. A prompt written while a turn
+   runs is queued by Claude Code and runs as its own turn.
+4. Nothing can make backtalk say a given sentence without a model turn.
+   The smallest way is a request file on its signal bus, with the check
+   for a free moment inside backtalk.
 
-To build:
+To build (the brief is `docs/HANDOFF-4.1-fyre.md`):
 
-- **The tools, for the agent only.** Register `bridge-control` so that the
-  Chat session and voice have it and no other session on fyre does.
+- **The tools, for the agent only.** Nothing to build: the installer's
+  registration does it.
 - **Chat from the Bridge.** The Chat session answers `session.prompt` and
   `session.interrupt` from the hub (it reports `steer` for that session),
-  typing the text into its pty as agent-shell already can. Profile switch
-  `bridge.allow.chat_steer`, off unless exactly `true`.
-- **Speaking up.** From the event stream agent-shell already reads, when
+  writing the text into its pty and the Enter as a separate write. Profile
+  switch `bridge.allow.chat_steer`, off unless exactly `true`.
+- **Speaking up.** agent-shell decides when and what; backtalk says it,
+  from a `.voice_say` request file, when the moment is free. From the event
+  stream agent-shell already reads, when
   something starts to need Joe: one spoken sentence, made from the kind,
   the project and the host only: "Tintean on pyra has a question for you."
   "Quills and Swoon on fyre has something to review." "A session on feng
@@ -527,10 +536,12 @@ controller install|status|uninstall`. Where section 5 was silent:
     folder (user scope would leak it to every session). `uninstall` leaves `bridge_mcp.py` and
     `bridge_decide.py` (the other tools may use them) and the token file. `install`, `status`,
     `uninstall` of the hooks are unchanged.
-11. **Not done, for the fyre session to decide:** no entry is added to `permissions.allow` for
-    `mcp__bridge-control`: the first use in the agent folder will ask once (answer "don't ask
-    again", or add it to the agent folder's `.claude/settings.local.json`). Voice through
-    backtalk's SDK client may not be able to answer that prompt (spike question 2).
+11. **Which tools run without asking** (added after the fyre spike): `controller install
+    --allow all|reads|none`, default `reads`. It writes one `permissions.allow` entry per tool
+    to the agent folder's `.claude/settings.local.json`, never to the user settings, removes
+    only the entries it added, and `controller status` lists which tools will ask. A tool that
+    is not allowed is asked about by Claude Code: aloud by voice, and as a permission card on
+    the Bridge. Joe's decision for 4.1 is `all`.
 12. **The asking side (`bridge_mcp.py`, the `ask` tool).** The hub's answer carries `answer.by`
     (`"controller"` or `"joe"`; absent means Joe). For the controller the result begins with the
     line `Answer from the Bridge's controller (Joe's agent), not typed by Joe:`, then a newline, then

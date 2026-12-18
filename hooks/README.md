@@ -439,7 +439,17 @@ folder), so no other session on the host sees it:
 .\install.ps1 controller uninstall
 ```
 
-(`./install.sh controller …` with `--dir` on Linux and macOS.) `controller status` checks the token
+(`./install.sh controller …` with `--dir` on Linux and macOS.)
+
+`--allow all|reads|none` (PowerShell `-Allow`, default `reads`) says which of the seven tools the
+agent may use without asking first. The entries (`mcp__bridge-control__<tool>`) go only into the
+agent folder's own `.claude/settings.local.json`, never the user settings, so no other project is
+affected; the installer records which entries it added (in `bridge/controller.json`) and removes
+only those, on a later `--allow` or on `controller uninstall`. With `reads`, voice answers status
+questions at once but asks aloud (and the Bridge shows a permission card) before it starts,
+prompts, interrupts or answers anything; with `all` it does those without asking, as Joe decided
+for 4.1, still within the hub's limits and pause switch. `controller status` lists which tools are
+allowed and which will ask. `controller status` checks the token
 file (never prints it), that the registration is there for the folder and absent from every other
 folder (user scope), and asks the hub `GET /control/status` (paused or not, how much needs Joe).
 It does not send a hello, which would move the controller's mark away from the running session.

@@ -3,9 +3,10 @@
 You are being asked to do the fyre side of Bridge increment 4.1: Joe's own
 agent in agent-shell gets the Bridge's controls. There are two steps: a
 short **spike** (measure four things, change nothing that ships), then the
-**build** in `agent-core`. Do the spike now. Start the build only when Joe
-says the hub and tool server for 4.1 are merged and deployed. This brief is
-self-contained. Read it all before changing anything.
+**build** in `agent-core` and `backtalk-local`. **The spike is done**
+(`docs\SPIKE-4.1-fyre.md`); step 1 is kept below for the record. **Do step
+2, the build, now.** This brief is self-contained. Read it all before
+changing anything.
 
 ## Where this stands
 
@@ -19,13 +20,13 @@ self-contained. Read it all before changing anything.
   panel on the Bridge. It speaks up when something needs him.
 - The contract is `docs\PHASE4.md` in the Bridge repository. Section 7 is
   your part. Sections 3 to 5 say what the hub and the tool server do; they
-  are being built off-host and are not yours.
+  are built, merged and running, and are not yours.
 
 ## Where things are on fyre
 
 | Thing | Path |
 | --- | --- |
-| The Bridge repository (`joevaughan/bridge`) | `E:\src\joev\bridge` (branch `phase4-1-hub` has this brief and the contract; the tool server will be on `phase4-1-tools`, then `main`) |
+| The Bridge repository (`joevaughan/bridge`) | `E:\src\joev\bridge`, branch `main` (this brief, the contract, the spike results and the tool server are all there) |
 | The contract | `E:\src\joev\bridge\docs\PHASE4.md` |
 | The agent root | `C:\Users\joev.8TY20\my-agent` (`joevaughan/agent-core`) |
 | agent-shell | `C:\Users\joev.8TY20\my-agent\agent-shell` (`main.js`, `control.js`, `bridge.js`, `bridge-embed.js`, `bridge-provider.js`, `sessions.js`) |
@@ -85,35 +86,72 @@ into `phase4-1-hub`. Say what you ran and what you saw, with versions
    existing channel), and how backtalk tells whether Joe or the agent is
    speaking at that moment.
 
-## Step 2: the build (after Joe says 4.1 is deployed)
+## Step 2: the build
 
-In `agent-core`, on a branch, as a pull request for review. Everything off
-unless switched on in the profile.
+4.1 is merged and deployed (18 December 2026): the hub has the controller
+on, the tools are registered for the agent root on fyre, and the Chat
+session is marked as the controller's on the Bridge. The spike's results
+(`docs\SPIKE-4.1-fyre.md`) settled the open points; this step is written
+from them.
 
-1. **Register the tools for the agent only.** The Bridge's installer does
-   the registration (`controller install`, see the contract, section 5 and
-   its as-built notes); agent-shell's part is whatever the spike showed is
-   needed so that both the Chat session and voice have `bridge-control` and
-   no other session on fyre does.
-2. **Chat from the Bridge.** Profile switch `bridge.allow.chat_steer`, on
-   only if exactly `true`. With it on, the Chat session reports `steer` to
-   the hub and answers `session.prompt` (type the text into the pty, then
-   Enter, as `pty_write` does; refuse with the library's `busy` code as the
-   psmux operations do if the spike shows a typed prompt is lost or mixed
-   up while a turn runs) and `session.interrupt` (Esc). It does not answer
-   `session.end` or `session.mode`: those stay refused for the Chat
-   session. Use the library's own operation interface (`withSessionOps` and
-   the provider) so the hub sees no difference from a psmux session.
-3. **Speaking up.** Contract section 7, third item, exactly: the sentences,
-   what they may contain (kind, project, host; never an agent's words), the
-   rules (not while anyone is speaking; one a minute, later ones folded
-   into a count; nothing for what he has already seen; a mute switch in the
-   tray, remembered; pausing the controller does not silence it). Build it
-   on `bridge.reduce`, which already knows when something starts to need
-   him. With voice off, today's notification and badge are all there is.
-4. Tests for what can be tested without Electron (the reducer's speak-up
-   decisions, the folding, the steer answers), in the style of the existing
-   `test\*.test.js`.
+Two pull requests for review: one in `agent-core` (items 1, 2 and the
+agent-shell half of 3), one in `backtalk-local` (the backtalk half of 3).
+Everything off unless switched on in the profile or `backtalk.json`.
+
+1. **The tools.** Nothing to build. The local-scope registration made by
+   the Bridge's installer is seen by the Chat session and by voice, and by
+   no session outside the agent's git repository. Do not also pass
+   `mcp_servers` in backtalk: that would start a second copy. Which of the
+   tools run without asking is set by the installer's `--allow` (it writes
+   the agent root's `.claude\settings.local.json`); it is Joe's choice and
+   not part of this build.
+2. **Chat from the Bridge** (`agent-core`). Profile switch
+   `bridge.allow.chat_steer`, on only if exactly `true`. With it on, the
+   Chat session reports `steer` to the hub and answers:
+   - `session.prompt`: write the text to the pty, then, after a short pause
+     as the psmux operations do, write Enter **as its own write**. The spike
+     showed that text and `\r` in one write are taken as a paste once the
+     text is long, and the prompt then sits in the input box unsent. A
+     prompt of 8,000 characters must go in whole and be submitted once.
+     Check the input box is empty before writing (something half typed by
+     Joe must not be sent with it): if it is not, refuse with the library's
+     `busy` code and write nothing.
+   - A prompt that arrives while a turn runs is written all the same:
+     Claude Code queues it and runs it as its own turn, and the hub is
+     built for that (it waits for the prompt to be taken up).
+   - `session.interrupt`: Esc, with the library's `too_soon` rule.
+   - `session.end` and `session.mode` stay refused for the Chat session.
+   Use the library's own operation interface (`withSessionOps` and the
+   provider) so the hub sees no difference from a psmux session.
+3. **Speaking up.**
+   - `backtalk-local`: a `.voice_say` request file on the signal bus, as
+     the spike describes: `{"ts","text"}` written by agent-shell; backtalk
+     says the text once with `Mouth.say` when the moment is free, decided
+     inside backtalk (not speaking, talk key not held, no open-mic capture
+     in progress, no spoken permission or confirm pending, no turn
+     running). A request older than two minutes when the moment comes is
+     dropped, not spoken late. No model turn, nothing added to the
+     conversation. Text is capped at 200 characters and spoken as given.
+     Off unless `"voice_say": true` in `backtalk.json`.
+   - `agent-core`: built on `bridge.reduce`, which already knows when
+     something starts to need Joe. The sentences and rules are the
+     contract's, section 7, third item, exactly: made from the kind, the
+     project and the host only, never an agent's words; one a minute, later
+     ones folded into a count; nothing for what he has already seen on the
+     Bridge; a mute switch in the tray, remembered; pausing the controller
+     does not silence it. agent-shell writes the request file and never
+     speaks itself. Profile switch `bridge.speak_up`, on only if exactly
+     `true`. With voice off, today's notification and badge are all there
+     is.
+4. **Tests** for what can be tested without Electron or a microphone: the
+   speak-up decisions and folding, the steer answers (including the two
+   writes and the refusal on a non-empty box), and backtalk's free-moment
+   decision and stale-request rule.
+
+Known and accepted, not to be fixed here: voice and Chat are two processes
+on one session id, so a voice turn that ends between a Bridge chat message
+being taken up and its reply could be shown as the reply; and backtalk's
+warm-up query shows on the Bridge as a turn each time voice starts.
 
 ## Rules
 

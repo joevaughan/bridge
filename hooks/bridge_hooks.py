@@ -8,7 +8,8 @@ Stdlib only; Python 3.9+; Linux, macOS and Windows.
                             [--decide-timeout SECONDS] [--tools on|off] [--claude P] [--config P]
     bridge_hooks.py uninstall [--settings P] [--config P] [--dry-run]
     bridge_hooks.py status [--settings P] [--config P] [--url URL]
-    bridge_hooks.py controller install --dir AGENT_FOLDER --host NAME --url HUB --token-file P [--claude P] [--dry-run]
+    bridge_hooks.py controller install --dir AGENT_FOLDER --host NAME --url HUB --token-file P [--allow all|reads|none]
+                                       [--claude P] [--dry-run]
     bridge_hooks.py controller status [--dir AGENT_FOLDER]
     bridge_hooks.py controller uninstall [--dir AGENT_FOLDER] [--dry-run]
 
@@ -1343,6 +1344,100 @@ def _claude_get(claude, cwd):
     return True, scope[0] if scope else "listed"
 
 
+ALLOW_LEVELS = ("all", "reads", "none")
+CONTROL_PREFIX = "mcp__%s" % CONTROL_SERVER
+
+
+def control_tools():
+    """(reads, acts): the tool names from bridge_control.py's own table, so the entries cannot drift."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bridge_control_for_install", str(CONTROL_SRC))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return tuple(mod.READ_TOOLS), tuple(mod.ACT_TOOLS)
+
+
+def control_allow_entries(level: str):
+    reads, acts = control_tools()
+    names = {"all": reads + acts, "reads": reads, "none": ()}[level]
+    return ["%s__%s" % (CONTROL_PREFIX, n) for n in names]
+
+
+def local_settings_path(folder: str) -> Path:
+    """The agent folder's own local settings: entries there affect no other project."""
+    return Path(folder) / ".claude" / "settings.local.json"
+
+
+def _allow_list(data: dict, path: Path):
+    perms = data.get("permissions")
+    if perms is not None and not isinstance(perms, dict):
+        raise Refused("'permissions' in %s is not an object. Nothing was changed." % path)
+    allow = (perms or {}).get("allow")
+    if allow is not None and not isinstance(allow, list):
+        raise Refused("'permissions.allow' in %s is not an array. Nothing was changed." % path)
+    return allow
+
+
+def apply_control_allow(folder: str, want, added_before, dry_run: bool, out):
+    """Make the entries this installer keeps in <folder>/.claude/settings.local.json exactly `want`.
+
+    Adds what is missing (and remembers it as ours); removes only entries it added earlier and no longer
+    wants. Entries it did not add, and every other key, are never touched. Returns the entries it now owns."""
+    path = local_settings_path(folder)
+    data, old_text = read_settings(path)  # Refused if not JSON or not an object
+    allow = _allow_list(data, path)
+    current = list(allow or [])
+    owned = []
+    for e in added_before:
+        if e in current and e not in want:
+            current.remove(e)
+        elif e in current:
+            owned.append(e)
+    for e in want:
+        if e not in current:
+            current.append(e)
+            owned.append(e)
+    if current != list(allow or []):
+        if current:
+            data.setdefault("permissions", {})["allow"] = current
+        else:
+            del data["permissions"]["allow"]
+            if not data["permissions"]:
+                del data["permissions"]
+        new_text = dump(data)
+        if old_text is None or new_text != old_text:
+            added = [e for e in current if e not in (allow or [])]
+            gone = [e for e in (allow or []) if e not in current]
+            if dry_run:
+                out.write("Would change %s: allow %s; remove %s\n" % (path, ", ".join(added) or "nothing",
+                                                                       ", ".join(gone) or "nothing"))
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(path, new_text)
+                out.write("  permissions in %s: %d added, %d removed\n" % (path, len(added), len(gone)))
+    return owned
+
+
+def control_allowed(folder: str, user_settings: Path):
+    """{tool name: True (allowed without asking) / False (will ask)}, and the broad entries seen."""
+    broad = []
+    entries = set()
+    for where, path in (("local", local_settings_path(folder)), ("user", user_settings)):
+        try:
+            data, _ = read_settings(path)
+            allow = _allow_list(data, path) or []
+        except Refused:
+            continue
+        for e in allow:
+            if not isinstance(e, str):
+                continue
+            entries.add(e)
+            if e in (CONTROL_PREFIX, CONTROL_PREFIX + "__*"):
+                broad.append("%s in %s settings" % (e, where))
+    reads, acts = control_tools()
+    return {n: bool(broad) or ("%s__%s" % (CONTROL_PREFIX, n)) in entries for n in reads + acts}, broad
+
+
 def _controller_state(path: Path) -> dict:
     try:
         data = json.loads(path.read_bytes().decode("utf-8"))
@@ -1393,8 +1488,13 @@ def controller_install(args, out) -> int:
     if not claude:
         raise UsageError("claude is not on PATH (pass --claude PATH); the controller's tools are registered "
                          "through Claude Code's own command")
+    local = local_settings_path(folder)
+    _allow_list(read_settings(local)[0], local)  # refuse a broken local settings file before changing anything
     python = choose_python(args.python)
     d = bridge_dir(resolve_settings_path(args.settings))
+    before = _controller_state(d / CONTROL_STATE)
+    added_before = [e for e in before.get("allow_added", []) if isinstance(e, str)] \
+        if before.get("dir") == folder else []
     server = d / CONTROL_NAME
     entry = controller_entry(args.host, url, token_file, python=python, server=server)
     for argv, _ in controller_commands(entry):
@@ -1403,7 +1503,6 @@ def controller_install(args, out) -> int:
             raise Refused(problem)
     for src in (CONTROL_SRC, MCP_SRC, DECIDER_SRC):  # the server imports the other two from beside itself
         _install_poster(d / src.name, args.dry_run, out, src)
-    state = json.dumps({"dir": folder, "host": args.host, "url": url, "token_file": token_file}, indent=2) + "\n"
     for argv, what in controller_commands(entry):
         if args.dry_run:
             out.write("Would run in %s (%s): %s\n" % (folder, what, show_cmd(claude, argv)))
@@ -1416,6 +1515,9 @@ def controller_install(args, out) -> int:
         if code != 0:
             out.write("`claude mcp add-json` failed (exit %d): %s\n" % (code, _first_line(text)))
             return EXIT_REFUSED
+    owned = apply_control_allow(folder, control_allow_entries(args.allow), added_before, args.dry_run, out)
+    state = json.dumps({"dir": folder, "host": args.host, "url": url, "token_file": token_file,
+                        "allow": args.allow, "allow_added": owned}, indent=2) + "\n"
     if args.dry_run:
         out.write("Would write %s\nDry run: nothing was changed.\n" % (d / CONTROL_STATE))
         return EXIT_OK
@@ -1444,6 +1546,16 @@ def controller_status(args, out) -> int:
         return EXIT_OK
     folder = os.path.abspath(os.path.expanduser(args.dir))
     out.write("  folder:  %s\n" % folder)
+    try:
+        allowed, broad = control_allowed(folder, resolve_settings_path(args.settings))
+        yes = [n for n, ok in allowed.items() if ok]
+        no = [n for n, ok in allowed.items() if not ok]
+        out.write("  allowed without asking: %s\n" % (", ".join(yes) or "none"))
+        out.write("  will ask first (aloud, by voice, and as a card on the Bridge): %s\n" % (", ".join(no) or "none"))
+        if broad:
+            out.write("  (everything is allowed by %s)\n" % "; ".join(broad))
+    except Exception as exc:  # noqa: BLE001
+        out.write("  permissions: could not be read (%s)\n" % type(exc).__name__)
     if args.token_file:
         ok, words = _read_token_file(args.token_file)
         out.write("  token:   file %s %s\n" % (args.token_file, words))
@@ -1498,6 +1610,13 @@ def controller_uninstall(args, out) -> int:
             code, text = run_claude(claude, argv, cwd=folder)
             out.write("Unregistered for %s.\n" % folder if code == 0 else
                       "Nothing registered for %s (%s).\n" % (folder, _first_line(text)))
+    state = _controller_state(d / CONTROL_STATE)
+    added = [e for e in state.get("allow_added", []) if isinstance(e, str)]
+    if added and isinstance(state.get("dir"), str) and os.path.isdir(state["dir"]):
+        try:
+            apply_control_allow(state["dir"], [], added, args.dry_run, out)
+        except Refused as exc:
+            out.write("  permissions not removed: %s\n" % exc)
     files = [p for p in (d / CONTROL_NAME, d / CONTROL_LOG_NAME, d / CONTROL_STATE) if p.is_file()]
     if args.dry_run:
         if files:
@@ -1556,6 +1675,9 @@ def build_parser():
             x.add_argument("--url", help="the hub's https:// address")
             x.add_argument("--token-file", help="file holding the controller token")
         if name == "install":
+            x.add_argument("--allow", choices=ALLOW_LEVELS, default="reads",
+                           help="tools the agent may use without asking first, written to <dir>/.claude/"
+                                "settings.local.json: all, reads (the three read-only tools; default) or none")
             x.add_argument("--python", help="Python 3 executable the server runs (default as for install)")
         if name != "status":
             x.add_argument("--dry-run", action="store_true", help="show what would be done, change nothing")

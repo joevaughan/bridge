@@ -51,8 +51,7 @@ FAKE_CLAUDE = textwrap.dedent('''\
 ''') % sys.executable
 
 
-@unittest.skipIf(os.name == "nt", "the fake claude is a POSIX script")
-class Controller(Base):
+class ControllerSetup(Base):
     def setUp(self):
         super().setUp()
         self.bin = self.dir / "bin"
@@ -89,6 +88,8 @@ class Controller(Base):
         f = self.bin / "registered.json"
         return json.loads(f.read_bytes()) if f.exists() else {}
 
+@unittest.skipIf(os.name == "nt", "the fake claude is a POSIX script")
+class Controller(ControllerSetup):
     def test_install_registers_for_the_folder_only(self):
         code, out = self.ctl("install")
         self.assertEqual(code, 0, out)
@@ -194,6 +195,95 @@ class Controller(Base):
         self.assertEqual(self.calls()[-1]["cwd"], str(self.agent))
 
 
+R = ["mcp__bridge-control__bridge_status", "mcp__bridge-control__bridge_session", "mcp__bridge-control__bridge_places"]
+A = R + ["mcp__bridge-control__start_session", "mcp__bridge-control__send_prompt",
+         "mcp__bridge-control__interrupt_session", "mcp__bridge-control__answer_question"]
+
+
+@unittest.skipIf(os.name == "nt", "the fake claude is a POSIX script")
+class Allow(ControllerSetup):
+    @property
+    def local(self):
+        return self.agent / ".claude" / "settings.local.json"
+
+    def allow(self):
+        return json.loads(self.local.read_bytes()).get("permissions", {}).get("allow")
+
+    def test_entries_come_from_the_server_and_cover_it(self):
+        import bridge_control as bc
+        self.assertEqual(bh.control_allow_entries("reads"), R)
+        self.assertEqual(bh.control_allow_entries("all"), A)
+        self.assertEqual(sorted(e.split("__")[-1] for e in A), sorted(bc.TOOL_NAMES))
+        self.assertEqual(bh.control_allow_entries("none"), [])
+
+    def test_default_reads_in_the_folder_only(self):
+        code, out = self.ctl("install")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.local.read_bytes()), {"permissions": {"allow": R}})
+        self.assertFalse(self.path.exists())  # the user settings file is never touched
+        self.assertIn("allowed without asking: bridge_status, bridge_session, bridge_places", out)
+        self.assertIn("will ask first (aloud, by voice, and as a card on the Bridge): start_session, send_prompt, "
+                      "interrupt_session, answer_question", out)
+        state = json.loads((self.bdir / "controller.json").read_bytes())
+        self.assertEqual((state["allow"], state["allow_added"]), ("reads", R))
+
+    def test_transitions_keep_foreign_entries_and_keys(self):
+        self.local.parent.mkdir()
+        self.local.write_bytes(b'{\r\n  "model": "opus",\r\n  "permissions": {"allow": ["Bash(ls)", '
+                               b'"mcp__bridge-control__bridge_status"], "deny": ["Bash(rm:*)"]}\r\n}\r\n')
+        self.ctl("install", "--allow", "all")
+        self.assertEqual(self.allow(), ["Bash(ls)"] + A)
+        self.ctl("install", "--allow", "reads")
+        self.assertEqual(self.allow(), ["Bash(ls)"] + R)
+        before = self.local.read_bytes()
+        self.ctl("install", "--allow", "reads")
+        self.assertEqual(self.local.read_bytes(), before)  # idempotent
+        self.ctl("install", "--allow", "none")
+        data = json.loads(self.local.read_bytes())
+        # bridge_status was there before the installer: it stays
+        self.assertEqual(data, {"model": "opus", "permissions": {"allow": ["Bash(ls)", R[0]], "deny": ["Bash(rm:*)"]}})
+        self.ctl("install", "--allow", "all")
+        self.ctl("uninstall", full=False)
+        self.assertEqual(json.loads(self.local.read_bytes())["permissions"]["allow"], ["Bash(ls)", R[0]])
+
+    def test_none_from_a_missing_file_and_back(self):
+        self.ctl("install", "--allow", "none")
+        self.assertFalse(self.local.exists())
+        self.ctl("install", "--allow", "reads")
+        self.ctl("install", "--allow", "none")
+        self.assertEqual(json.loads(self.local.read_bytes()), {})
+
+    def test_dry_run_changes_nothing(self):
+        code, out = self.ctl("install", "--allow", "all", "--dry-run")
+        self.assertIn("Would change %s: allow %s" % (self.local, ", ".join(A)), out)
+        self.assertFalse(self.local.exists())
+
+    def test_malformed_local_settings_refused_before_anything(self):
+        for content in (b"{not json", b"[]", b'{"permissions": []}', b'{"permissions": {"allow": "x"}}'):
+            self.local.parent.mkdir(exist_ok=True)
+            self.local.write_bytes(content)
+            code, out = self.ctl("install")
+            self.assertEqual(code, 2, content)
+            self.assertIn("Nothing was changed", out)
+            self.assertEqual(self.local.read_bytes(), content)
+            self.assertEqual(self.calls(), [])
+
+    def test_status_sees_a_broad_entry(self):
+        self.ctl("install", "--allow", "none")
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.write_bytes(b'{"permissions": {"allow": ["mcp__bridge-control"]}}\n')
+        code, out = self.ctl("status", full=False)
+        self.assertIn("will ask first (aloud, by voice, and as a card on the Bridge): none", out)
+        self.assertIn("everything is allowed by mcp__bridge-control in user settings", out)
+
+    def test_windows_style_folder_name(self):
+        self.agent = Path(os.path.realpath(str(self.dir))) / "Users" / "joev.8TY20" / "my agent"
+        self.agent.mkdir(parents=True)
+        code, out = self.ctl("install", "--allow", "all")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.allow(), A)
+
+
 class Shapes(unittest.TestCase):
     def test_windows_paths_in_the_entry_and_command_line(self):
         entry = bh.controller_entry("fyre", "https://bridge.8ty20.net", "C:\\Users\\joev.8TY20\\.bridge-controller-token",
@@ -205,8 +295,10 @@ class Shapes(unittest.TestCase):
         self.assertEqual(bh._cmd_shim_problem("C:\\npm\\claude.cmd", argv), "")
         self.assertTrue(bh._cmd_shim_problem("C:\\npm\\claude.cmd", argv[:-1] + [argv[-1].replace("joev", "jo&ev")]))
 
-    def test_install_ps1_maps_dir(self):
-        self.assertIn("'-Dir' = '--dir'", (HERE.parent / "install.ps1").read_bytes().decode())
+    def test_install_ps1_maps_dir_and_allow(self):
+        text = (HERE.parent / "install.ps1").read_bytes().decode()
+        self.assertIn("'-Dir' = '--dir'", text)
+        self.assertIn("'-Allow' = '--allow'", text)
 
 
 if __name__ == "__main__":
