@@ -50,6 +50,16 @@
 //   POST /__dev/prompt?sid=<id>               a new prompt: clears needs_you for a blocked report
 //   GET  /__dev/answers, GET /__dev/reads     what the browser sent
 //
+// Phase 3.1 (scenarios "rich" and "review", signed in): the editor on fyre (session rv-editor)
+// waits on v2 of a chapter (v1 answered "changes" with two comments and an edit); a review from
+// back-issues has no session. GET/PUT/POST/DELETE under /api/reviews as PHASE3.md 3.3; the
+// session field `review` (+ `reviews_pending`) and the SSE `review` event as 3.4.
+//   POST /__dev/review?verdict=ok|409|410|500   how the verdict endpoint answers
+//   POST /__dev/review?save=fail|ok             draft saves (PUT …/files/<n>) fail with 500
+//   POST /__dev/review?comment=fail|ok          new comments fail with 500
+//   POST /__dev/review?reset=1                  defaults, log cleared, worlds rebuilt
+//   GET  /__dev/reviews                         {log:[what the browser sent], reviews:[as stored]}
+//
 // Phase 2.3 (signed in): hosts carry `can` / `launch` (pyra launches and steers, feng steers,
 // fyre neither); sessions on pyra and feng carry `steer`. Launches: a folder under
 // /home/joe/src/new-* asks for trust, one with "broken" in it fails, others run.
@@ -70,6 +80,8 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
 import { decideScenario } from './decide-fixtures.mjs';
+import { session as makeSession } from './fixtures.mjs';
+import { pendingCount, resetReviewDev, reviewApi, reviewDev, reviewLog, reviewsFor, sessionReview } from './review-mock.mjs';
 import { capsFor, dirs, folders, launch, launches, launchLog, publicLaunch, resetSteer, STEER_HOSTS, steerDev, steerLog, steerOp, trust } from './steer-mock.mjs';
 import { askSessions, asksFor, liveReport, orphanAsksFor, reportsFor, requestsFor, undeliveredFor } from './ask-fixtures.mjs';
 import { agentFor, nextItem, page, snapshotFor, termFields, tickLine, transcriptFor } from './term-fixtures.mjs';
@@ -80,7 +92,7 @@ const DIST = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const PUBLIC = resolve(fileURLToPath(new URL('../../public/', import.meta.url)));
 const AUTH_MODES = new Set(['off', 'signedin', 'signedout', 'nohold']);
 export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror', 'decide']);
+const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror', 'decide', 'review']);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.json': 'application/json' };
 
 // ---- one world per scenario ---------------------------------------------------
@@ -116,7 +128,14 @@ function world(name) {
       if (sa) sa.permission_mode = 'acceptEdits';
     }
     const undelivered = rich ? undeliveredFor(now) : [];
-    worlds.set(name, { name, registry, sessions, requests, asks, reports, orphans, undelivered, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
+    // 3.1: the editor on fyre waits on v2 of a chapter; another review has no session ("rich" and "review").
+    let reviews = [];
+    if (rich || name === 'review') {
+      const ed = makeSession(registry, now, { id: 'rv-editor', pid: 'quills-and-swoon', host: 'fyre', label: 'quills-and-swoon/editor', cwd: 'E:\\src\\veoj\\quills-and-swoon', status: 'done', since: 14, prompt: 'Revise chapter 4 from the notes and submit it for review', detail: 'Submitted chapter 4 (v2) for review.' });
+      sessions.push(ed);
+      reviews = reviewsFor(now, ed.id);
+    }
+    worlds.set(name, { name, registry, sessions, requests, asks, reports, orphans, undelivered, reviews, hosts: hostsFor(name, now), timeline, clients: new Set(), step: 0, frozen: false });
   }
   return worlds.get(name);
 }
@@ -138,11 +157,11 @@ function withCaps(h, mode) {
 const sessionsOut = (w, mode) =>
   mode !== 'signedin'
     ? w.sessions
-    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
+    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), ...sessionReview(w.reviews, s.id), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
 /** The hub's text-free flag: a pending question, or an unread blocked report no new prompt has cleared. */
 function needsYou(w, s) {
   const r = latestReport(w, s.id);
-  return w.asks.has(s.id) || (!!r && r.kind === 'blocked' && r.unread && !r.cleared);
+  return w.asks.has(s.id) || (!!r && r.kind === 'blocked' && r.unread && !r.cleared) || !!sessionReview(w.reviews, s.id).review;
 }
 function publicAsk(a) {
   if (!a) return null;
@@ -177,7 +196,10 @@ function stateJson(w, mode = 'off') {
   const open = w.sessions.filter((s) => s.status !== 'ended');
   // Signed in (2.1, 2.2): a request, a question or an unread blocked report is waiting on you too.
   const waits = (s) => mode === 'signedin' && !s.stale && (w.requests.has(s.id) || needsYou(w, s));
-  const orphans = mode === 'signedin' ? w.orphans.filter((a) => !a.answered).length : 0;
+  // Questions and reviews with no session count too (a pending review is waiting on you, 3.4).
+  const known = new Set(w.sessions.map((x) => x.id));
+  const loneReviews = w.reviews.filter((r) => r.state === 'pending' && !r.dismissed && (!r.session_id || !known.has(r.session_id))).length;
+  const orphans = mode === 'signedin' ? w.orphans.filter((a) => !a.answered).length + loneReviews : 0;
   return JSON.stringify({
     blocking: open.filter((s) => blockingOf(s) || waits(s)).length + orphans,
     yourTurn: open.filter((s) => !s.stale && !waits(s) && (s.status === 'done' || s.status === 'interrupted')).length,
@@ -376,6 +398,22 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { ...decideDev });
   }
   if (p === '/__dev/decisions' && req.method === 'GET') return json(res, 200, { decisions: decisionLog });
+  if (p === '/__dev/review' && req.method === 'POST') {
+    const q = url.searchParams;
+    if (q.get('reset') === '1') {
+      resetReviewDev();
+      worlds.delete('rich');
+      worlds.delete('review');
+    }
+    if (q.has('verdict')) reviewDev.verdict = ['ok', '409', '410', '500'].includes(q.get('verdict')) ? q.get('verdict') : 'ok';
+    if (q.has('save')) reviewDev.save = q.get('save') === 'fail' ? 'fail' : 'ok';
+    if (q.has('comment')) reviewDev.comment = q.get('comment') === 'fail' ? 'fail' : 'ok';
+    return json(res, 200, { ...reviewDev });
+  }
+  if (p === '/__dev/reviews' && req.method === 'GET') {
+    const w = world(url.searchParams.get('scenario') || scenarioOf(req));
+    return json(res, 200, { log: reviewLog, reviews: w.reviews });
+  }
   if (p === '/__dev/steer' && req.method === 'POST') {
     const q = url.searchParams;
     if (q.get('reset') === '1') {
@@ -551,6 +589,18 @@ const server = createServer(async (req, res) => {
       const s = w.sessions.find((x) => x.id === decodeURIComponent(so[1]));
       const [st, out] = await steerOp(s, so[2], await readJson(req), req.headers['x-bridge-action'], () => sendState(w));
       return json(res, st, out);
+    }
+    // ---- 3.1 reviews ----
+    if (p === '/api/reviews' || p.startsWith('/api/reviews/')) {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      const body = req.method === 'GET' || req.method === 'DELETE' ? null : await readJson(req);
+      const emit = (ev) => {
+        const data = JSON.stringify(ev);
+        for (const c of w.clients) if (c.bridgeMode === 'signedin') c.write(`event: review\ndata: ${data}\n\n`);
+        sendState(w);
+      };
+      const out = reviewApi(w.reviews, req.method, p, url.searchParams, body, req.headers['x-bridge-action'], emit);
+      if (out) return json(res, out[0], out[1]);
     }
     const am = /^\/api\/asks\/([^/]+)\/answer$/.exec(p);
     if (am && req.method === 'POST') return answer(req, res, w, mode, decodeURIComponent(am[1]));

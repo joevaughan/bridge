@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { HostAgent, HostCaps, HostSeen, Registry, Session, StateEvent, TimelineItem } from './types';
 import { parseLaunch, type Launch } from './steer';
+import { parseReviewEvent, parseSessionReview, type ReviewEvent } from './review';
 import { mergeTimeline } from './model';
 import { fetchMe, unauthorized } from './auth';
 import { parseRequest } from './decide';
@@ -38,6 +39,9 @@ export interface HubState {
   /** The latest `report` event (2.2) and a counter that changes with each one. */
   liveReport: Report | null;
   liveSeq: number;
+  /** 3.1: the latest `review` event and a counter that changes with each one. */
+  liveReview: ReviewEvent | null;
+  reviewSeq: number;
   /** The id in the latest `report_gone` event (a report was dismissed, here or on another page) and its counter. */
   goneReport: string;
   goneSeq: number;
@@ -62,6 +66,8 @@ const INITIAL: HubState = {
   launchSeq: 0,
   liveReport: null,
   liveSeq: 0,
+  liveReview: null,
+  reviewSeq: 0,
   goneReport: '',
   goneSeq: 0,
   authNeeded: false,
@@ -103,6 +109,7 @@ function normalise(s: Session): Session {
     request: parseRequest(s.request),
     ask: parseAsk(s.ask),
     report: parseSessionReport(s.report),
+    review: parseSessionReview(s.review, (s as unknown as Record<string, unknown>).reviews_pending),
     needs_you: typeof s.needs_you === 'boolean' ? s.needs_you : undefined,
     steer: s.steer === true,
     transcript: s.transcript === true,
@@ -310,6 +317,16 @@ export function useHub(): HubState {
       });
       es.addEventListener('registry', () => void loadRegistry());
       // 2.3: a launch moves on (persons only).
+      // 3.1: a review arrives, is answered, or goes (persons only).
+      es.addEventListener('review', (ev) => {
+        let r: ReviewEvent | null = null;
+        try {
+          r = parseReviewEvent(JSON.parse((ev as MessageEvent<string>).data));
+        } catch {
+          r = null;
+        }
+        if (r) patch((s) => ({ liveReview: r, reviewSeq: s.reviewSeq + 1 }));
+      });
       es.addEventListener('launch', (ev) => {
         let l: Launch | null = null;
         try {

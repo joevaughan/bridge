@@ -13,6 +13,10 @@ import { enrichReport, KindIcon, ReportDrawer, ReportsPanel } from './Reports';
 import { useReports } from './useReports';
 import { useAsks } from './useAsks';
 import { useLaunches } from './useLaunches';
+import { useReviews } from './useReviews';
+import { FeedTabs, LoneReviewCard, ReviewsPanel } from './Reviews';
+import { ReviewDesk } from './ReviewDesk';
+import { hashFor, reviewFromHash } from './review';
 import { NewSession, TrustAsk } from './NewSession';
 import { AskPanel, UndeliveredLine } from './Ask';
 import { folderName, orphanAsks } from './reports';
@@ -87,7 +91,41 @@ export function App() {
       /* private mode: memory only */
     }
   };
-  const base = hub.counts ?? { ...L.counts, blocking: L.counts.blocking + orphans.length };
+  // 3.1: reviews. The desk is open when the address says `#review=<id>`.
+  const reviews = useReviews(!!acct.name, hub.reviewSeq, hub.connected);
+  const loneReviews = reviews.list.filter((r) => r.state === 'pending' && !(r.session_id && sessionIds.has(r.session_id)));
+  const [deskId, setDeskId] = useState<string | null>(() => reviewFromHash(location.hash));
+  const deskFrom = useRef<HTMLElement | null>(null);
+  const deskRef = useRef(deskId);
+  deskRef.current = deskId;
+  useEffect(() => {
+    const on = () => setDeskId(reviewFromHash(location.hash));
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
+  }, []);
+  const openReview = (id: string, from: HTMLElement | null) => {
+    if (from) deskFrom.current = from;
+    location.hash = hashFor(id);
+  };
+  const closeDesk = () => {
+    const id = deskRef.current;
+    history.replaceState(null, '', location.pathname + location.search);
+    setDeskId(null);
+    // Focus goes back to what opened the desk: the same button, else the review's card or row.
+    requestAnimationFrame(() => {
+      const from = deskFrom.current;
+      const sid = reviews.list.find((r) => r.id === id)?.session_id;
+      const target =
+        (from && from.isConnected ? from : null) ??
+        (from?.id ? document.getElementById(from.id) : null) ??
+        document.querySelector<HTMLElement>(`[data-open-review="${CSS.escape(id ?? '')}"]`) ??
+        (sid ? document.getElementById(cardDomId(sid)) : null);
+      target?.focus();
+      deskFrom.current = null;
+    });
+  };
+  const [feedTab, setFeedTab] = useState<'reports' | 'reviews'>('reports');
+  const base = hub.counts ?? { ...L.counts, blocking: L.counts.blocking + orphans.length + loneReviews.length };
   const counts = { ...base, blocking: base.blocking + trusts.length };
   const projects = hub.registry?.projects ?? [];
   const offline = hub.got && !hub.connected;
@@ -101,7 +139,7 @@ export function App() {
   // t / r open the focused card's terminal / transcript. None of them while a drawer is open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const act = cardAction(e, !!drawerRef.current);
+      const act = cardAction(e, !!drawerRef.current || !!deskRef.current);
       if (!act) return;
       const el = document.activeElement as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
@@ -178,7 +216,7 @@ export function App() {
   const anyOpen = hub.sessions.some((x) => x.terminal || x.transcript);
   const drawerSession = drawer ? (hub.sessions.find((x) => x.id === drawer.sid) ?? drawer.last) : null;
 
-  const common = { now, hoverId, onHover: setHoverId, onOpen: openDrawer, onReport: openReportById, undelivered: undeliveredBySession, onDismissUndelivered: dismissUndelivered, caps: hub.hostCaps };
+  const common = { now, hoverId, onHover: setHoverId, onOpen: openDrawer, onReport: openReportById, undelivered: undeliveredBySession, onDismissUndelivered: dismissUndelivered, caps: hub.hostCaps, onReview: openReview };
   /** 2.3: light a session's card and node up for a few seconds (a launch has just started it). */
   const showCard = (sid: string) => {
     pick(sid);
@@ -214,6 +252,22 @@ export function App() {
   const allClear = hub.got && counts.blocking === 0 && counts.yourTurn === 0;
 
   if (acct.failed) return <SignInFailed />;
+
+  // 3.1: the review desk takes the screen over (the map and the lanes are hidden).
+  if (deskId)
+    return (
+      <ReviewDesk
+        key={deskId}
+        id={deskId}
+        sessions={hub.sessions}
+        projects={hub.registry?.projects ?? []}
+        refresh={hub.reviewSeq}
+        onClose={closeDesk}
+        onOpen={(id) => {
+          location.hash = hashFor(id);
+        }}
+      />
+    );
 
   return (
     <div class={'app' + (offline ? ' is-offline' : '') + (drawer ? ' has-drawer' : '') + (showReports ? ' has-reports' : '')}>
@@ -340,7 +394,18 @@ export function App() {
             )}
           </div>
           <Ribbon items={hub.timeline} reports={reportItems} now={now} />
-          {showReports && <ReportsPanel st={reports} items={reportItems} now={now} onOpen={openReport} />}
+          {showReports &&
+            (reviews.enabled && feedTab === 'reviews' ? (
+              <ReviewsPanel st={reviews} items={reviews.list} now={now} onOpen={openReview} tabs={<FeedTabs tab={feedTab} setTab={setFeedTab} pending={reviews.list.filter((r) => r.state === 'pending').length} />} />
+            ) : (
+              <ReportsPanel
+                st={reports}
+                items={reportItems}
+                now={now}
+                onOpen={openReport}
+                tabs={reviews.enabled ? <FeedTabs tab={feedTab} setTab={setFeedTab} pending={reviews.list.filter((r) => r.state === 'pending').length} /> : undefined}
+              />
+            ))}
         </section>
 
         <aside class="side" aria-label="Sessions">
@@ -370,6 +435,14 @@ export function App() {
                     </p>
                     <TrustAsk launch={l} launches={launches} />
                   </article>
+                ))}
+              </div>
+            )}
+            {loneReviews.length > 0 && (
+              <div class="orphans">
+                <h3 class="orphans-head">Reviews without a session</h3>
+                {loneReviews.map((r) => (
+                  <LoneReviewCard key={r.id} r={r} onOpen={openReview} />
                 ))}
               </div>
             )}
@@ -407,7 +480,7 @@ export function App() {
             )}
             {!hub.got ? (
               <p class="connecting">Waiting for the first update…</p>
-            ) : L.needs.length === 0 && orphans.length === 0 && loneUndelivered.length === 0 && trusts.length === 0 ? (
+            ) : L.needs.length === 0 && orphans.length === 0 && loneUndelivered.length === 0 && trusts.length === 0 && loneReviews.length === 0 ? (
               <p class={'quietnote' + (allClear ? ' clear' : '')}>
                 {allClear ? 'All clear. Nothing is waiting on you.' : 'Nothing is blocked on you.'}
               </p>

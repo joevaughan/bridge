@@ -6,6 +6,7 @@
 // quiet grey. The list stays newest first and never re-sorts by unread, so rows do not jump
 // while Joe reads; unread rows are marked strongly instead.
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
 import type { Session } from './types';
 import { projectColour } from './colour';
 import { clock } from './model';
@@ -74,7 +75,7 @@ export function ReportLine({ r, onOpen }: { r: SessionReport; onOpen: (id: strin
 
 type Filter = ReportKind | 'all';
 
-export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; items: Report[]; now: number; onOpen: (r: Report, from: HTMLElement) => void }) {
+export function ReportsPanel({ st, items, now, onOpen, tabs }: { st: ReportsState; items: Report[]; now: number; onOpen: (r: Report, from: HTMLElement) => void; tabs?: ComponentChildren }) {
   const [filter, setFilter] = useState<Filter>('all');
   // "Unread only" works together with the kind chips. A report read while it is on keeps its row
   // (the dot goes out) until the filter is switched off, so nothing moves under the pointer.
@@ -117,7 +118,7 @@ export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; ite
   return (
     <section class="reports" aria-labelledby="h-reports">
       <div class="rp-head">
-        <h2 id="h-reports">Reports</h2>
+        {tabs ?? <h2 id="h-reports">Reports</h2>}
         {(counts.all.unread > 0 || unreadOnly) && (
           <button
             type="button"
@@ -215,7 +216,7 @@ export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; ite
  * of the pointer deletes nothing: the first arms it ("Dismiss?"), the second does it. It disarms
  * after 4 seconds, or when the pointer or the focus leaves it.
  */
-export function DismissReport({ id, title, onDismiss, wide = false }: { id: string; title: string; onDismiss: () => void; wide?: boolean }) {
+export function DismissReport({ id, title, onDismiss, wide = false, what = 'report' }: { id: string; title: string; onDismiss: () => void; wide?: boolean; what?: string }) {
   const [armed, setArmed] = useState(false);
   useEffect(() => {
     if (!armed) return;
@@ -227,8 +228,8 @@ export function DismissReport({ id, title, onDismiss, wide = false }: { id: stri
       type="button"
       class={'rp-dismiss' + (wide ? ' wide' : '') + (armed ? ' armed' : '')}
       data-dismiss={id}
-      aria-label={armed ? `Dismiss for good: ${title}. Press again to confirm` : `Dismiss report: ${title}`}
-      title={armed ? 'Click again to delete this report for good' : 'Dismiss this report (deletes it)'}
+      aria-label={armed ? `Dismiss for good: ${title}. Press again to confirm` : `Dismiss ${what}: ${title}`}
+      title={armed ? `Click again to dismiss this ${what} for good` : what === 'report' ? 'Dismiss this report (deletes it)' : `Dismiss this ${what} (nobody will answer it)`}
       onClick={() => {
         if (!armed) return setArmed(true);
         setArmed(false);

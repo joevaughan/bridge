@@ -10,6 +10,7 @@ import { AskPanel, asksInFlight, UndeliveredLine } from './Ask';
 import type { Undelivered } from './reports';
 import type { HostCaps } from './types';
 import { CardMenu, PromptBox, SteerControls } from './Steer';
+import { ReviewBlock, type OpenReview } from './Reviews';
 import { ReportLine } from './Reports';
 import { waitsOnYou } from './reports';
 
@@ -87,6 +88,8 @@ interface Common {
   onDismissUndelivered: (id: string) => void;
   /** 2.3: what each host lets the Bridge do (null: an older hub). */
   caps: Record<string, HostCaps> | null;
+  /** 3.1: open a review on the desk. */
+  onReview: OpenReview;
 }
 
 /** 2.3: the steering foot: mode chip and Interrupt, then the menu with End… and Dismiss. */
@@ -167,9 +170,11 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
       : `Permission: ${req.tool}`
     : ask
       ? 'Asked you a question'
-      : blockedReport
-        ? 'Reported blocked'
-        : headline(s);
+      : s.review
+        ? 'For review'
+        : blockedReport
+          ? 'Reported blocked'
+          : headline(s);
   const sub = [s.title && s.title !== s.detail ? s.title : '', s.subagents > 0 ? `${s.subagents} subagent${s.subagents > 1 ? 's' : ''} running` : '']
     .filter(Boolean)
     .join(' · ');
@@ -182,8 +187,15 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
         (ask && !asked.gone ? ', question you can answer here' : '')
       }
       {...linkProps(s, c)}
+      onKeyDown={(e: KeyboardEvent) => {
+        // 3.1: Enter on the card opens its review.
+        if (s.review && e.key === 'Enter' && e.target === e.currentTarget) {
+          e.preventDefault();
+          c.onReview(s.review.id, e.currentTarget as HTMLElement);
+        }
+      }}
     >
-      <Meta s={s} pill={'blocking · ' + elapsedSince(s.status_since, c.now)} pillClass="amber" />
+      <Meta s={s} pill={(s.review && !req && !ask ? 'review · ' : 'blocking · ') + elapsedSince(s.review && !req && !ask ? s.review.since || s.status_since : s.status_since, c.now)} pillClass="amber" />
       <h3 class="headline">{head}</h3>
       {s.report && <ReportLine r={s.report} onOpen={(id, el) => c.onReport(id, s, el)} />}
       {req ? (
@@ -192,7 +204,13 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
           <Decide key={req.id} req={req} host={s.host} gone={shown.gone} />
         </>
       ) : (
-        !ask && !blockedReport && s.detail && s.detail !== headline(s) && <p class={'detail' + (permission ? ' code' : '')}>{s.detail}</p>
+        !ask && !blockedReport && !s.review && s.detail && s.detail !== headline(s) && <p class={'detail' + (permission ? ' code' : '')}>{s.detail}</p>
+      )}
+      {s.review && (
+        <>
+          {(req || ask) && <p class="ask-also">Also waiting: a review</p>}
+          <ReviewBlock r={s.review} onOpen={c.onReview} />
+        </>
       )}
       {ask && <AskPanel key={ask.id} ask={ask} host={s.host} gone={asked.gone} withRequest={!!req} />}
       <Undelivereds s={s} c={c} />
@@ -216,7 +234,7 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
           <OpenButton kind="terminal" s={s} onOpen={c.onOpen} />
         ) : cmd ? (
           <CopyHint cmd={cmd} />
-        ) : ask && !req ? (
+        ) : (ask || s.review) && !req ? (
           // A question asked through the Bridge can only be answered here, not at the terminal.
           <span class="foot-note">{`Session on ${s.host}`}</span>
         ) : (
