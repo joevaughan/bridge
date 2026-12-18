@@ -619,7 +619,13 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
 /* The panel under the map. */
 .reports { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; padding-top: 6px; }
 .rp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }
-.rp-unread { font: 600 11.5px var(--font-mono); color: #BFDBFE; background: #13254A; border-radius: 9px; padding: 1px 8px; }
+/* The unread count is also the "unread only" switch. */
+.rp-unread {
+  font: 600 11.5px var(--font-mono); color: #BFDBFE; background: #13254A; border: 1px solid transparent; border-radius: 9px;
+  padding: 1px 8px; min-height: 22px; cursor: pointer;
+}
+.rp-unread:hover { border-color: #3A5FB0; }
+.rp-unread.on { color: #0B1430; background: #93C5FD; border-color: #93C5FD; }
 .rp-chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .rp-chip {
   display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 0 9px; border-radius: 999px; cursor: pointer;

@@ -12,7 +12,7 @@ import { clock } from './model';
 import { copyText } from './controls';
 import { Exact } from './RequestCard';
 import { CloseButton, DrawerShell } from './Drawer';
-import { ago, countByKind, KIND_LABEL, KINDS, reportWho, type Report, type ReportKind, type SessionReport } from './reports';
+import { ago, countByKind, keepUnread, KIND_LABEL, KINDS, reportWho, shownReports, type Report, type ReportKind, type SessionReport } from './reports';
 import type { ReportsState } from './useReports';
 
 export function KindIcon({ kind, size = 14 }: { kind: ReportKind; size?: number }) {
@@ -76,9 +76,20 @@ type Filter = ReportKind | 'all';
 
 export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; items: Report[]; now: number; onOpen: (r: Report, from: HTMLElement) => void }) {
   const [filter, setFilter] = useState<Filter>('all');
+  // "Unread only" works together with the kind chips. A report read while it is on keeps its row
+  // (the dot goes out) until the filter is switched off, so nothing moves under the pointer.
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const kept = useRef<Set<string>>(new Set());
   const list = useRef<HTMLOListElement>(null);
   const counts = countByKind(items);
-  const shown = filter === 'all' ? items : items.filter((r) => r.kind === filter);
+  const keep = unreadOnly ? keepUnread(kept.current, items) : null;
+  const shown = shownReports(items, filter === 'all' ? null : filter, keep);
+  // Each chip's number is the number of rows it would show.
+  const chipCount = (k: Filter) => (keep ? shownReports(items, k === 'all' ? null : k, keep).length : counts[k].n);
+  const toggleUnread = () => {
+    kept.current = new Set();
+    setUnreadOnly((v) => !v);
+  };
 
   // A live arrival at the top must not move what Joe is reading: keep the scroll anchored.
   const firstId = shown[0]?.id ?? '';
@@ -107,7 +118,18 @@ export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; ite
     <section class="reports" aria-labelledby="h-reports">
       <div class="rp-head">
         <h2 id="h-reports">Reports</h2>
-        {counts.all.unread > 0 && <span class="rp-unread">{counts.all.unread} unread</span>}
+        {(counts.all.unread > 0 || unreadOnly) && (
+          <button
+            type="button"
+            class={'rp-unread' + (unreadOnly ? ' on' : '')}
+            aria-pressed={unreadOnly}
+            data-filter="unread"
+            onClick={toggleUnread}
+            title={unreadOnly ? 'Showing unread reports only. Click to show read ones too' : 'Show unread reports only'}
+          >
+            {counts.all.unread} unread
+          </button>
+        )}
         <div class="rp-chips" role="group" aria-label="Show reports of one kind">
           {chips.map((k) => {
             const c = counts[k];
@@ -119,11 +141,11 @@ export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; ite
                 aria-pressed={filter === k}
                 data-filter={k}
                 onClick={() => setFilter(k)}
-                title={k === 'all' ? 'All loaded reports' : `${KIND_LABEL[k]}: ${c.n} loaded, ${c.unread} unread`}
+                title={k === 'all' ? `All loaded reports: ${c.n}, ${c.unread} unread` : `${KIND_LABEL[k]}: ${c.n} loaded, ${c.unread} unread`}
               >
                 {k !== 'all' && <KindIcon kind={k} size={12} />}
                 <span>{k === 'all' ? 'All' : KIND_LABEL[k]}</span>
-                <b>{c.n}</b>
+                <b>{chipCount(k)}</b>
               </button>
             );
           })}
@@ -171,7 +193,7 @@ export function ReportsPanel({ st, items, now, onOpen }: { st: ReportsState; ite
           <li class="rp-empty">
             {items.length === 0
               ? 'No reports yet. When agents finish work, need a review, get blocked or pass a milestone, it shows up here.'
-              : `No ${KIND_LABEL[filter as ReportKind].toLowerCase()} reports among those loaded.`}
+              : `No ${unreadOnly ? 'unread ' : ''}${filter === 'all' ? '' : KIND_LABEL[filter].toLowerCase() + ' '}reports among those loaded.`}
           </li>
         )}
         {st.more && (
