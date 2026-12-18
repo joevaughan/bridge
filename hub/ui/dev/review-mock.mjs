@@ -3,6 +3,7 @@
 // comments and an edit, v2 pending), and a pending single-file review from another project with
 // no session. Not part of the bundle.
 import { ORPHAN, V1, V1_EDITED, V2 } from './review-chapter.mjs';
+import { audioApi, audioFileOut } from './review-audio.mjs';
 
 const MIN = 60_000;
 const DEFAULT = { verdict: 'ok', save: 'ok', comment: 'ok' };
@@ -57,13 +58,15 @@ export function reviewsFor(now, sid) {
 const listItem = (r) => ({
   id: r.id, thread: r.thread, version: r.version, host: r.host, session_id: r.session_id, label: r.label, cwd: r.cwd, agent: r.agent, title: r.title, ask: r.ask,
   state: r.state, reason: r.reason, waiting: r.waiting, verdict: r.verdict, note: r.note,
-  files: r.files.map((f) => ({ position: f.position, path: f.path, label: f.label, bytes: f.bytes, edited: f.edited_text !== null })),
+  files: r.files.map((f) => (f.kind === 'audio'
+    ? { position: f.position, kind: 'audio', path: f.path, label: f.label, bytes: f.bytes, format: f.format, duration: f.duration, edited: f.edits.length > 0 }
+    : { position: f.position, kind: 'text', path: f.path, label: f.label, bytes: f.bytes, edited: f.edited_text !== null })),
   comments: r.comments.length, at: r.created_at, answered_at: r.answered_at,
 });
 
 const whole = (list, r) => ({
   ...listItem(r),
-  files: r.files.map((f) => ({ position: f.position, path: f.path, label: f.label, bytes: f.bytes, sha256: f.sha256, eol: f.eol, text: f.text, edited_text: f.edited_text, edited: f.edited_text !== null })),
+  files: r.files.map((f) => (f.kind === 'audio' ? audioFileOut(f) : { position: f.position, kind: 'text', path: f.path, label: f.label, bytes: f.bytes, sha256: f.sha256, eol: f.eol, text: f.text, edited_text: f.edited_text, edited: f.edited_text !== null })),
   comments: r.comments.map(({ by, updated_at, ...c }) => c),
   versions: list.filter((x) => x.thread === r.thread).sort((a, b) => a.version - b.version).map((x) => ({ id: x.id, version: x.version, state: x.state, verdict: x.verdict, at: x.created_at })),
 });
@@ -73,7 +76,7 @@ export function sessionReview(list, sid) {
   const p = list.filter((r) => r.session_id === sid && r.state === 'pending' && !r.dismissed).sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
   if (!p.length) return {};
   const r = p[0];
-  return { review: { id: r.id, title: r.title, version: r.version, files: r.files.length, agent: r.agent, since: r.created_at, waiting: r.waiting }, reviews_pending: p.length };
+  return { review: { id: r.id, title: r.title, version: r.version, files: r.files.length, audio: r.files.filter((f) => f.kind === 'audio').length, agent: r.agent, since: r.created_at, waiting: r.waiting }, reviews_pending: p.length };
 }
 
 export function pendingCount(list) {
@@ -105,6 +108,9 @@ export function reviewApi(list, method, p, q, body, action, emit) {
   if (!r) return log(404), [404, { error: 'not_found' }];
   if (rest === '' && method === 'GET') return [200, whole(list, r)];
   const need = (a) => action === a;
+  // 3.2: media, edits.
+  const au = audioApi(r, method, rest, body, need, log);
+  if (au) return au;
   const fm = /^\/files\/(\d+)$/.exec(rest);
   if (fm && method === 'PUT') {
     if (!need('review')) return log(403), [403, { error: 'missing X-Bridge-Action' }];
@@ -112,6 +118,7 @@ export function reviewApi(list, method, p, q, body, action, emit) {
     if (r.state !== 'pending') return log(409), [409, { error: 'not_pending' }];
     const f = r.files.find((x) => x.position === Number(fm[1]));
     if (!f) return log(404), [404, { error: 'not_found' }];
+    if (f.kind === 'audio') return log(400), [400, { error: 'not_text' }];
     const t = body && typeof body.edited_text === 'string' ? body.edited_text : null;
     if (t !== null && t.length > 1024 * 1024) return log(413), [413, { error: 'too_large' }];
     f.edited_text = t === null || t === f.text ? null : t;
@@ -122,7 +129,7 @@ export function reviewApi(list, method, p, q, body, action, emit) {
     if (!need('review')) return log(403), [403, { error: 'missing X-Bridge-Action' }];
     if (reviewDev.comment === 'fail') return log(500), [500, { error: 'internal' }];
     if (r.state !== 'pending') return log(409), [409, { error: 'not_pending' }];
-    const f = r.files.find((x) => x.path === body?.path);
+    const f = r.files.find((x) => x.path === body?.path && x.kind !== 'audio');
     const ok = f && Number.isInteger(body.start) && Number.isInteger(body.end) && body.start >= 0 && body.end > body.start && body.end <= f.text.length && typeof body.text === 'string' && body.text.trim() && body.text.length <= 2000;
     if (!ok) return log(400), [400, { error: 'bad_range' }];
     if (r.comments.length >= 200) return log(409), [409, { error: 'too_many' }];

@@ -25,7 +25,7 @@ describe('hub shapes', () => {
   it('list items', () => {
     const l = parseReviewList({ items: [item, { nope: 1 }, { id: 'x', state: 'weird', files: [{ path: '' }] }] });
     expect(l.map((r) => [r.id, r.thread, r.version, r.state, r.commentCount, r.files.length])).toEqual([['r2', 'r1', 2, 'pending', 2, 1], ['x', 'x', 1, 'pending', 0, 0]]);
-    expect(l[0].files[0]).toEqual({ position: 0, path: 'chapters/04.md', label: 'Chapter 4', bytes: 9000, edited: false });
+    expect(l[0].files[0]).toEqual({ position: 0, path: 'chapters/04.md', label: 'Chapter 4', bytes: 9000, edited: false, kind: 'text', format: '', duration: null });
     expect(parseReviewList(null)).toEqual([]);
     expect(parseReviewItem({ ...item, waiting: false, verdict: 'changes', state: 'answered' })).toMatchObject({ waiting: false, verdict: 'changes', state: 'answered' });
   });
@@ -45,7 +45,7 @@ describe('hub shapes', () => {
   it('comments, session reviews and events', () => {
     expect(parseComment({ comment: { id: 'c', path: 'p', start: 1, end: 3, text: 't' } })).toMatchObject({ id: 'c', start: 1, end: 3, line: 1 });
     expect(parseComment({ id: 'c', path: 'p', start: 1.5, end: 3 })).toBeNull();
-    expect(parseSessionReview({ id: 'r2', title: 'T', version: 2, files: 3, agent: null, since: 's', waiting: false }, 2)).toEqual({ id: 'r2', title: 'T', version: 2, files: 3, agent: null, since: 's', waiting: false, pending: 2 });
+    expect(parseSessionReview({ id: 'r2', title: 'T', version: 2, files: 3, agent: null, since: 's', waiting: false }, 2)).toEqual({ id: 'r2', title: 'T', version: 2, files: 3, audio: 0, agent: null, since: 's', waiting: false, pending: 2 });
     expect(parseSessionReview(null)).toBeNull();
     expect(parseReviewEvent({ id: 'r2', thread: 'r1', version: 2, session_id: null, host: 'fyre', title: 'T', state: 'gone' })).toMatchObject({ state: 'gone', session_id: null });
   });

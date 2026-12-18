@@ -6,6 +6,7 @@ import { Exact } from './RequestCard';
 import { DismissReport } from './Reports';
 import { ago } from './reports';
 import { stateWords, type ReviewItem, type SessionReview } from './review';
+import { holdsCount, holdsWords } from './audio';
 import type { ReviewsState } from './useReviews';
 
 export type OpenReview = (id: string, from: HTMLElement | null) => void;
@@ -20,7 +21,7 @@ function DeskIcon() {
 }
 
 /** The review on a card: "For review", the title, v2, the file count, and Open review. */
-export function ReviewBlock({ r, onOpen }: { r: SessionReview; onOpen: OpenReview }) {
+export function ReviewBlock({ r, onOpen, holds }: { r: SessionReview; onOpen: OpenReview; holds?: string }) {
   return (
     <div class="rvb" data-review={r.id}>
       <p class="rvb-title">
@@ -28,7 +29,7 @@ export function ReviewBlock({ r, onOpen }: { r: SessionReview; onOpen: OpenRevie
         {r.version > 1 && <span class="rvb-ver">v{r.version}</span>}
       </p>
       <p class="rvb-meta">
-        {r.files} file{r.files === 1 ? '' : 's'}
+        {holds ?? holdsCount(r.files, r.audio)}
         {r.pending > 1 ? ` · ${r.pending - 1} more review${r.pending > 2 ? 's' : ''} waiting` : ''}
         {r.agent?.type ? (
           <>
@@ -73,7 +74,7 @@ export function LoneReviewCard({ r, onOpen }: { r: ReviewItem; onOpen: OpenRevie
         <span class="pill amber">{'review · ' + ago(r.at, Date.now())}</span>
       </div>
       <h3 class="headline">For review</h3>
-      <ReviewBlock r={{ id: r.id, title: r.title, version: r.version, files: r.files.length, agent: r.agent, since: r.at, waiting: r.waiting, pending: 1 }} onOpen={onOpen} />
+      <ReviewBlock r={{ id: r.id, title: r.title, version: r.version, files: r.files.length, audio: r.files.filter((f) => f.kind === 'audio').length, agent: r.agent, since: r.at, waiting: r.waiting, pending: 1 }} onOpen={onOpen} holds={holdsWords(r.files)} />
     </article>
   );
 }
@@ -129,6 +130,7 @@ export function ReviewsPanel({ st, items, now, onOpen, tabs }: { st: ReviewsStat
                 <span class="rp-title">
                   <Exact text={r.title} />
                   <span class="rv-ver">v{r.version}</span>
+                  <span class="rv-holds">{holdsWords(r.files)}</span>
                 </span>
                 <time class="rp-time" dateTime={r.at} title={r.at ? new Date(r.at).toLocaleString() : ''}>
                   {ago(r.at, now)}

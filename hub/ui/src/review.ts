@@ -1,5 +1,6 @@
 // Phase 3.1: reviews (docs/PHASE3.md sections 3.3, 3.4 and 4). Pure: the hub's shapes, the
-// draft-saving state, the verdict countdown, and the words.
+// draft-saving state, the verdict countdown, and the words. 3.2 adds audio files (audio.ts).
+import { AUDIO_EXT, formatOfPath, parseEdits, parsePeaks, parseTimeline, type AudioEdit, type Cue, type Peaks } from './audio';
 
 export type ReviewState = 'pending' | 'answered' | 'gone';
 export type Verdict = 'approved' | 'changes' | 'rejected';
@@ -11,6 +12,11 @@ export interface ReviewFileMeta {
   label: string;
   bytes: number;
   edited: boolean;
+  /** 3.2: `audio` files carry no text. */
+  kind: 'text' | 'audio';
+  format: string;
+  /** Seconds, when known (audio only). */
+  duration: number | null;
 }
 
 export interface ReviewItem {
@@ -44,6 +50,11 @@ export interface ReviewFile extends ReviewFileMeta {
   text: string;
   eol: string;
   edited_text: string | null;
+  /** Audio only (section 10.2). */
+  peaks: Peaks | null;
+  timeline: Cue[] | null;
+  has_audio: boolean;
+  edits: AudioEdit[];
 }
 
 export interface ReviewComment {
@@ -77,6 +88,8 @@ export interface SessionReview {
   title: string;
   version: number;
   files: number;
+  /** 3.2: how many of the files are audio. */
+  audio: number;
   agent: { id: string; type: string } | null;
   since: string;
   waiting: boolean;
@@ -104,7 +117,11 @@ const agentOf = (v: unknown) => (isObj(v) && (typeof v.id === 'string' || typeof
 
 function fileMeta(v: unknown, k: number): ReviewFileMeta | null {
   if (!isObj(v) || typeof v.path !== 'string' || !v.path) return null;
-  return { position: Number.isInteger(v.position) ? (v.position as number) : k, path: v.path, label: str(v.label), bytes: num(v.bytes), edited: v.edited === true || typeof v.edited_text === 'string' };
+  // `kind` is sent by a 3.2 hub; without it, a file with no text and an audio `format` is audio too.
+  const audio = v.kind === 'audio' || (v.kind === undefined && typeof v.text !== 'string' && typeof v.format === 'string' && AUDIO_EXT.includes(v.format.toLowerCase()));
+  const format = typeof v.format === 'string' && v.format ? v.format.toLowerCase() : audio ? formatOfPath(v.path) : '';
+  const d = typeof v.duration === 'number' && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : null;
+  return { position: Number.isInteger(v.position) ? (v.position as number) : k, path: v.path, label: str(v.label), bytes: num(v.bytes), edited: v.edited === true || typeof v.edited_text === 'string', kind: audio ? 'audio' : 'text', format, duration: audio ? d : null };
 }
 
 /** One item of `GET /api/reviews` (no text). */
@@ -163,8 +180,19 @@ export function parseReview(json: unknown): Review | null {
   (Array.isArray(o.files) ? o.files : []).forEach((f, k) => {
     const m = fileMeta(f, k);
     if (!m || !isObj(f)) return;
-    const edited = typeof f.edited_text === 'string' ? f.edited_text : null;
-    files.push({ ...m, text: str(f.text), eol: str(f.eol) || 'lf', edited_text: edited, edited: edited !== null });
+    const edited = m.kind === 'text' && typeof f.edited_text === 'string' ? f.edited_text : null;
+    const audio = m.kind === 'audio';
+    files.push({
+      ...m,
+      text: audio ? '' : str(f.text),
+      eol: str(f.eol) || 'lf',
+      edited_text: edited,
+      edited: audio ? m.edited : edited !== null,
+      peaks: audio ? parsePeaks(f.peaks) : null,
+      timeline: audio ? parseTimeline(f.timeline) : null,
+      has_audio: audio && f.has_audio !== false,
+      edits: audio ? parseEdits(f.edits, m.position) : [],
+    });
   });
   const comments = (Array.isArray(o.comments) ? o.comments : []).map(parseComment).filter((x): x is ReviewComment => x !== null);
   const versions = (Array.isArray(o.versions) ? o.versions : [])
@@ -185,6 +213,7 @@ export function parseSessionReview(v: unknown, pending?: unknown): SessionReview
     title: str(v.title),
     version: Math.max(1, num(v.version, 1)),
     files: num(v.files, Array.isArray(v.files) ? v.files.length : 1),
+    audio: Math.max(0, num(v.audio)),
     agent: agentOf(v.agent),
     since: str(v.since),
     waiting: v.waiting !== false,

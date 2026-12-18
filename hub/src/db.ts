@@ -139,7 +139,8 @@ export interface ReviewRow {
   agent_type: string | null;
   title: string;
   ask: string;
-  state: 'pending' | 'answered' | 'gone';
+  /** 3.2: `uploading` until every needed audio file has arrived; never shown to a person. */
+  state: 'uploading' | 'pending' | 'answered' | 'gone';
   reason: string | null;
   waiting: number;
   verdict: 'approved' | 'changes' | 'rejected' | null;
@@ -150,6 +151,8 @@ export interface ReviewRow {
   delivered_at: string | null;
   dismissed_at: string | null;
   dismissed_by: string | null;
+  /** 3.2: when it was answered or went (audio is removed 30 days after). Null on 3.1 rows. */
+  closed_at: string | null;
 }
 
 export interface ReviewFileRow {
@@ -160,10 +163,42 @@ export interface ReviewFileRow {
   sha256: string;
   bytes: number;
   eol: 'lf' | 'crlf' | 'mixed';
+  /** Empty for an audio file. */
   text: string;
   edited_text: string | null;
   edited_at: string | null;
+  /** 3.2 (PHASE3.md 10.3). 3.1 rows are `text` with the rest null. */
+  kind: 'text' | 'audio';
+  format: string | null;
+  duration: number | null;
+  /** JSON of `{"v":1,"n":2000,"min","max"}`. */
+  peaks: string | null;
+  /** JSON array of cues, sorted by start. */
+  timeline: string | null;
+  /** Audio only: `needed` (not yet uploaded), `held` (stored), `pruned` (removed). */
+  content: 'needed' | 'held' | 'pruned' | null;
+  /** Audio only: `<review id>/<position>.<format>` under the store, made only from checked values. */
+  store_name: string | null;
 }
+
+/** 3.2 (PHASE3.md 10.2): an edit on an audio file. Line kinds carry the cue's index, id, start and end. */
+export interface ReviewEditRow {
+  id: string;
+  review: string;
+  position: number;
+  kind: string;
+  start_s: number;
+  end_s: number;
+  cue: number | null;
+  cue_id: string | null;
+  text: string | null;
+  created_at: string;
+  updated_at: string;
+  by: string;
+}
+
+/** 3.2 (PHASE3.md 10.3): audio is removed 30 days after its review was answered or went. */
+export const REVIEW_AUDIO_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** `start`/`end` are UTF-16 code unit offsets into the submitted text (as a JavaScript string), end exclusive. */
 export interface ReviewCommentRow {
@@ -362,6 +397,30 @@ export class Store {
     if (!hcols.some((c) => c.name === 'shared_uses')) {
       this.db.exec('ALTER TABLE hosts ADD COLUMN shared_uses INTEGER NOT NULL DEFAULT 0');
     }
+    // 3.2 (PHASE3.md 10.3): audio files in a review. A 3.1 database is migrated in place: its rows are text.
+    const rfcols = this.db.prepare('PRAGMA table_info(review_files)').all() as Array<{ name: string }>;
+    const addRf = (name: string, def: string) => {
+      if (!rfcols.some((c) => c.name === name)) this.db.exec(`ALTER TABLE review_files ADD COLUMN ${name} ${def}`);
+    };
+    addRf('kind', "TEXT NOT NULL DEFAULT 'text'");
+    addRf('format', 'TEXT');
+    addRf('duration', 'REAL');
+    addRf('peaks', 'TEXT');
+    addRf('timeline', 'TEXT');
+    addRf('content', 'TEXT');
+    addRf('store_name', 'TEXT');
+    const rvcols = this.db.prepare('PRAGMA table_info(reviews)').all() as Array<{ name: string }>;
+    if (!rvcols.some((c) => c.name === 'closed_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN closed_at TEXT');
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS review_files_sha ON review_files (sha256);
+      CREATE INDEX IF NOT EXISTS review_files_store ON review_files (store_name);
+      CREATE TABLE IF NOT EXISTS review_edits (
+        id TEXT PRIMARY KEY, review TEXT NOT NULL, position INTEGER NOT NULL, kind TEXT NOT NULL,
+        start_s REAL NOT NULL, end_s REAL NOT NULL, cue INTEGER, cue_id TEXT, text TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, by TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS review_edits_review ON review_edits (review);
+    `);
     this.upsert = this.db.prepare(
       `INSERT OR REPLACE INTO sessions (${COLS.join(',')}) VALUES (${COLS.map(() => '?').join(',')})`,
     );
@@ -683,7 +742,7 @@ export class Store {
 
   // ---- 3.1: reviews ----
 
-  addReview(r: Omit<ReviewRow, 'seq'>, files: Omit<ReviewFileRow, 'edited_text' | 'edited_at'>[]): void {
+  addReview(r: Omit<ReviewRow, 'seq' | 'closed_at'>, files: Omit<ReviewFileRow, 'edited_text' | 'edited_at'>[]): void {
     this.db.exec('BEGIN');
     try {
       this.db
@@ -691,8 +750,10 @@ export class Store {
           'INSERT INTO reviews (id, thread, version, host, session_id, label, cwd, tool_use_id, agent_id, agent_type, title, ask, state, reason, waiting, verdict, note, created_at, answered_at, answered_by, delivered_at, dismissed_at, dismissed_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run(r.id, r.thread, r.version, r.host, r.session_id, r.label, r.cwd, r.tool_use_id, r.agent_id, r.agent_type, r.title, r.ask, r.state, r.reason, r.waiting, r.verdict, r.note, r.created_at, r.answered_at, r.answered_by, r.delivered_at, r.dismissed_at, r.dismissed_by);
-      const ins = this.db.prepare('INSERT INTO review_files (review, position, path, label, sha256, bytes, eol, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-      for (const f of files) ins.run(f.review, f.position, f.path, f.label, f.sha256, f.bytes, f.eol, f.text);
+      const ins = this.db.prepare(
+        'INSERT INTO review_files (review, position, path, label, sha256, bytes, eol, text, kind, format, duration, peaks, timeline, content, store_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const f of files) ins.run(f.review, f.position, f.path, f.label, f.sha256, f.bytes, f.eol, f.text, f.kind, f.format, f.duration, f.peaks, f.timeline, f.content, f.store_name);
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -708,8 +769,9 @@ export class Store {
     return this.db.prepare("SELECT * FROM reviews WHERE state = 'pending' ORDER BY seq").all() as unknown as ReviewRow[];
   }
 
+  /** The versions a person may see (not `uploading`). */
   threadVersions(thread: string): ReviewRow[] {
-    return this.db.prepare('SELECT * FROM reviews WHERE thread = ? ORDER BY version, seq').all(thread) as unknown as ReviewRow[];
+    return this.db.prepare("SELECT * FROM reviews WHERE thread = ? AND state != 'uploading' ORDER BY version, seq").all(thread) as unknown as ReviewRow[];
   }
 
   maxVersion(thread: string): number {
@@ -724,7 +786,7 @@ export class Store {
 
   /** Newest first, not dismissed. */
   listReviews(o: { limit: number; beforeSeq?: number; pendingOnly: boolean }): ReviewRow[] {
-    const where = ['dismissed_at IS NULL'];
+    const where = ['dismissed_at IS NULL', "state != 'uploading'"];
     const args: Array<string | number> = [];
     if (o.pendingOnly) where.push("state = 'pending'");
     if (o.beforeSeq !== undefined) {
@@ -784,14 +846,14 @@ export class Store {
     return (
       Number(
         this.db
-          .prepare("UPDATE reviews SET state = 'answered', verdict = ?, note = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'pending'")
-          .run(verdict, note, by, at, id).changes,
+          .prepare("UPDATE reviews SET state = 'answered', verdict = ?, note = ?, answered_by = ?, answered_at = ?, closed_at = ? WHERE id = ? AND state = 'pending'")
+          .run(verdict, note, by, at, at, id).changes,
       ) > 0
     );
   }
 
-  endReview(id: string, reason: string): boolean {
-    return Number(this.db.prepare("UPDATE reviews SET state = 'gone', reason = ? WHERE id = ? AND state = 'pending'").run(reason, id).changes) > 0;
+  endReview(id: string, reason: string, at: string): boolean {
+    return Number(this.db.prepare("UPDATE reviews SET state = 'gone', reason = ?, closed_at = ? WHERE id = ? AND state = 'pending'").run(reason, at, id).changes) > 0;
   }
 
   dismissReview(id: string, by: string, at: string): void {
@@ -810,16 +872,138 @@ export class Store {
     this.db.prepare('UPDATE reviews SET agent_id = ?, agent_type = ? WHERE id = ?').run(agentId, agentType, id);
   }
 
-  /** 90 days from created_at, with files and comments; never a pending review. */
-  pruneReviews(nowMs: number): number {
+  /**
+   * 90 days from created_at, with files, comments and edits; never a pending (or uploading) review.
+   * Returns how many went and the store names their audio rows held (the caller removes unreferenced files).
+   */
+  pruneReviews(nowMs: number): { count: number; names: string[] } {
     const cutoff = new Date(nowMs - REVIEW_RETAIN_MS).toISOString();
-    const ids = (this.db.prepare("SELECT id FROM reviews WHERE created_at < ? AND state != 'pending'").all(cutoff) as Array<{ id: string }>).map((r) => r.id);
-    for (const id of ids) {
+    const ids = (this.db.prepare("SELECT id FROM reviews WHERE created_at < ? AND state IN ('answered', 'gone')").all(cutoff) as Array<{ id: string }>).map((r) => r.id);
+    const names: string[] = [];
+    for (const id of ids) names.push(...this.dropReview(id));
+    return { count: ids.length, names };
+  }
+
+  // ---- 3.2: audio (PHASE3.md 10) ----
+
+  /** Deletes a review whole (its files, comments and edits). Returns the store names its held audio rows pointed at. */
+  dropReview(id: string): string[] {
+    const names = (this.db.prepare("SELECT store_name FROM review_files WHERE review = ? AND content = 'held' AND store_name IS NOT NULL").all(id) as Array<{ store_name: string }>).map((r) => r.store_name);
+    this.db.exec('BEGIN');
+    try {
       this.db.prepare('DELETE FROM review_comments WHERE review = ?').run(id);
+      this.db.prepare('DELETE FROM review_edits WHERE review = ?').run(id);
       this.db.prepare('DELETE FROM review_files WHERE review = ?').run(id);
       this.db.prepare('DELETE FROM reviews WHERE id = ?').run(id);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
     }
-    return ids.length;
+    return names;
+  }
+
+  uploadingReviews(): ReviewRow[] {
+    return this.db.prepare("SELECT * FROM reviews WHERE state = 'uploading' ORDER BY seq").all() as unknown as ReviewRow[];
+  }
+
+  /** uploading -> pending. */
+  setReviewPending(id: string): boolean {
+    return Number(this.db.prepare("UPDATE reviews SET state = 'pending' WHERE id = ? AND state = 'uploading'").run(id).changes) > 0;
+  }
+
+  reviewFile(review: string, position: number): ReviewFileRow | null {
+    return (this.db.prepare('SELECT * FROM review_files WHERE review = ? AND position = ?').get(review, position) as unknown as ReviewFileRow | undefined) ?? null;
+  }
+
+  markFileHeld(review: string, position: number, storeName: string): void {
+    this.db.prepare("UPDATE review_files SET content = 'held', store_name = ? WHERE review = ? AND position = ? AND content = 'needed'").run(storeName, review, position);
+  }
+
+  /** Bytes this host already holds for the thread with that SHA-256 (PHASE3.md 9.2): the store name, if any. */
+  heldFileFor(host: string, thread: string, sha256: string, bytes: number): string | null {
+    const r = this.db
+      .prepare(
+        "SELECT f.store_name AS n FROM review_files f JOIN reviews r ON r.id = f.review WHERE r.host = ? AND r.thread = ? AND f.kind = 'audio' AND f.content = 'held' AND f.sha256 = ? AND f.bytes = ? AND f.store_name IS NOT NULL LIMIT 1",
+      )
+      .get(host, thread, sha256, bytes) as { n: string } | undefined;
+    return r ? r.n : null;
+  }
+
+  /** Bytes held in the store (each stored file once). */
+  storeUsage(): number {
+    const r = this.db
+      .prepare("SELECT COALESCE(SUM(b), 0) AS n FROM (SELECT MAX(bytes) AS b FROM review_files WHERE content = 'held' AND store_name IS NOT NULL GROUP BY store_name)")
+      .get() as { n: number | bigint };
+    return Number(r.n);
+  }
+
+  /** Bytes promised to reviews still uploading. */
+  reservedBytes(): number {
+    const r = this.db
+      .prepare("SELECT COALESCE(SUM(f.bytes), 0) AS n FROM review_files f JOIN reviews r ON r.id = f.review WHERE r.state = 'uploading' AND f.content = 'needed'")
+      .get() as { n: number | bigint };
+    return Number(r.n);
+  }
+
+  /** How many rows still hold this stored file. */
+  storeRefs(name: string): number {
+    const r = this.db.prepare("SELECT COUNT(*) AS n FROM review_files WHERE store_name = ? AND content IN ('held', 'needed')").get(name) as { n: number | bigint };
+    return Number(r.n);
+  }
+
+  heldStoreNames(): string[] {
+    return (this.db.prepare("SELECT DISTINCT store_name AS n FROM review_files WHERE content = 'held' AND store_name IS NOT NULL").all() as Array<{ n: string }>).map((r) => r.n);
+  }
+
+  /** A review's audio leaves the store (dismissed, or 30 days after it closed). Returns the store names it held. */
+  releaseReviewAudio(review: string): string[] {
+    const names = (this.db.prepare("SELECT store_name FROM review_files WHERE review = ? AND content = 'held' AND store_name IS NOT NULL").all(review) as Array<{ store_name: string }>).map((r) => r.store_name);
+    this.db.prepare("UPDATE review_files SET content = 'pruned' WHERE review = ? AND content = 'held'").run(review);
+    return names;
+  }
+
+  /** Reviews answered or gone before the cutoff whose audio is still held. */
+  reviewsWithAudioClosedBefore(cutoffIso: string): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT DISTINCT r.id AS id FROM reviews r JOIN review_files f ON f.review = r.id WHERE r.state IN ('answered', 'gone') AND f.content = 'held' AND COALESCE(r.closed_at, r.answered_at, r.created_at) < ?",
+        )
+        .all(cutoffIso) as Array<{ id: string }>
+    ).map((r) => r.id);
+  }
+
+  setFileMedia(review: string, position: number, duration: number | null, peaks: string | null): void {
+    if (duration !== null) this.db.prepare('UPDATE review_files SET duration = ? WHERE review = ? AND position = ? AND duration IS NULL').run(duration, review, position);
+    if (peaks !== null) this.db.prepare('UPDATE review_files SET peaks = ? WHERE review = ? AND position = ? AND peaks IS NULL').run(peaks, review, position);
+  }
+
+  reviewEdits(review: string): ReviewEditRow[] {
+    return this.db.prepare('SELECT * FROM review_edits WHERE review = ? ORDER BY start_s, created_at').all(review) as unknown as ReviewEditRow[];
+  }
+
+  countReviewEdits(review: string): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS n FROM review_edits WHERE review = ?').get(review) as { n: number | bigint };
+    return Number(r.n);
+  }
+
+  getReviewEdit(review: string, id: string): ReviewEditRow | null {
+    return (this.db.prepare('SELECT * FROM review_edits WHERE review = ? AND id = ?').get(review, id) as unknown as ReviewEditRow | undefined) ?? null;
+  }
+
+  addReviewEdit(e: ReviewEditRow): void {
+    this.db
+      .prepare('INSERT INTO review_edits (id, review, position, kind, start_s, end_s, cue, cue_id, text, created_at, updated_at, by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(e.id, e.review, e.position, e.kind, e.start_s, e.end_s, e.cue, e.cue_id, e.text, e.created_at, e.updated_at, e.by);
+  }
+
+  updateReviewEdit(e: ReviewEditRow): void {
+    this.db.prepare('UPDATE review_edits SET kind = ?, start_s = ?, end_s = ?, text = ?, updated_at = ? WHERE id = ?').run(e.kind, e.start_s, e.end_s, e.text, e.updated_at, e.id);
+  }
+
+  deleteReviewEdit(id: string): void {
+    this.db.prepare('DELETE FROM review_edits WHERE id = ?').run(id);
   }
 
   /** 30 days (ASK_REPORT_RETAIN_MS). */

@@ -614,6 +614,10 @@ His edit list for <path> (<n>), in order of time:
   asked for the re-renders himself, on the Bridge. Then submit the new
   version with revises="<id>".` (For `REJECTED`, the 3.1 sentence, with the
   preview sentence before it when there are edits.)
+- `APPROVED` with marks on the audio: `He approved the audio as it is. His
+  marks on it are listed for the record: do not render a new version for
+  them unless he asks. Carry on.` The desk's button reads "Approve as it
+  is", and an approved mix is not re-rendered.
 - `review_file` on an audio path answers `<path> is audio: there is no text
   to return. His edit list is in the review's result.`
 
@@ -762,4 +766,57 @@ turn an edit list into changes to `script.md`, `mix.json` and takes.
 
 As 3.1: hub and screen first (inert until a host sends audio), then the
 tools, proven on fyre from their branch with a copy of the pilot episode.
+
+## 14. As built (where 3.2 is more exact than the text above)
+
+Checked together off-host on 18 December 2026: the real hub, the real
+`bridge_mcp.py` over stdio, and the built screen in headless Chromium
+playing real Ogg Vorbis from the hub. An Ogg with a timeline and its script
+submitted, peaks from the tool server, played, a cut marked by dragging and
+skipped in the preview, a re-render asked on a line, the edit list received
+by the tool with `covers`, a second version, the compare switch, approval. A
+98 MB WAV was hashed, measured and uploaded in 3 s on one machine. No cue,
+note or path in any log; no CSP violation.
+
+- **Submit.** The answer always carries `need` (`[]` when nothing is
+  needed). An `uploading` review is visible only to its own host; `/gone`
+  while uploading deletes it whole. `need` holds 0-based positions.
+- **Upload answers.** `200 {"ok":true,"need":[…]}`; `409 not_needed`, `409
+  in_progress`, `411`, `415`, `400 mismatch`, `429 too_many_uploads`, `408
+  timeout` (60 s with nothing arriving), `507 store_full`. The tool retries
+  a mismatch, a 5xx and a network error twice; every other refusal fails at
+  once. The hub's 30 s limit on a whole request no longer applies to an
+  accepted upload.
+- **Audio GET** also sends `Content-Security-Policy: default-src 'none';
+  sandbox` and `Referrer-Policy: no-referrer`. A malformed or multi-range
+  `Range` gets the whole file. Opus is served as `audio/ogg`.
+- **Edits** carry `cue_id` beside `cue` (the index). An empty text on a
+  stretch is stored as null. Errors: `bad_kind`, `bad_range`, `bad_cue`,
+  `bad_text`, `not_audio`, `no_such_file`, `too_many`, `bad_request`.
+  A comment or text draft on an audio file is `400 not_text`.
+- **What a host collects:** an audio file is `{kind, path, sha256, timeline,
+  edits}`; each edit `{kind, start, end, text, cue: null | {index, id, who,
+  text}}` in order of start.
+- **Lists and cards:** each file has `kind`; audio files also `format` and
+  `duration`; a row and a session's review have `audio` (a count), and the
+  session's review `duration` (the total known length).
+- **Media PUT** answers `{"ok":true,"set":[…]}` and works in any state but
+  `uploading`.
+- **The store.** Dismissing a review removes its audio at once. A file
+  shared with a later version stays while any version holds it. A version
+  that was dropped while uploading still uses up its number.
+- **Tools.** `ffprobe`/`ffmpeg` are found with `shutil.which`, given the
+  path as `file:<absolute path>`, and are the only programs the server can
+  start. A WAV that is not 16-bit PCM keeps its header's duration and gets
+  its peaks through `ffmpeg`. Unknown keys in a cue are dropped. When the
+  result will not fit, it drops in order: the largest text diffs, the
+  `covers` lines, the quoted lines, the JSON line, and says what it left
+  out. The server's `instructions` are 1,343 characters.
+- **Screen.** Fades: a fade in ramps from silence to full across its
+  stretch and a fade out from full to silence; outside the stretch the
+  level is full. A cut that runs to the end stops playback there. After an
+  edit is added only its words can be changed on the desk (remove it and
+  mark again to move it). Line numbers are per version; the agent goes by
+  cue ids. Compare is offered only while the last version's audio is still
+  stored. "Asked for on v1" is a list to read.
 
