@@ -59,6 +59,9 @@ function logSafe(s: string): string {
   return s.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, '?').slice(0, 80);
 }
 
+/** 4.1 (PHASE4.md 3.3): the first line of an answer the controller gave, as the asking session receives it. */
+export const CONTROLLER_ANSWER_LINE = "Answer from the Bridge's controller (Joe's agent), not typed by Joe:";
+
 export function isUuid(v: unknown): v is string {
   return typeof v === 'string' && UUID_RE.test(v);
 }
@@ -399,7 +402,7 @@ export class AgentTools {
   }
 
   /** `GET /api/asks` `undelivered`: answers whose question went away before its server took them. */
-  lostList(limit = 50): Array<{ id: string; host: string; session_id: string | null; label: string; question: string; answer: { text: string | null; option: number | null }; answered_by: string; answered_at: string; reason: string }> {
+  lostList(limit = 50): Array<{ id: string; host: string; session_id: string | null; label: string; question: string; answer: { text: string | null; option: number | null }; answered_by: string; answered_at: string; reason: string; by?: 'controller' }> {
     return this.d.store.lostAnswers(limit).map((a) => ({
       id: a.id,
       host: a.host,
@@ -410,7 +413,33 @@ export class AgentTools {
       answered_by: a.answered_by ?? '',
       answered_at: a.answered_at ?? '',
       reason: a.reason ?? '',
+      ...(a.answered_actor === 'controller' ? { by: 'controller' as const } : {}),
     }));
+  }
+
+  /** 4.1: questions answered in the last 24 hours, newest first; `by: "controller"` on the controller's. */
+  answeredList(limit = 50): Array<{ id: string; host: string; session_id: string | null; label: string; question: string; answer: { text: string | null; option: number | null }; answered_by: string; answered_at: string; by?: 'controller' }> {
+    return this.d.store.answeredAsks(new Date(this.d.now() - 24 * 3600_000).toISOString(), limit).map((a) => ({
+      id: a.id,
+      host: a.host,
+      session_id: a.session_id,
+      label: a.label,
+      question: a.question,
+      answer: { text: a.answer_text, option: a.answer_option },
+      answered_by: a.answered_by ?? '',
+      answered_at: a.answered_at ?? '',
+      ...(a.answered_actor === 'controller' ? { by: 'controller' as const } : {}),
+    }));
+  }
+
+  /** 4.1: one question as stored (any state), or null. */
+  getAsk(id: string): AskRow | null {
+    return isUuid(id) ? this.d.store.getAsk(id.toLowerCase()) : null;
+  }
+
+  /** 4.1: the options of a question (parsed), or null. */
+  static optionsOf(a: AskRow): Option[] | null {
+    return askField(a).options;
   }
 
   /** `GET /api/asks`: every pending question, oldest first (including ones with no session). */
@@ -597,7 +626,11 @@ export class AgentTools {
         this.d.store.markAskDelivered(row.id, this.iso());
         this.d.log(`ask: ${logSafe(row.host)} ${row.id.slice(0, 8)} answer delivered`);
       }
-      return { state: 'answered', ...id, answer: { text: row.answer_text, option: row.answer_option } };
+      // 4.1: an answer from the controller says so to the asking agent; the stored text stays its own.
+      // `by` lets a tool server word the result itself (and drop the line); older ones just show the text.
+      const ctl = row.answered_actor === 'controller';
+      const text = ctl ? `${CONTROLLER_ANSWER_LINE}\n${row.answer_text ?? ''}` : row.answer_text;
+      return { state: 'answered', ...id, answer: { text, option: row.answer_option, by: ctl ? 'controller' : 'joe' } };
     }
     return { state: 'pending', ...id };
   }
@@ -717,7 +750,7 @@ export class AgentTools {
   // ---- questions: the person's side ----
 
   /** `POST /api/asks/<id>/answer`, body already read. One answer per question. */
-  answerAsk(id: string, raw: string, username: string): { status: number; body: unknown } {
+  answerAsk(id: string, raw: string, username: string, actor: 'controller' | null = null): { status: number; body: unknown } {
     const a = parseAnswer(raw);
     if (!a) return { status: 400, body: { error: 'bad_answer' } };
     const row = isUuid(id) ? this.d.store.getAsk(id.toLowerCase()) : null;
@@ -726,8 +759,8 @@ export class AgentTools {
     if (row.state === 'answered') return { status: 409, body: { error: 'already_answered' } };
     const options: Option[] | null = row.options ? JSON.parse(row.options) : null;
     if (a.option !== null && (!options || a.option >= options.length)) return { status: 400, body: { error: 'bad_answer', reason: 'option is not one of the question\'s options' } };
-    if (!this.d.store.answerAsk(row.id, a.text, a.option, username, this.iso())) return { status: 409, body: { error: 'already_answered' } };
-    this.d.log(`ask: ${logSafe(username)} answered ${logSafe(row.host)} ${row.id.slice(0, 8)}${a.option !== null ? ` (option ${a.option})` : ''}`);
+    if (!this.d.store.answerAsk(row.id, a.text, a.option, username, this.iso(), actor)) return { status: 409, body: { error: 'already_answered' } };
+    this.d.log(`ask: ${logSafe(username)}${actor ? ' (controller)' : ''} answered ${logSafe(row.host)} ${row.id.slice(0, 8)}${a.option !== null ? ` (option ${a.option})` : ''}`);
     const l = this.pending.get(row.id);
     this.pending.delete(row.id);
     let state: 'delivered' | 'waiting' = 'waiting';

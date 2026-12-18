@@ -23,6 +23,8 @@ import { folderName, orphanAsks } from './reports';
 import { KIND_LABEL, type Report } from './reports';
 import { Exact } from './RequestCard';
 import { visible } from './decide';
+import { useController } from './useController';
+import { ControllerChip, ControllerPanel } from './Controller';
 
 interface DrawerState {
   kind: DrawerKind;
@@ -127,6 +129,16 @@ export function App() {
     });
   };
   const [feedTab, setFeedTab] = useState<'reports' | 'reviews'>('reports');
+  // 4.1: the controller. Its panel is a drawer; the chat and the draft live here, not in it.
+  const ctl = useController(!!acct.name, hub.controllerSeq, hub.chatSeq);
+  const ctlOpen = drawer?.kind === 'controller';
+  useEffect(() => {
+    if (ctl.open !== ctlOpen) ctl.setOpen(ctlOpen);
+  }, [ctlOpen]);
+  useEffect(() => {
+    // Turned off on the hub while open: the panel goes.
+    if (ctlOpen && ctl.info.state !== 'on') closeDrawer();
+  }, [ctl.info.state]);
   const base = hub.counts ?? { ...L.counts, blocking: L.counts.blocking + orphans.length + loneReviews.length };
   const counts = { ...base, blocking: base.blocking + trusts.length };
   const projects = hub.registry?.projects ?? [];
@@ -333,6 +345,7 @@ export function App() {
           <i class="led" aria-hidden="true" />
           <span>{!hub.got && !hub.connected ? 'connecting' : hub.connected ? 'live' : 'disconnected · data ' + fmtElapsed(now - hub.lastAt) + ' old'}</span>
         </div>
+        {acct.name && <ControllerChip c={ctl} onOpen={(from) => setDrawer({ kind: 'controller', sid: '', last: null, from })} />}
         {acct.name && hub.hostCaps && (
           <button type="button" class="newsession" data-new-session="" onClick={(e) => openLaunch(e.currentTarget as HTMLElement)}>
             <svg class="ic" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
@@ -543,6 +556,7 @@ export function App() {
           onClose={closeDrawer}
         />
       )}
+      {drawer && drawer.kind === 'controller' && <ControllerPanel c={ctl} sessions={hub.sessions} now={now} onClose={closeDrawer} />}
       {drawer && drawer.kind === 'report' && drawer.report && (
         <ReportDrawer
           key={'p:' + drawer.report.id}

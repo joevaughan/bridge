@@ -162,11 +162,11 @@ export function parseUndelivered(json: unknown): Undelivered[] {
 }
 
 /** The line for an undelivered answer: 'Your answer to "<question, cut>" was not delivered: …'. */
-export function undeliveredLine(u: Pick<Undelivered, 'question' | 'reason'>, max = 70): string {
+export function undeliveredLine(u: Pick<Undelivered, 'question' | 'reason'> & { answered_by?: string }, max = 70): string {
   const q = u.question.length > max ? u.question.slice(0, max - 1).trimEnd() + '…' : u.question;
   const why =
     u.reason === 'session_ended' ? 'the session ended' : u.reason === 'cancelled' ? 'the agent stopped waiting' : u.reason === 'expired' ? 'it waited too long' : 'the session stopped waiting';
-  return `Your answer to “${q}” was not delivered: ${why}.`;
+  return `${u.answered_by === 'controller' ? "The controller's answer" : 'Your answer'} to “${q}” was not delivered: ${why}.`;
 }
 
 /** `GET /api/asks`: every pending question, `{asks:[…]}` (or `items`). */

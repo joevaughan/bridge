@@ -129,9 +129,11 @@ the tools work, there is no marked session and no chat.
   questions (with full text and options), unread reports, pending reviews
   (title and ask only, no file text), and its last 20 timeline items.
 - `GET /control/questions/<id>` → one `ask` question in full.
-- `GET /control/places` → hosts with `launch` (`modes` cut down to those
-  the controller may use, `roots`), and the registry's projects with their
-  hosts and folders.
+- `GET /control/places` →
+  `{"hosts":[{"host","online","can":{"launch","steer"},"launch":{"modes",
+  "default_mode","roots"}|null}],"projects":[{"id","name",
+  "hosts":[{"host","folder"}]}]}`, with `modes` cut down to those the
+  controller may use.
 
 Ended sessions are listed for 24 hours. The controller's own session is
 marked `"self":true`.
@@ -139,7 +141,9 @@ marked `"self":true`.
 ### 3.3 Acting
 
 Each act is refused with `423 {"error":"paused"}` while paused, and with
-`429 {"error":"limit","limit":<name>,"retry_after_s":n}` over a limit.
+`429 {"error":"limit","limit":<name>,"retry_after_s":n}` over a limit. An
+act counts against its hourly limit only when it reached a host or its
+outcome is unknown; a refusal does not count.
 
 - `POST /control/launches` `{"host","cwd","mode","project","role","prompt"}`
   → as `POST /api/launches`, with: `mode` must be `default` or `plan` and
@@ -157,9 +161,12 @@ Each act is refused with `423 {"error":"paused"}` while paused, and with
   answers an `ask` question (2.2) that is pending; `409 not_pending`
   otherwise. Stored with `by:"controller"`. The asking session's tool
   result begins: `Answer from the Bridge's controller (Joe's agent), not
-  typed by Joe:`. The tool server on the asking host needs no change for
-  this: the hub puts the line at the start of the answer text it hands
-  over.
+  typed by Joe:`. The hub's answer to the asking host carries
+  `"by":"controller"` and puts that line at the start of the text;
+  `bridge_mcp.py` words its result from `by` and never calls such an answer
+  Joe's. (A host whose tools are older than 4.1 shows the line inside an
+  answer it still labels as Joe's: reinstall the tools on every host when
+  4.1 goes in.)
 
 There is no route for anything in safety rule 2.
 
@@ -184,9 +191,11 @@ Person routes, with `X-Bridge-Action` and the `Origin` rule as in 2.2.
 - `GET /api/controller/activity?before=<id>` → the record, newest first,
   50 a page, with the text.
 - Sessions gain `"controller":true` (the controller's own session) and
-  `"started_by":"controller"`; a question answered by the controller shows
-  `"by":"controller"`; timeline items for its prompts and interrupts carry
-  `"by":"controller"`.
+  `"started_by":"controller"`, and `"answered_by_controller"` (its most
+  recent question the controller answered in the last 24 hours, with the
+  answer, or null); timeline items for its prompts and interrupts carry
+  `"by":"controller"` (an interrupt from the Bridge is a timeline item of
+  kind `interrupted`, a person's too).
 - SSE to persons: `controller` (state changed; no text) and `chat`
   `{"id"}` (no text; the page fetches).
 
@@ -196,7 +205,8 @@ A chat message from the Bridge is a prompt typed into the controller's
 session, and the reply is what that session says at the end of that turn.
 
 - `POST /api/controller/chat` (`X-Bridge-Action: chat`) `{"text"}` (1 to
-  8,000 characters) → `201 {"message":{"id","from":"joe","text","at",
+  7,974 characters: a prompt may have 8,000 and the prefix takes 26;
+  `GET /api/controller` gives the number as `chat_max`) → `201 {"message":{"id","from":"joe","text","at",
   "state":"sent"}}`. Refused with `409 no_session` when no session is
   marked, `409 not_steerable` when the hub cannot type into it, and
   `409 busy` while an earlier chat message has no reply yet.
@@ -289,7 +299,8 @@ Instructions given to the model (the server's `instructions`), in substance:
 - **Cards and timeline**: the controller's own session carries a
   "Controller" mark; a session it started says "started by the controller";
   its prompts and interrupts read "Controller: …" on the timeline; a
-  question it answered shows "Answered by the controller" with the answer.
+  session whose question it answered shows "Controller answered a
+  question" for a day, opening to the question and the answer.
 - A change of pause state shows at once on every open page (SSE).
 
 ## 7. agent-shell on fyre (built by the fyre session)
@@ -347,6 +358,108 @@ To build:
    answered and how it reads in the asking session; each refusal in rule 2
    tried once; pause; a chat message from the Bridge and its reply; one
    speak-up.
+
+## 9. As built (hub)
+
+Where the hub is more exact than sections 2 to 4, or differs, and why.
+
+- **Configuration.** A token equal to a host token *or to the shared
+  `BRIDGE_TOKEN`* is a fault. Each fault is one log line at start
+  (`config: controller off: …`), never the token. Limits that are not positive
+  whole numbers fall back to their default with a `config:` line. 4.1 is off
+  outside sign-in mode (`config: controller off: it needs sign-in mode`).
+- **Auth.** `/control/*` with no credentials or an unknown token: `401`. A host
+  token, the shared token or a person's cookie: `403
+  {"error":"controller_only"}`. The controller token anywhere else (every
+  `/hooks/*`, `/api/*`, the pages, `/healthz`, the agent socket): `403
+  {"error":"controller_refused"}`. 4.1 off: `/control/*` is `404`.
+- **Hello.** `cwd` and `version` may be absent or null. The mark, the last
+  `/control/*` time and the pause live in the database (table
+  `controller_state`), so all survive a restart. A `hello` row is recorded
+  only when the hello changes the mark (another session, or none was held); a
+  hello that confirms the mark only renews the last-seen time. A refused
+  hello (`wrong_host`) is always recorded.
+- **The marked session on the Bridge** is in the persons' session list, with
+  its live status, as soon as the hub has had a hook event from it (a hello
+  alone does not create a session), until the hub drops it 30 minutes after
+  it ends.
+- **Needs.** The same sources as the screen's Needs you, computed on the hub:
+  pending permission requests; a session blocked by its hook status with no
+  request (`kind:"permission"`, `id:null`); pending questions; pending reviews;
+  unread blocked reports not yet cleared by a new prompt. There is no report
+  kind `failed` (kinds are done, review, blocked, progress), so `report` is
+  blocked only. Oldest first. A permission's `title` is the session's detail,
+  else the tool name.
+- **Ended sessions** are listed while the hub still shows them (30 minutes
+  after the end, as everywhere on the hub), not 24 hours.
+- **Limits.** `limits` and `used` both use the keys `launches`, `prompts`,
+  `answers`, `open_sessions`. Interrupts count with prompts. An act counts only
+  when it reached a host (a 2xx answer) or its outcome is unknown (a relay
+  time-out, `504`). No refusal counts, the hub's own or the agent's
+  (`bad_role`, `not_allowed`, `bad_text`, `host_offline`, `not_steerable`,
+  `busy`…); every attempt is still recorded with its outcome. `open_sessions` over the cap answers `retry_after_s: 60` (there
+  is no time at which it frees). Open sessions: the controller's launches whose
+  session has not ended, plus those not yet linked to a session (less than 24
+  hours old, not failed or declined).
+- **Launch.** `mode` other than `default`/`plan`, or one the host's hello does
+  not offer: `403 mode_not_allowed`. Everything else is the person route's own
+  answer. The launch is stored with `actor` `controller` and `by:"controller"`
+  in `/api/launches`.
+- **Prompt and interrupt** go through the person routes' code with username
+  `controller` (the steer log says so). `by:"controller"` is on the `working`
+  timeline item the prompt causes (the next one, within 2 minutes). An
+  interrupt from the Bridge that takes is a timeline item `kind:"interrupted"`
+  (`to_status` `interrupted`) with `by`: `controller`, or the person's
+  username.
+- **Answer.** Stored with `answered_by` `controller` and `answered_actor`
+  `controller`. The asking session's poll gets `<the line>\n<text>` (with an
+  option and no text: the line and `\n`), and `answer` carries `"by":
+  "controller"` (`"by":"joe"` for a person's answer) so a tool server can word
+  the result itself and drop the line. `GET /api/asks` gains `answered`
+  (the last 24 hours, newest first, 50) and both `answered` and `undelivered`
+  items carry `"by":"controller"` when it was the controller.
+  `GET /control/questions/<id>` answers any state, with `answer.by`
+  `controller` or `joe` once answered. Each session (persons only, while 4.1
+  is on) carries `answered_by_controller`: `{"id","question" (at most 280),
+  "answer":{"text","option","option_label"},"at"}` for its latest question
+  the controller answered in the last 24 hours, else `null`.
+- **Reading.** `GET /control/sessions/<id>` and `/control/questions/<id>` give
+  `age_s` beside `since`/`at`/`ts` on requests, questions, reports, reviews
+  and timeline items. `GET /control/places`: `{"hosts":[{"host","online",
+  "can":{"launch","steer"},"launch":{"modes" (default and plan the host
+  offers),"default_mode","roots"}|null}],"projects":[{"id","name",
+  "hosts":[{"host" (null: any host),"folder"}]}]}`.
+- **Record.** `control_log` also keeps `counted`, `by` (the person for
+  `pause`, `resume`, `chat_in`) and `extra`. `chat_in`/`chat_out` carry no
+  text (the messages table has it) and are left out of
+  `/api/controller/activity` (chat has its own list). Refusals are recorded
+  with their code. Activity items: `{"id","at","action","host","session_id",
+  "target","outcome","text","by"}` plus, where known: `limit` (when the
+  outcome is `limit`), `project`, `role`, `label`, `cwd` (a launch: from the
+  request; a session act or an answer: from the session or question at the
+  time), and for `answer` `option` (index or null) and `option_label` (when
+  the question has options).
+- **Chat.**
+  - Text is 1 to 7,974 characters (the prompt limit of 8,000 minus the
+    26-character prefix, computed in the code), so the typed prompt fits; it
+    must also pass the prompt text rules (`400 bad_text`). `GET
+    /api/controller` gives the limit as `chat_max`.
+  - `POST` answers `201` with `sent` at once; the prompt goes through the 2.3
+    code under Joe's username. Any refusal on the way (the agent's code, or the
+    hub's own `busy`, `not_steerable`, `host_offline`, `timeout`) makes the
+    message `failed` with that code.
+  - A message `failed` with `not_delivered` that lands within 30 minutes still
+    becomes `delivered`. A `Stop` answers the newest message waiting; older
+    `delivered` ones become `unanswered`. A late reply to an `unanswered`
+    message is stored and makes it `answered`.
+  - The timers are recomputed from the stored times at start and every 30 s.
+- **SSE.** `controller` carries `{"paused":bool}` and is sent on pause and
+  resume, every hello and act, and when the mark ends. `chat` carries
+  `{"id"}` for each message created or changed.
+- **Off.** Sign-in mode off: `GET /api/controller` answers `{"state":"off"}`;
+  other `/api/controller/*` routes `403 sign_in_required`. Sign-in on but 4.1
+  off: `GET /api/controller` `{"state":"off"}`, the others `404
+  {"error":"off"}`.
 
 ## 10. As built (tool server)
 

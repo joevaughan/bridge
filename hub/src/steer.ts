@@ -167,6 +167,8 @@ export interface SteerDeps {
   launchEvent: (ev: { id: string; host: string; state: string; cwd: string; code?: string }) => void;
   changed: () => void;
   interrupt: (s: Session, nowIso: string) => Session;
+  /** 4.1: an interrupt from the Bridge took: a timeline item, `by` who did it. */
+  interrupted?: (prev: Session, next: Session, by: string) => void;
   timings?: Partial<SteerTimings>;
 }
 
@@ -334,8 +336,8 @@ export class Steering {
     return { ok: true, platform: a.hello.os.platform, agent: a };
   }
 
-  /** `POST /api/launches`. */
-  async launch(raw: string, username: string): Promise<Reply> {
+  /** `POST /api/launches`. 4.1: the controller's launches come through here too, with actor `controller`. */
+  async launch(raw: string, username: string, actor: 'controller' | null = null): Promise<Reply> {
     let o: unknown;
     try {
       o = JSON.parse(raw);
@@ -390,6 +392,7 @@ export class Steering {
       folder: null,
     };
     this.d.store.addLaunch(row);
+    if (actor) this.d.store.setLaunchActor(id, actor);
     this.d.log(`launch: ${logSafe(username)} ${id.slice(0, 8)} ${logSafe(host)} mode ${o.mode}${label ? ` label ${logSafe(label)}` : ''}${text ? ` (prompt ${text.length} characters)` : ''}`);
     const r = await this.d.live.request(
       host,
@@ -542,7 +545,7 @@ export class Steering {
     if (r.kind === 'ok') {
       const v = r.value;
       log(String(v.outcome ?? v.mode ?? 'ok'), detail, length);
-      if (action === 'interrupt' && v.outcome === 'interrupted') this.markInterrupted(s.id);
+      if (action === 'interrupt' && v.outcome === 'interrupted') this.markInterrupted(s.id, username);
       if (action === 'mode' && typeof v.mode === 'string') this.storeMode(s.id, v.mode);
       return { status: 200, body: { ok: true, ...v } };
     }
@@ -559,9 +562,12 @@ export class Steering {
     return { status: 504, body: { error: 'timeout' } };
   }
 
-  private markInterrupted(id: string): void {
+  private markInterrupted(id: string, by: string): void {
     const cur = this.d.session(id);
-    if (cur) this.d.updateSession(this.d.interrupt(cur, this.iso()));
+    if (!cur) return;
+    const next = this.d.interrupt(cur, this.iso());
+    this.d.updateSession(next);
+    this.d.interrupted?.(cur, next, by);
   }
 
   private storeMode(id: string, mode: string): void {

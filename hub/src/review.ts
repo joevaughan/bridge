@@ -657,6 +657,14 @@ export class Reviews {
 
   // ---- sessions and counts (section 3.4) ----
 
+  /** 4.1: the pending reviews, oldest first (title and ask only; never file text). */
+  pendingItems(): Array<{ id: string; host: string; session_id: string | null; label: string; cwd: string; title: string; ask: string; version: number; since: string }> {
+    return [...this.pending.values()]
+      .map((l) => l.row)
+      .sort((a, b) => a.seq - b.seq)
+      .map((r) => ({ id: r.id, host: r.host, session_id: r.session_id, label: r.label, cwd: r.cwd, title: r.title, ask: r.ask, version: r.version, since: r.created_at }));
+  }
+
   get anyPending(): boolean {
     return this.pending.size > 0;
   }

@@ -309,13 +309,13 @@ test('ask: pending at once; an answer (option + text) wakes the held poll; deliv
     assert.deepEqual(JSON.parse(r.body), { ok: true, state: 'delivered' });
     const got = await held;
     assert.ok(Date.now() - t1 < 500);
-    assert.deepEqual(got.body, { state: 'answered', answer: { text: 'but only the orders table', option: 1 } });
+    assert.deepEqual(got.body, { state: 'answered', answer: { text: 'but only the orders table', option: 1, by: 'joe' } });
     assert.equal(resultText(a.options as any, got.body.answer), "Joe's answer (from the Bridge): Production — but only the orders table");
     const again = await answer(c, a.id, { option: 0, text: null });
     assert.equal(again.status, 409);
     assert.deepEqual(JSON.parse(again.body), { error: 'already_answered' });
     assert.deepEqual((await pollAsk(k, a.id)).body, got.body, 'the poll repeats it');
-    assert.deepEqual((await postAsk(k, a)).body, { state: 'answered', id: a.id, answer: { text: 'but only the orders table', option: 1 } }, 're-POST: current state');
+    assert.deepEqual((await postAsk(k, a)).body, { state: 'answered', id: a.id, answer: { text: 'but only the orders table', option: 1, by: 'joe' } }, 're-POST: current state');
     assert.equal((await sessionOf(c, { Cookie: c.cookie })).s.ask, undefined, 'no longer pending');
     assert.ok(c.logs.some((l) => l.includes(`${a.id.slice(0, 8)} answer delivered`)));
   } finally {
@@ -338,7 +338,7 @@ test('ask: answered with no poll in flight waits; the next poll gets it; answer 
     assert.equal((await answer(c, a.id, { option: 0 }, { Cookie: '' })).status, 401);
     assert.equal((await answer(c, crypto.randomUUID(), { option: 0 })).status, 404);
     assert.deepEqual(JSON.parse((await answer(c, a.id, { text: 'staging, please' })).body), { ok: true, state: 'waiting' });
-    assert.deepEqual((await pollAsk(k, a.id)).body, { state: 'answered', answer: { text: 'staging, please', option: null } });
+    assert.deepEqual((await pollAsk(k, a.id)).body, { state: 'answered', answer: { text: 'staging, please', option: null, by: 'joe' } });
     // No options: only text.
     const b = askBody({ session_id: SID }, { options: null });
     await postAsk(k, b);
@@ -433,7 +433,7 @@ test('ask survives a hub restart and gets a fresh grace; a held poll is told "pe
     const held = pollAsk(conn(c), a.id);
     await waitUntil(() => c.app.tools.stats().held === 1);
     assert.equal((await answer(c, a.id, { option: 0 })).status, 200);
-    assert.deepEqual((await held).body, { state: 'answered', answer: { text: null, option: 0 } });
+    assert.deepEqual((await held).body, { state: 'answered', answer: { text: null, option: 0, by: 'joe' } });
   } finally {
     await c.close();
   }
@@ -790,7 +790,7 @@ test('an answer not yet delivered is handed to the first poll after a hub restar
   }
   c = await start({ timings: { goneMs: 5000 }, app: { dataDir } });
   try {
-    assert.deepEqual((await pollAsk(conn(c), a.id)).body, { state: 'answered', answer: { text: 'after the restart', option: 1 } });
+    assert.deepEqual((await pollAsk(conn(c), a.id)).body, { state: 'answered', answer: { text: 'after the restart', option: 1, by: 'joe' } });
     assert.deepEqual((await get(c, '/api/asks')).body.undelivered, []);
   } finally {
     await c.close();

@@ -40,6 +40,7 @@ import { isBlocking, isStale, toApi, interruptSession } from './state';
 import { Steering, SteerTimings, LAUNCH_BODY_MAX, STEER_BODY_MAX } from './steer';
 import { Reviews, ReviewTimings, parseReview, REVIEW_BODY_MAX, REVIEW_EDIT_BODY_MAX, REVIEW_SMALL_BODY_MAX, REVIEW_MEDIA_BODY_MAX } from './review';
 import { deriveProjectRole } from './state';
+import { Control, ControlEnv, ControlTimings, parseControlEnv, CHAT_BODY_MAX, CONTROL_BODY_MAX } from './control';
 
 export interface AppOptions {
   port: number;
@@ -82,6 +83,10 @@ export interface AppOptions {
   reviewTimings?: Partial<ReviewTimings>;
   /** 3.2: the cap on the audio store in bytes (REVIEW_STORE_MAX_GB, read in server.ts; default 20 GiB). */
   reviewStoreMax?: number;
+  /** 4.1: the controller's settings (PHASE4.md section 2), as found in the environment. */
+  controller?: ControlEnv;
+  /** Tests: the 4.1 chat and mark time-outs. */
+  controlTimings?: Partial<ControlTimings>;
 }
 
 export interface RunningApp {
@@ -97,6 +102,8 @@ export interface RunningApp {
   steering: Steering;
   /** 3.1: text reviews (read by tests). */
   reviews: Reviews;
+  /** 4.1: the controller, or null when it is off. */
+  control: Control | null;
 }
 
 const BODY_LIMIT = 1024 * 1024;
@@ -127,6 +134,9 @@ const REVIEW_HOOK_RE = /^\/hooks\/review(?:\/([A-Za-z0-9-]{1,64})(\/gone|\/file|
 const REVIEW_API_RE = /^\/api\/reviews\/([^/]{1,100})(?:\/(verdict|dismiss|comments|files|edits)(?:\/([^/]{1,100})(?:\/(audio|media))?)?)?$/;
 /** Every request but an audio upload must have arrived whole within this (it was the server's requestTimeout). */
 const REQUEST_ARRIVE_MS = 30_000;
+/** 4.1 (PHASE4.md section 3): the controller's routes. */
+const CONTROL_SESSION_RE = /^\/control\/sessions\/([^/]{1,600})(?:\/(prompt|interrupt))?$/;
+const CONTROL_QUESTION_RE = /^\/control\/questions\/([^/]{1,100})(?:\/(answer))?$/;
 const REVIEWS_DEFAULT = 50;
 const REVIEWS_MAX = 200;
 const REPORTS_DEFAULT = 50;
@@ -373,7 +383,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     // 2.1: `request` only while one is shown, and only ever for a signed-in person (never a host token).
     // 2.2: likewise `ask` (a pending question) and `report` (the latest report).
-    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes && !reviews.anyPending) return base;
+    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes && !reviews.anyPending && !control) return base;
+    // 4.1: each session's latest controller-answered question (24 h), looked up once per call.
+    const answered = control ? control.answeredBySession() : null;
     return base.map((s) => {
       const request = decisions.any ? decisions.requestFor(s.id, s.host) : undefined;
       const f = tools.anyFields ? tools.fieldsFor(s.id, s.host) : {};
@@ -382,7 +394,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const st = steering.anyPanes && steering.sessionSteer(s);
       // 3.1: `review` (the oldest pending one) and `reviews_pending`, for a person only.
       const rv = reviews.anyPending ? reviews.fieldsFor(s.id, s.host) : {};
-      return n || request || f.ask || f.report || st || rv.review
+      // 4.1: `controller: true` (its own session) and `started_by: "controller"`, for a person only.
+      const cf = control ? control.fieldsFor(s, answered!) : {};
+      return n || request || f.ask || f.report || st || rv.review || control
         ? {
             ...s,
             ...(n ? { needs_you: true } : {}),
@@ -391,6 +405,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
             ...(f.report ? { report: f.report } : {}),
             ...(st ? { steer: true } : {}),
             ...(rv.review ? { review: rv.review, reviews_pending: rv.reviews_pending } : {}),
+            ...cf,
           }
         : s;
     });
@@ -509,8 +524,52 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     },
     changed: () => scheduleBroadcast(),
     interrupt: interruptSession,
+    // 4.1: an interrupt from the Bridge is a timeline item, `by` the controller or the person.
+    interrupted: (prev, next, by) =>
+      recordTransition({ ts: next.status_since, session_id: next.id, host: next.host, from_status: prev.status, to_status: 'interrupted', kind: 'interrupted', summary: '', by }),
     timings: opts.steerTimings,
   });
+
+  // ---- 4.1: the controller (PHASE4.md sections 2 to 4) -----------------------------------
+  // Only in sign-in mode, with a sound configuration. A fault is logged once, without the token.
+  let control: Control | null = null;
+  {
+    const env = opts.controller ?? {};
+    const pc = parseControlEnv(env, (t) => (hostTokens ? hostTokens.match(t) !== null : false) || (!!opts.token && safeEqual(t, opts.token)));
+    if (pc.state === 'fault') log(`config: controller off: ${pc.reasons.join('; ')}`);
+    else if (pc.state === 'ok' && (mode !== 'on' || !cfg)) log('config: controller off: it needs sign-in mode');
+    else if (pc.state === 'ok') {
+      for (const n of pc.notes) log(`config: ${n}`);
+      control = new Control({
+        store,
+        log,
+        now,
+        config: pc.config,
+        steering,
+        tools,
+        reviews,
+        decisions,
+        live,
+        registry: () => registryState().registry,
+        sessions: () => {
+          const t = now();
+          return [...sessions.values()].filter((x) => !isDropped(x, t));
+        },
+        session: (id) => {
+          const x = sessions.get(id);
+          return x && !isDropped(x, now()) ? x : undefined;
+        },
+        hosts: () => [...hosts.keys()],
+        event: (name, data) => {
+          const d = JSON.stringify(data);
+          for (const c of clients) if (streamOwner.has(c)) c.write(`event: ${name}\ndata: ${d}\n\n`);
+        },
+        changed: () => scheduleBroadcast(),
+        timings: opts.controlTimings,
+      });
+      log(`controller: on for host ${logSafe(pc.config.host)} (launches ${pc.config.limits.launches}/h, prompts ${pc.config.limits.prompts}/h, answers ${pc.config.limits.answers}/h, open sessions ${pc.config.limits.open_sessions})`);
+    }
+  }
 
   /**
    * 2.2: "needing you": blocked by its hook status, or a pending question, or an unread blocked
@@ -584,6 +643,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     store.pruneLaunchesSteering(t);
     // 3.1: reviews older than 90 days (never a pending one).
     reviews.prune(t);
+    // 4.1: the controller's record and chat, 30 days.
+    store.pruneControl(t);
+    control?.tick();
   }
   dropAndPrune();
 
@@ -596,7 +658,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   /** 2.1: a person's streams get `request`; host-token streams (agent-shell's tray) never do. */
   function payloads(): { person: string; other: string; key: string } {
     const other = statePayload(false);
-    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected || reviews.anyPending ? statePayload(true) : other;
+    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected || reviews.anyPending || control ? statePayload(true) : other;
     return { person, other, key: person === other ? other : person + '\u0000' + other };
   }
 
@@ -614,6 +676,9 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   /** Stores a transition and tells the SSE clients. Call after the session map is updated. */
   function recordTransition(nt: NewTransition | null): void {
     if (!nt) return;
+    // 4.1: the `working` transition a controller prompt caused carries `by: "controller"`.
+    const by = nt.by ? null : control?.tagTransition(nt);
+    if (by) nt = { ...nt, by };
     const t: Transition = store.saveTransition(nt);
     if (clients.size === 0) return;
     const data = JSON.stringify(toItem(t, sessions.get(t.session_id), registryState().registry));
@@ -637,6 +702,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   // Time-based changes (stale, ended drop) happen without events.
   const tickTimer = setInterval(() => {
     for (const [id, s] of sessions) if (isDropped(s, now())) sessions.delete(id);
+    control?.tick();
     if (clients.size > 0 && payloads().key !== lastBroadcast) broadcast();
   }, TICK_MS);
   const pruneTimer = setInterval(dropAndPrune, PRUNE_MS);
@@ -780,6 +846,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         tools.onEvent(host, id, name, obj);
         reviews.onEvent(host, id, name, obj);
         steering.onEvent(host, id, name, obj);
+        control?.onEvent(host, id, name, obj);
         recordTransition(eventTransition(prev, next, ts));
         seen(host, ts, 'event', tokenKind);
         line = `${ts} ${logSafe(host)} ${logSafe(next.label || next.project || id.slice(0, 8))} ${logSafe(name)} -> ${next.status}`;
@@ -992,6 +1059,13 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       if (cfg?.https) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     }
 
+    // 4.1: the controller's token works on /control/* only; anywhere else it is refused.
+    if (control && isControllerToken(bearer(req)) && !(p === '/control' || p.startsWith('/control/'))) {
+      req.resume();
+      return json(res, 403, { error: 'controller_refused' });
+    }
+    if (p === '/control' || p.startsWith('/control/')) return handleControl(req, res, p, url);
+
     if (p === '/hooks/claude') return handleIntake(req, res);
     if (p === '/hooks/decide' || p.startsWith('/hooks/decide/')) return handleDecideHook(req, res, p);
     if (p === '/hooks/report' || p === '/hooks/ask' || p.startsWith('/hooks/ask/')) return handleToolHook(req, res, p);
@@ -1003,6 +1077,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       p === '/api/reviews' || REVIEW_API_RE.test(p) ||
       p === '/api/launches' || p === '/api/steer-log' || LAUNCH_TRUST_RE.test(p) || STEER_RE.test(p) || HOST_FOLDERS_RE.test(p)
     ) {
+      req.resume();
+      return json(res, 403, SIGN_IN_REQUIRED);
+    }
+    // 4.1: the controller needs sign-in mode.
+    if (p === '/api/controller' && (req.method === 'GET' || req.method === 'HEAD')) return json(res, 200, { state: 'off' });
+    if (p.startsWith('/api/controller/')) {
       req.resume();
       return json(res, 403, SIGN_IN_REQUIRED);
     }
@@ -1123,6 +1203,21 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       req.resume();
       return empty(res, 404);
     }
+    // 4.1: a person's side of the controller.
+    if (p === '/api/controller/pause') {
+      if (!control) {
+        req.resume();
+        return json(res, 404, { error: 'off' });
+      }
+      return personAction(req, res, w, 'controller', 1024, (raw, user) => control!.setPause(raw, user));
+    }
+    if (p === '/api/controller/chat' && method === 'POST') {
+      if (!control) {
+        req.resume();
+        return json(res, 404, { error: 'off' });
+      }
+      return personAction(req, res, w, 'chat', CHAT_BODY_MAX, (raw, user) => control!.chat(raw, user));
+    }
     // 2.3: launching and steering.
     if (p === '/api/launches' && method === 'POST') return personAction(req, res, w, 'launch', LAUNCH_BODY_MAX, (raw, user) => steering.launch(raw, user));
     const tr = LAUNCH_TRUST_RE.exec(p);
@@ -1169,6 +1264,21 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const tm = TRANSCRIPT_RE.exec(p);
       const hf = HOST_FOLDERS_RE.exec(p);
       const rg = REVIEW_API_RE.exec(p);
+      if (p === '/api/controller' || p === '/api/controller/chat' || p === '/api/controller/activity') {
+        if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
+        if (!control) return p === '/api/controller' ? json(res, 200, { state: 'off' }) : json(res, 404, { error: 'off' });
+        if (p === '/api/controller') return json(res, 200, control.info());
+        const one = url.searchParams.getAll('before');
+        if (one.length > 1) return empty(res, 400);
+        if (p === '/api/controller/chat') {
+          const r = control.chatList(one[0]);
+          return json(res, r.status, r.body);
+        }
+        const before = intParam(url, 'before');
+        if (before === null) return empty(res, 400);
+        const r = control.activity(before);
+        return json(res, r.status, r.body);
+      }
       if (tm || hf || rg || p === '/api/reviews' || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || p === '/api/reports' || p === '/api/asks' || p === '/api/launches' || p === '/api/steer-log') {
         if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
         if (p === '/api/reviews') {
@@ -1215,7 +1325,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         }
         if (p === '/api/decision-log') return handleDecisionLog(res, url);
         if (p === '/api/reports') return handleReports(res, url);
-        if (p === '/api/asks') return json(res, 200, { asks: tools.pendingList(), undelivered: tools.lostList() });
+        if (p === '/api/asks') return json(res, 200, { asks: tools.pendingList(), undelivered: tools.lostList(), answered: tools.answeredList() });
         if (p === '/api/inventory') return json(res, 200, live.inventory());
         if (p === '/api/terminal-log') return handleTerminalLog(res, url);
         return handleTranscript(req, res, url, tm![1], w.row.username || w.row.sub);
@@ -1380,6 +1490,71 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       if (!b) return json(res, 400, { error: 'bad_request' });
       tools.ask(own, b, res, notFound);
     });
+  }
+
+  function isControllerToken(tok: string): boolean {
+    return !!control && tok !== '' && safeEqual(tok, control.token);
+  }
+
+  /**
+   * 4.1 (PHASE4.md section 3): the controller's routes. Off: 404. Only the controller token; a host token,
+   * the shared token or a person's cookie gets 403; nothing gets 401. There is no route for anything in
+   * safety rule 2 (decisions, trust, modes, ending, verdicts, dismissing).
+   */
+  function handleControl(req: http.IncomingMessage, res: http.ServerResponse, p: string, url: URL): void {
+    if (!control) {
+      req.resume();
+      return json(res, 404, { error: 'not_found' });
+    }
+    const c = control;
+    const tok = bearer(req);
+    if (!isControllerToken(tok)) {
+      req.resume();
+      const someone = (tok !== '' && ((hostTokens && hostTokens.match(tok) !== null) || (!!opts.token && safeEqual(tok, opts.token)))) || who(req) !== null;
+      return someone ? json(res, 403, { error: 'controller_only' }) : json(res, 401, { error: 'unauthorized' });
+    }
+    c.touch();
+    const method = req.method ?? 'GET';
+    const isGet = method === 'GET' || method === 'HEAD';
+    const want = (m: 'GET' | 'POST'): boolean => {
+      if (m === 'GET' ? isGet : method === 'POST') return true;
+      req.resume();
+      empty(res, 405, { Allow: m === 'GET' ? 'GET, HEAD' : 'POST' });
+      return false;
+    };
+    const send = (r: { status: number; body: unknown }) => {
+      if (!res.headersSent && !res.destroyed) json(res, r.status, r.body);
+    };
+    const withBody = (run: (raw: string) => { status: number; body: unknown } | Promise<{ status: number; body: unknown }>) => {
+      readBody(req, res, CONTROL_BODY_MAX).then((buf) => {
+        if (!buf) return;
+        Promise.resolve(run(buf.toString('utf8'))).then(send, () => send({ status: 500, body: { error: 'internal' } }));
+      });
+    };
+    if (p === '/control/hello') return want('POST') ? withBody((raw) => c.hello(raw)) : undefined;
+    if (p === '/control/status') return want('GET') ? send(c.status()) : undefined;
+    if (p === '/control/places') return want('GET') ? send(c.places()) : undefined;
+    if (p === '/control/launches') return want('POST') ? withBody((raw) => c.launch(raw)) : undefined;
+    const sm = CONTROL_SESSION_RE.exec(p);
+    if (sm) {
+      let id: string;
+      try {
+        id = decodeURIComponent(sm[1]);
+      } catch {
+        req.resume();
+        return empty(res, 400);
+      }
+      if (sm[2] === undefined) return want('GET') ? send(c.sessionDetail(id)) : undefined;
+      return want('POST') ? withBody((raw) => c.steer(id, sm[2] as 'prompt' | 'interrupt', raw)) : undefined;
+    }
+    const qm = CONTROL_QUESTION_RE.exec(p);
+    if (qm) {
+      if (qm[2] === undefined) return want('GET') ? send(c.question(qm[1])) : undefined;
+      return want('POST') ? withBody((raw) => c.answer(qm[1], raw)) : undefined;
+    }
+    void url;
+    req.resume();
+    return json(res, 404, { error: 'not_found' });
   }
 
   /**
@@ -1692,7 +1867,15 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
 
   // Only WebSocket upgrades reach 'upgrade'; any other Upgrade header (e.g. h2c) is served as a plain request, as before 1.3.
   const server = http.createServer({ shouldUpgradeCallback: (req) => /^websocket$/i.test(String(req.headers.upgrade ?? '').trim()) }, handler);
-  server.on('upgrade', (req, socket, head) => live.handleUpgrade(req, socket, head));
+  server.on('upgrade', (req, socket, head) => {
+    // 4.1: the controller's token is refused on the agent socket (and every other route but /control/*).
+    if (control && isControllerToken(bearer(req))) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{"error":"controller_refused"}');
+      socket.destroy();
+      return;
+    }
+    live.handleUpgrade(req, socket, head);
+  });
   // 3.2: requestTimeout is per server, and an audio upload may take minutes; the 30 s limit on every other
   // request is kept by arriveWithin() in handler(). Headers must still arrive within 15 s.
   server.requestTimeout = 0;
@@ -1724,6 +1907,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     decisions.close();
     tools.close();
     reviews.close();
+    control?.close();
     steering.close();
     await live.close();
     await new Promise<void>((resolve) => {
@@ -1747,7 +1931,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
       // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
       oidc?.start();
-      resolve({ port, close, live, decisions, tools, steering, reviews });
+      resolve({ port, close, live, decisions, tools, steering, reviews, control });
     });
   });
 }
