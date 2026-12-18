@@ -500,6 +500,21 @@ function FileDesk(p: {
             </div>
           )}
           <Legend view={view} />
+          {editable && view !== 'source' && (
+            // Said where it is read before the page, not under it: on fyre (18 December 2026) Joe
+            // took Source for the only place to edit.
+            <p class="desk-how" data-how={view}>
+              {view === 'read' ? (
+                <>
+                  <b>To edit:</b> double-click a paragraph, or click the pencil that appears beside it. <b>To comment:</b> select some text. Source edits the whole file.
+                </>
+              ) : (
+                <>
+                  Changes is for reading. <b>To edit or comment,</b> switch to Read (or Source for the whole file).
+                </>
+              )}
+            </p>
+          )}
           {view === 'source' ? (
             <SourceEditor value={cur} readOnly={!editable} onInput={p.setDraft} label={`Source of ${fileLabel(f)}`} />
           ) : view === 'changes' ? (
@@ -532,7 +547,7 @@ function FileDesk(p: {
             {md
               ? 'Read shows paragraphs, headings, emphasis, quotes and scene breaks. No images, tables or links: they show as their characters.'
               : 'A plain text file: shown as paragraphs.'}
-            {editable ? ' Double-click a paragraph (or press Enter on it) to edit it; Source edits the whole file.' : ''}
+            {editable && view === 'read' ? ' With the keyboard: Tab to a paragraph and press Enter to edit it; Esc keeps the change.' : ''}
           </p>
         </div>
       </main>
@@ -692,6 +707,29 @@ function Page(p: {
             {decorate(b, p.marks, p.inserts).map((pc, j) => (
               <PieceEl key={j} pc={pc} src={p.src} onMark={p.onMark} />
             ))}
+            {p.editable && (
+              // The visible way in for the mouse (the keyboard has Enter on the paragraph). It holds
+              // no text and no offsets, so selections and comments on the paragraph are unaffected.
+              <button
+                type="button"
+                class="pg-editbtn"
+                tabIndex={-1}
+                data-edit-block={k}
+                aria-label="Edit this paragraph"
+                title="Edit this paragraph"
+                onMouseUp={(e) => e.stopPropagation()}
+                onDblClick={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  begin(b);
+                }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
+              </button>
+            )}
           </Tag>
         );
       })}

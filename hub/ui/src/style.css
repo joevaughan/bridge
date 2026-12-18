@@ -1079,7 +1079,19 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
 .page .pg-break::after { content: '* * *'; color: #8A93B0; letter-spacing: .5em; font-size: 15px; }
 .page .em { font-style: italic; }
 .page .strong { font-weight: 650; }
-.page .editable { cursor: text; border-radius: 4px; }
+.desk-how { margin: 0; padding: 9px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--text2); font-size: 13.5px; line-height: 1.5; }
+.desk-how b { color: var(--text); font-weight: 600; }
+.page .editable { cursor: text; border-radius: 4px; position: relative; }
+/* The pencil in the page's left margin. The button reaches the paragraph's edge, so the pointer
+   can travel to it without the paragraph losing its hover. */
+.pg-editbtn {
+  position: absolute; left: -46px; top: -2px; width: 46px; height: 36px; padding: 0 12px 0 0; border: 0; background: transparent;
+  display: flex; align-items: center; justify-content: flex-start; cursor: pointer; opacity: 0; user-select: none; color: #39405C;
+}
+.pg-editbtn svg { box-sizing: content-box; padding: 7px; border-radius: 8px; border: 1px solid #C3CAE0; background: #FFFFFF; }
+.pg-editbtn:hover svg { border-color: #6D4FD8; color: #5B3FC4; }
+.page .editable:hover > .pg-editbtn, .page .editable:focus-visible > .pg-editbtn { opacity: 1; }
+@media (hover: none) { .pg-editbtn { opacity: 1; } }
 .page .editable:hover { background: #E2E7F3; box-shadow: 0 0 0 6px #E2E7F3; }
 .page .editable:focus-visible { outline: 2px solid #6D4FD8; outline-offset: 6px; }
 .page .mine { background: #FBBF24; color: #1A1404; border-radius: 3px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
@@ -1143,10 +1155,13 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
 @media (max-width: 1250px) {
   .desk-main { padding: 20px 20px 40px; }
   .page { padding: 36px 40px 32px; }
+  .pg-editbtn { left: -37px; width: 37px; padding-right: 5px; }
 }
 @media (max-width: 900px) {
   .desk { height: auto; }
   .desk-body { flex-direction: column; }
   .desk-side { max-width: none; border-left: 0; border-top: 1px solid #222C52; }
   .page { padding: 28px 22px; font-size: 17px; }
+  /* No margin left for the pencil: double-click (or Enter) edits, as the line above the page says. */
+  .pg-editbtn { display: none; }
 }

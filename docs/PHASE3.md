@@ -156,11 +156,16 @@ What to do: <one of the three sentences below>
 
 - Approved, no edits: `Nothing to apply. Carry on.`
 - Any edits: `Apply his edits to your files exactly (review_file returns his
-  full text of a file), then carry on.` If the verdict is `CHANGES REQUESTED`
-  or `REJECTED`: `…then address his note and comments, and submit the new
+  full text of a file), then carry on.` If the verdict is `CHANGES
+  REQUESTED`: `…then address his note and comments, and submit the new
   version with revises="<id>".`
-- Changes requested or rejected, no edits: `Address his note and comments,
-  then submit the new version with revises="<id>".`
+- Changes requested, no edits: `Address his note and comments, then submit
+  the new version with revises="<id>".`
+- Rejected: `Joe rejected this. Tell him in the conversation what you will
+  do next, and do not submit it again unless he asks; if he does, pass
+  revises="<id>".` With edits, the sentence about applying them comes first.
+  (Until the fyre proof of 18 December 2026 a rejection told the model to
+  resubmit, as changes requested does.)
 - For each edited file the server compares the file on disk **now** with the
   SHA-256 it submitted. If it differs, the file's line reads `<path>: he
   changed this file, and YOUR COPY HAS CHANGED since you submitted it. Merge
@@ -450,3 +455,28 @@ violation).
   shown as its source characters. Fonts: Literata is bundled (latin,
   latin-ext). New packages: `diff`, `@fontsource-variable/literata`.
 
+
+## 7. Proven on fyre (18 December 2026)
+
+`docs/PROOF-3.1-fyre.md`, Results: real Claude Code 2.1.352 on Windows.
+Every tool step passed: five kinds of path outside the folder refused with
+no permission dialog; Esc cancels a waiting review; a verdict 47 minutes
+after the submit woke the session within a second, with no key pressed
+(Claude Code moves the call to the background at 120 s and delivers the
+result as a task notification); Joe's edit applied from the diff; a verdict
+given after `/exit` collected by a new session with `review_result`. Not
+exercised with real Claude Code: a comment (none was made).
+
+Changed because of the proof:
+
+- A pending review whose session has **ended** is shown by itself in Needs
+  you. The hub still lists an ended session, but it has no card, so the
+  review was counted and shown nowhere in the bar.
+- **How to edit is said above the page**, and a pencil appears beside a
+  paragraph under the pointer. Joe took Source for the only place to edit.
+- The result of a **rejected** review no longer tells the model to resubmit
+  (section 2.5).
+
+Worth knowing: in a session in manual permission mode, applying Joe's edit
+raises Claude Code's ordinary edit permission dialog, and so a permission
+card on the Bridge.
