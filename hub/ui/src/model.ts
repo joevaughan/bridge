@@ -231,6 +231,9 @@ export function ribbonPhrase(it: TimelineItem): string {
       return it.summary ? `${actor} ended (${it.summary})` : `${actor} ended`;
     case 'dismissed':
       return `${actor} dismissed`;
+    case 'interrupted':
+      // 4.1: an interrupt from the Bridge is on the timeline; a person's reads like the card does.
+      return `${actor} interrupted from the Bridge`;
     default:
       return tail(actor);
   }
