@@ -28,22 +28,29 @@ Stdlib only; Python 3.9+; Linux, macOS and Windows.
 """
 from __future__ import annotations
 
+import array
 import difflib
 import hashlib
+import http.client
 import importlib.util
 import json
+import math
 import ntpath
 import os
 import re
+import shutil
 import signal
+import ssl
 import stat
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from urllib.parse import quote
+import wave
+from urllib.parse import quote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_NAME = "mcp.log"
@@ -52,7 +59,7 @@ SERVER_VERSION = "3.1.0"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LINE_MAX = 4 * 1024 * 1024
 FLAGS = ("--host", "--token", "--token-file", "--config", "--progress-interval", "--give-up", "--http-timeout",
-         "--backoff-max")
+         "--backoff-max", "--media-timeout")
 
 PROGRESS_INTERVAL = 25.0
 GIVE_UP = 300.0           # 5 minutes without any successful contact
@@ -92,6 +99,26 @@ REVIEW_POST_TIMEOUT = 30.0
 RESULT_MAX = 60000
 NOTE_MAX, COMMENT_MAX, QUOTE_MAX = 4000, 2000, 200
 FILE_LINES_MAX = 2000
+PIECE = 1024 * 1024                      # files are read and sent in pieces of this size
+AUDIO_FORMATS = ("wav", "ogg", "oga", "opus", "mp3", "flac", "m4a")
+AUDIO_FILES_MAX = 4
+AUDIO_FILE_BYTES = 256 * 1024 * 1024
+AUDIO_TOTAL_BYTES = 512 * 1024 * 1024
+TIMELINE_BYTES = 512 * 1024
+CUES_MAX, CUE_TEXT_MAX, CUE_WHO_MAX = 2000, 2000, 80
+CUE_KINDS = ("line", "sfx", "music", "other")
+CUE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+PEAKS_N = 2000
+FFMPEG_RATE = 8000
+PEAK_BLOCK = 80                          # 10 ms at 8 kHz
+MAX_PEAK_BLOCKS = 6 * 3600 * 100 + 100   # six hours of 10 ms blocks
+MAX_DURATION = 6 * 3600
+MEDIA_TIMEOUT = 120.0
+UPLOAD_RETRIES = 2
+EDIT_KINDS = {"note": "NOTE", "cut": "CUT", "fade_in": "FADE IN", "fade_out": "FADE OUT",
+              "line_note": "NOTE ON THE LINE", "rerender": "RE-RENDER"}
+LINE_EDITS = ("line_note", "rerender")
+COVERS_NAMED, COVER_TEXT_MAX = 6, 120
 VERDICTS = {"approved": "APPROVED", "changes": "CHANGES REQUESTED", "rejected": "REJECTED"}
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
@@ -114,7 +141,13 @@ REFUSALS = {
     "too_many": "is one file too many: at most 10 files",
     "not_text": "is not UTF-8 text, or contains a NUL byte",
     "duplicate": "names a file already named earlier in files",
+    "not_audio": "is not audio of the kind its name says",
+    "bad_timeline": "is not a timeline the Bridge can read",
 }
+AUDIO_TEXT = "%s is audio: there is no text to return. His edit list is in the review's result."
+AUDIO_NOT_SENT = "The audio could not be sent to the Bridge (%s), so nothing was submitted for review."
+AUDIO_STORE_FULL = ("The Bridge has no room for more audio just now (store_full), so nothing was submitted for "
+                    "review. Tell Joe in the conversation.")
 
 INSTRUCTIONS = (
     "The Bridge is Joe's screen for all his Claude Code sessions on all his machines. He may not be "
@@ -124,7 +157,8 @@ INSTRUCTIONS = (
     "titles and summaries for someone who has not read this session. Use ask when you need his "
     "decision to continue, and put what he needs to answer into context. "
     "Use submit_for_review when a piece of writing is ready for him to read and judge (a chapter, a "
-    "script, a document); not for code and not for questions. Say in its ask what he should check. "
+    "script, a document), or audio to hear (a mix, a master, with an optional timeline); not for code "
+    "and not for questions. Say in its ask what he should check. "
     "After ask or submit_for_review, stop and wait: do not carry on with work that depends on the "
     "answer; it arrives by itself, possibly much later. When a verdict comes back with his edits, "
     "apply them before anything else. When you send a new version of something he has reviewed, "
@@ -152,10 +186,12 @@ ASK_DESCRIPTION = (
 )
 
 SUBMIT_DESCRIPTION = (
-    "Hand Joe a piece of writing (a chapter, a script, a document) to read and judge on the Bridge, "
-    "and wait for his verdict. Not for code and not for questions (use ask). title: one line naming "
-    "it. ask: what he should check. files: 1 to 10 text files inside this session's folder, each "
-    "{path, optional label}; they are read once, now, and nothing is written. revises: the id of his "
+    "Hand Joe a piece of writing (a chapter, a script, a document) or audio (a mix, a master) to judge "
+    "on the Bridge, and wait for his verdict. Not for code and not for questions (use ask). title: one "
+    "line naming it. ask: what he should check. files: 1 to 10 files inside this session's folder, each "
+    "{path, optional label}; at most 4 audio files (.wav .ogg .oga .opus .mp3 .flac .m4a), each with an "
+    "optional timeline: the path of a JSON list of cues {id?, start, end, kind: line|sfx|music|other, "
+    "who?, text} saying what is heard when. Files are read once, now, and nothing is written. revises: the id of his "
     "earlier review when this is a new version of the same work. After calling it, stop and wait. Do "
     "not continue with work that depends on the verdict. The verdict arrives by itself, possibly much "
     "later; if the call moves to the background, end your turn and you will be woken. It brings his "
@@ -170,7 +206,7 @@ RESULT_DESCRIPTION = (
 )
 
 FILE_DESCRIPTION = (
-    "Read Joe's edited text of one file of a review, when applying his diff is awkward. review: the "
+    "Read Joe's edited text of one text file of a review, when applying his diff is awkward. review: the "
     "review id. path: the file's path as the verdict shows it. from_line and max_lines page through "
     "long files (at most 2000 lines a call). Says so when he did not edit the file."
 )
@@ -235,13 +271,17 @@ TOOLS = [
                         "description": "What Joe should check, in plain words"},
                 "files": {
                     "type": "array", "minItems": 1, "maxItems": REVIEW_FILES_MAX,
-                    "description": "The text files to review, 1 to 10, each at most 512 KB of UTF-8 text",
+                    "description": "The files to review, 1 to 10: text (at most 512 KB each) or audio "
+                                   "(at most 4, 256 MiB each)",
                     "items": {"type": "object",
                               "properties": {"path": {"type": "string",
                                                       "description": "Absolute, or relative to this session's folder; "
                                                                      "must be inside that folder"},
                                              "label": {"type": "string", "maxLength": FILE_LABEL_MAX,
-                                                       "description": "Optional: a few words naming the file"}},
+                                                       "description": "Optional: a few words naming the file"},
+                                             "timeline": {"type": "string",
+                                                          "description": "Audio only, optional: path of a JSON "
+                                                                         "timeline of cues for this file"}},
                               "required": ["path"], "additionalProperties": False},
                 },
                 "revises": {"type": "string",
@@ -414,6 +454,7 @@ class Server:
         self.give_up = self._num("--give-up", GIVE_UP, 0.1, GIVE_UP)
         self.http_timeout = self._num("--http-timeout", HTTP_TIMEOUT, 0.1, HTTP_TIMEOUT)
         self.backoff_max = self._num("--backoff-max", BACKOFF_MAX, 0.01, BACKOFF_MAX)
+        self.media_timeout = self._num("--media-timeout", MEDIA_TIMEOUT, 0.1, MEDIA_TIMEOUT)  # tests may only shorten
         self.bd = None
         self.hub = None
         self.why_off = None
@@ -612,20 +653,10 @@ class Server:
             self.log(name, "invalid arguments")
             return self.result(rid, "Invalid arguments: %s." % exc, is_error=True)
         if name == "submit_for_review":
-            try:
-                files, total = read_review_files(checked["entries"], self.folder())
-            except PathRefused as exc:
-                self.log(name, "refused: %s, %d files" % (exc.code, len(checked["entries"])))
-                return self.result(rid, 'Nothing was submitted for review: "%s" %s (%s). Fix that and call '
-                                        'submit_for_review again.'
-                                   % (clean(exc.path, PATH_MAX, one_line=True), REFUSALS[exc.code], exc.code),
-                                   is_error=True)
+            # Reading (and hashing audio, which can take a while) happens in the review's own thread,
+            # so this loop keeps reading the input (a cancel, a ping) meanwhile.
             body = dict({"v": 1}, **self.identity(meta))
-            review = Review(self, rid, body, checked, files, total, meta.get("progressToken"))
-            if len(json.dumps(review.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > REVIEW_BODY_MAX:
-                self.log(name, "refused: too_large (body), %d files, %d bytes" % (len(files), total))
-                return self.result(rid, "Nothing was submitted for review: the files together are too large to send "
-                                        "(too_large). Submit fewer or smaller files.", is_error=True)
+            review = Review(self, rid, body, checked, meta.get("progressToken"))
             with self.state_lock:
                 self.asks[rid] = review
             review.thread.start()
@@ -711,6 +742,8 @@ class Server:
 
     def run_review_file(self, checked):
         rid, path = checked["review"], checked["path"]
+        if audio_format(path):
+            return AUDIO_TEXT % path, "audio file, review %s" % rid[:8]
         try:
             ans = self.hub_call("GET", "/hooks/review/%s/file?path=%s" % (rid, quote(path, safe="")), None,
                                 REVIEW_POST_TIMEOUT, REVIEW_ANSWER_BYTES)
@@ -726,6 +759,91 @@ class Server:
             raise ValueError("malformed")
         return (page_text(ans["edited_text"], checked["from_line"], checked["max_lines"], path),
                 "edited text, review %s" % rid[:8])
+
+    def put_audio(self, review, pos):
+        """PUT one audio file's bytes, streamed from disk in 1 MiB pieces (PHASE3 9.2). Returns the
+        positions the hub still needs (None when it did not say); raises UploadFailed.
+
+        http.client, not urllib, so the body can be streamed: certificates are checked
+        (create_default_context), no proxy is used and no redirect is followed, as for every other call."""
+        target, rel, sha, size = review.sources[pos]
+        folder = self.folder()
+        try:  # the same rules again: the path must still lead to the same place, as a regular file
+            again, _ = place(rel, folder, os.path, os.path.realpath)
+            if again != target:
+                raise PathRefused("outside_folder")
+            fd, st = open_checked(target, AUDIO_FILE_BYTES)
+        except PathRefused:
+            raise UploadFailed("the file can no longer be read", final=True)
+        if st.st_size != size:
+            os.close(fd)
+            raise UploadFailed("the file changed after it was read", final=True)
+        hub = self.hub
+        u = urlsplit(hub.base)
+        path = (u.path.rstrip("/") or "") + "/hooks/review/%s/files/%d/content" % (review.id, pos)
+        if u.scheme == "https":
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=self.http_timeout,
+                                               context=ssl.create_default_context())
+        else:  # http only for localhost / 127.0.0.1 (the decide hook's URL rules)
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=self.http_timeout)
+        start = review.sent
+        h = hashlib.sha256()
+        try:
+            try:
+                conn.putrequest("PUT", path, skip_accept_encoding=True)
+                for k, v in hub.headers.items():
+                    conn.putheader(k, v)
+                conn.putheader("Content-Type", "application/octet-stream")
+                conn.putheader("Content-Length", str(size))
+                conn.putheader("X-Bridge-Sha256", sha)
+                conn.endheaders()
+                left = size
+                while left > 0:
+                    if review.stop.is_set():
+                        raise UploadFailed("cancelled", final=True)
+                    piece = os.read(fd, min(PIECE, left))
+                    if not piece:
+                        raise UploadFailed("the file changed while it was being sent", final=True)
+                    h.update(piece)
+                    conn.send(piece)
+                    left -= len(piece)
+                    review.sent += len(piece)
+                resp = conn.getresponse()
+                status = resp.status
+                raw = resp.read(64 * 1024)
+            except UploadFailed:
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                review.sent = start
+                raise UploadFailed("network: %s" % type(exc).__name__)
+        finally:
+            os.close(fd)
+            conn.close()
+        if h.hexdigest() != sha:
+            raise UploadFailed("the file changed while it was being sent", final=True)
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        code = body.get("error") if isinstance(body.get("error"), str) else ""
+        if status == 200 or status == 409:  # 409: the hub no longer needs it
+            try:
+                return review.need_of(body) if "need" in body else None
+            except ValueError:
+                raise UploadFailed("the Bridge asked for a file that is not audio of this review", final=True)
+        review.sent = start
+        if status == 507 or code == "store_full":
+            raise UploadFailed("store_full", final=True, text=AUDIO_STORE_FULL)
+        if status == 413 or code == "too_large":
+            raise UploadFailed("too_large: the Bridge would not take a file this size", final=True)
+        if status == 400 and code == "mismatch":
+            raise UploadFailed("the bytes did not match what was read")
+        if 400 <= status < 500 and status not in (408, 429):
+            raise UploadFailed("HTTP %d%s" % (status, (" " + code) if re.fullmatch(r"[a-z_]{1,40}", code or "") else ""),
+                               final=True)
+        raise UploadFailed("HTTP %d" % status)
 
     def gone_review(self, review_id):
         """Tell the hub a cancelled review is gone. Returns the hub's state for it, or None."""
@@ -814,7 +932,8 @@ class Server:
                     mins = int((now - a.started) // 60)
                     self.send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
                         "progressToken": a.token, "progress": a.progress,
-                        "message": getattr(a, "progress_text", "Waiting for Joe's answer on the Bridge (%d min)") % mins}})
+                        "message": a.progress_message(mins) if hasattr(a, "progress_message") else
+                        "Waiting for Joe's answer on the Bridge (%d min)" % mins}})
 
     # ---- end of input
 
@@ -992,10 +1111,11 @@ class Ask:
 # --------------------------------------------------------------------------- text review: reading files (PHASE3 2.4)
 
 class PathRefused(Exception):
-    def __init__(self, code, path=""):
+    def __init__(self, code, path="", why=None):
         super().__init__(code)
         self.code = code
         self.path = path
+        self.why = why  # words for the model when REFUSALS[code] is not precise enough
 
 
 def _has_controls(text: str) -> bool:
@@ -1056,8 +1176,9 @@ def _same_file_key(path, pm):
     return pm.normcase(path)
 
 
-def read_file(path, cap):
-    """The bytes of a regular file of at most `cap` bytes, or PathRefused."""
+def open_checked(path, cap):
+    """An fd on a regular file of at most `cap` bytes, and its stat; or PathRefused. Links in the last
+    component are not followed (the path is already resolved), and the file opened must be the one checked."""
     try:
         st = os.stat(path)
     except OSError:
@@ -1073,11 +1194,22 @@ def read_file(path, cap):
         raise PathRefused("not_a_file")
     try:
         fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
-            raise PathRefused("not_a_file")  # swapped between the check and the open
+    except OSError:
+        os.close(fd)
+        raise PathRefused("not_a_file")
+    if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+        os.close(fd)
+        raise PathRefused("not_a_file")  # swapped between the check and the open
+    return fd, fst
+
+
+def read_file(path, cap):
+    """The bytes of a regular file of at most `cap` bytes, or PathRefused. Only for text (small) files."""
+    fd, _ = open_checked(path, cap)
+    try:
         chunks, n = [], 0
         while n <= cap:
-            b = os.read(fd, min(1 << 20, cap + 1 - n))
+            b = os.read(fd, min(PIECE, cap + 1 - n))
             if not b:
                 break
             chunks.append(b)
@@ -1109,29 +1241,358 @@ def decode_text(data: bytes):
     return text, eol
 
 
-def read_review_files(entries, folder, pm=os.path, realpath=os.path.realpath):
-    """Read every file named, by the rules of PHASE3 2.4. Returns (files, total_bytes) or PathRefused."""
+# --------------------------------------------------------------------------- audio (PHASE3 9.1)
+
+def audio_format(name: str):
+    """The format an audio file's name claims ("wav", "ogg", …), or None for text."""
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name.rsplit("/", 1)[-1] else ""
+    return ext if ext in AUDIO_FORMATS else None
+
+
+def magic_ok(fmt: str, head: bytes) -> bool:
+    if fmt == "wav":
+        return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if fmt in ("ogg", "oga", "opus"):
+        return head[:4] == b"OggS"
+    if fmt == "flac":
+        return head[:4] == b"fLaC"
+    if fmt == "mp3":
+        return head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
+    if fmt == "m4a":
+        return head[4:8] == b"ftyp"
+    return False
+
+
+def hash_audio(path, fmt, cap):
+    """(sha256 hex, bytes) of an audio file, read in 1 MiB pieces (never whole); PathRefused for
+    a file that is not what its name says."""
+    fd, st = open_checked(path, cap)
+    h, n, head = hashlib.sha256(), 0, b""
+    try:
+        while True:
+            b = os.read(fd, PIECE)
+            if not b:
+                break
+            if len(head) < 12:
+                head += b[:12 - len(head)]
+            h.update(b)
+            n += len(b)
+            if n > cap:
+                raise PathRefused("too_large")
+    except OSError:
+        raise PathRefused("not_a_file")
+    finally:
+        os.close(fd)
+    if not magic_ok(fmt, head):
+        raise PathRefused("not_audio")
+    return h.hexdigest(), n
+
+
+def _scale(v: int) -> int:
+    return max(-127, min(127, int(round(v * 127 / 32768.0))))
+
+
+def _pcm16(raw: bytes) -> array.array:
+    a = array.array("h")
+    a.frombytes(raw[:len(raw) - len(raw) % 2])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return a
+
+
+def wav_info(path):
+    """(duration or None, peaks or None) from the standard library. Duration for any WAV `wave`
+    reads; peaks only for 16-bit PCM. Never raises."""
+    try:
+        fd, _ = open_checked(path, AUDIO_FILE_BYTES)
+    except PathRefused:
+        return None, None
+    try:
+        with os.fdopen(fd, "rb") as fh, wave.open(fh, "rb") as w:
+            frames, rate, ch, width = w.getnframes(), w.getframerate(), w.getnchannels(), w.getsampwidth()
+            duration = round(frames / float(rate), 3) if frames and rate else None
+            if not frames or width != 2 or w.getcomptype() != "NONE":
+                return duration, None
+            mins, maxs = [], []
+            for i in range(PEAKS_N):
+                a, b = i * frames // PEAKS_N, (i + 1) * frames // PEAKS_N
+                if b <= a:  # fewer frames than buckets: the nearest frame
+                    a, b = min(a, frames - 1), min(a, frames - 1) + 1
+                if w.tell() != a:
+                    w.setpos(a)
+                s = _pcm16(w.readframes(b - a))
+                if not s:
+                    return duration, None
+                mins.append(_scale(min(s)))
+                maxs.append(_scale(max(s)))
+            return duration, {"v": 1, "n": PEAKS_N, "min": mins, "max": maxs}
+    except Exception:
+        return None, None
+
+
+# The only programs this server ever starts: ffprobe and ffmpeg, found on PATH, with fixed argument
+# lists. Nothing the model sends reaches them except the file's path, already resolved and checked,
+# passed as "file:<absolute path>" so it can be neither an option nor another protocol.
+MEDIA_PROGRAMS = ("ffprobe", "ffmpeg")
+
+
+def media_program(name):
+    if name not in MEDIA_PROGRAMS:
+        raise ValueError("not a media program")
+    found = shutil.which(name)
+    if not found:
+        return None
+    if os.name == "nt" and not found.lower().endswith(".exe"):
+        return None  # a .bat/.cmd would run through cmd.exe
+    return found
+
+
+def media_argv(name, path):
+    exe = media_program(name)
+    if exe is None:
+        return None
+    src = "file:" + path
+    if name == "ffprobe":
+        return [exe, "-v", "error", "-show_entries", "format=duration", "-of",
+                "default=noprint_wrappers=1:nokey=1", "-i", src]
+    return [exe, "-nostdin", "-v", "error", "-i", src, "-vn", "-ac", "1", "-ar", str(FFMPEG_RATE),
+            "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"]
+
+
+def run_media(name, path, consume, timeout):
+    """Run ffprobe or ffmpeg on `path`; feed its stdout to consume(chunk). Killed after `timeout`.
+    Returns True when the program ended by itself with status 0. Never raises."""
+    argv = media_argv(name, path)
+    if argv is None:
+        return False
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        return False
+    timer = threading.Timer(timeout, proc.kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        while True:
+            b = proc.stdout.read(64 * 1024)
+            if not b:
+                break
+            if consume(b) is False:
+                proc.kill()
+                break
+        code = proc.wait()
+        return timer.is_alive() and code == 0
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False
+    finally:
+        timer.cancel()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def ffprobe_duration(path, timeout):
+    out = bytearray()
+
+    def take(b):
+        out.extend(b)
+        return len(out) <= 4096
+    if not run_media("ffprobe", path, take, timeout):
+        return None
+    try:
+        d = float(out.decode("ascii").strip().splitlines()[0])
+    except Exception:
+        return None
+    return round(d, 3) if math.isfinite(d) and d > 0 else None
+
+
+def ffmpeg_peaks(path, timeout):
+    """(duration, peaks) from ffmpeg's mono 16-bit 8 kHz PCM, read through a pipe in blocks of
+    10 ms (only the blocks' lowest and highest samples are kept)."""
+    mins, maxs = array.array("h"), array.array("h")
+    state = {"left": b"", "samples": 0, "cur": array.array("h")}
+
+    def take(b):
+        raw = state["left"] + b
+        cut_at = len(raw) - len(raw) % 2
+        state["left"] = raw[cut_at:]
+        cur = state["cur"]
+        cur.extend(_pcm16(raw[:cut_at]))
+        whole = len(cur) - len(cur) % PEAK_BLOCK
+        for i in range(0, whole, PEAK_BLOCK):
+            block = cur[i:i + PEAK_BLOCK]
+            mins.append(min(block))
+            maxs.append(max(block))
+        state["samples"] += whole
+        state["cur"] = cur[whole:]
+        return len(mins) < MAX_PEAK_BLOCKS
+    if not run_media("ffmpeg", path, take, timeout):
+        return None, None
+    cur = state["cur"]
+    if cur:
+        mins.append(min(cur))
+        maxs.append(max(cur))
+        state["samples"] += len(cur)
+    nb = len(mins)
+    if not nb:
+        return None, None
+    lo, hi = [], []
+    for i in range(PEAKS_N):
+        a, b = i * nb // PEAKS_N, (i + 1) * nb // PEAKS_N
+        if b <= a:
+            a, b = min(a, nb - 1), min(a, nb - 1) + 1
+        lo.append(_scale(min(mins[a:b])))
+        hi.append(_scale(max(maxs[a:b])))
+    return round(state["samples"] / float(FFMPEG_RATE), 3), {"v": 1, "n": PEAKS_N, "min": lo, "max": hi}
+
+
+def media_info(path, fmt, timeout):
+    """(duration, peaks), each None when it cannot be worked out here (the browser then does it)."""
+    duration = peaks = None
+    if fmt == "wav":
+        duration, peaks = wav_info(path)
+    if duration is None:
+        duration = ffprobe_duration(path, timeout)
+    if peaks is None:
+        d2, peaks = ffmpeg_peaks(path, timeout)
+        if duration is None:
+            duration = d2
+    if duration is not None and not 0 < duration <= MAX_DURATION:
+        duration = None
+    return duration, peaks
+
+
+def parse_timeline(text):
+    """The cues of a timeline file, sorted by start; ValueError with the first reason, in words."""
+    try:
+        cues = json.loads(text, object_pairs_hook=_no_dup_keys, parse_constant=_no_constant)
+    except ValueError as exc:
+        raise ValueError("it is not valid JSON (%s)" % str(exc).split(":")[0])
+    if not isinstance(cues, list):
+        raise ValueError("it must be a JSON list of cues")
+    if len(cues) > CUES_MAX:
+        raise ValueError("it has %d cues; at most %d" % (len(cues), CUES_MAX))
+    out, ids = [], set()
+    for i, c in enumerate(cues, 1):
+        where = "cue %d" % i
+        if not isinstance(c, dict):
+            raise ValueError("%s is not an object" % where)
+        start, end = c.get("start"), c.get("end")
+        for k, v in (("start", start), ("end", end)):
+            if type(v) not in (int, float) or not math.isfinite(v):
+                raise ValueError("%s: %s must be a number of seconds" % (where, k))
+        if not 0 <= start < end:
+            raise ValueError("%s: start must be at least 0 and less than end" % where)
+        if c.get("kind") not in CUE_KINDS:
+            raise ValueError("%s: kind must be line, sfx, music or other" % where)
+        text_ = c.get("text")
+        if not isinstance(text_, str):
+            raise ValueError("%s: text must be a string" % where)
+        if len(cut(text_, CUE_TEXT_MAX)) != len(text_):
+            raise ValueError("%s: text is longer than %d characters" % (where, CUE_TEXT_MAX))
+        cue = {"start": start, "end": end, "kind": c["kind"], "text": clean(text_, CUE_TEXT_MAX)}
+        who = c.get("who")
+        if who is not None:
+            if not isinstance(who, str) or len(cut(who, CUE_WHO_MAX)) != len(who):
+                raise ValueError("%s: who must be a string of at most %d characters" % (where, CUE_WHO_MAX))
+            cue["who"] = clean(who, CUE_WHO_MAX, one_line=True)
+        cid = c.get("id")
+        if cid is not None:
+            if not isinstance(cid, str) or not CUE_ID_RE.fullmatch(cid):
+                raise ValueError("%s: id must be 1 to 64 characters of letters, digits, '.', '_' or '-'" % where)
+            if cid in ids:
+                raise ValueError("%s: id %s is used twice" % (where, cid))
+            ids.add(cid)
+            cue["id"] = cid
+        out.append(cue)
+    out.sort(key=lambda q: q["start"])
+    return out
+
+
+def _no_dup_keys(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("a key appears twice")
+        d[k] = v
+    return d
+
+
+def _no_constant(name):
+    raise ValueError("NaN or Infinity")
+
+
+def read_review_files(entries, folder, pm=os.path, realpath=os.path.realpath, timeout=MEDIA_TIMEOUT):
+    """Read every file named, by the rules of PHASE3 2.4 and 9.1. Returns (files, total_bytes, sources)
+    where sources maps an audio file's position to (resolved path, relative path, sha256, bytes);
+    or PathRefused. Audio is hashed in pieces; duration and peaks are worked out after every file passed."""
     if len(entries) > REVIEW_FILES_MAX:
         raise PathRefused("too_many", entries[REVIEW_FILES_MAX]["path"])
-    seen, out, total = set(), [], 0
-    for e in entries:
+    seen, out, total, text_total, audio_total, audio_n, sources = set(), [], 0, 0, 0, 0, {}
+    for pos, e in enumerate(entries):
         try:
             target, rel = place(e["path"], folder, pm, realpath)
             key = _same_file_key(target, pm)
             if key in seen:
                 raise PathRefused("duplicate")
             seen.add(key)
-            data = read_file(target, REVIEW_FILE_BYTES)
-            total += len(data)
-            if total > REVIEW_TOTAL_BYTES:
-                raise PathRefused("too_large")
-            text, eol = decode_text(data)
+            fmt = audio_format(rel)
+            if fmt is None:
+                if e.get("timeline"):
+                    raise PathRefused("bad_timeline", why="a timeline is only for an audio file")
+                data = read_file(target, REVIEW_FILE_BYTES)
+                text_total += len(data)
+                if text_total > REVIEW_TOTAL_BYTES:
+                    raise PathRefused("too_large", why="makes the text files together larger than 2 MB")
+                text, eol = decode_text(data)
+                total += len(data)
+                out.append({"kind": "text", "path": rel, "label": e["label"],
+                            "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "eol": eol, "text": text})
+                continue
+            audio_n += 1
+            if audio_n > AUDIO_FILES_MAX:
+                raise PathRefused("too_many", why="is a fifth audio file: at most 4 in a review")
+            try:
+                sha, n = hash_audio(target, fmt, AUDIO_FILE_BYTES)
+            except PathRefused as exc:
+                if exc.code == "too_large":
+                    exc.why = "is larger than 256 MiB"
+                elif exc.code == "not_audio":
+                    exc.why = "does not begin as a .%s file does, so it is not that kind of audio" % fmt
+                raise
+            audio_total += n
+            if audio_total > AUDIO_TOTAL_BYTES:
+                raise PathRefused("too_large", why="makes the audio files together larger than 512 MiB")
+            total += n
         except PathRefused as exc:
             exc.path = e["path"]
             raise
-        out.append({"path": rel, "label": e["label"], "sha256": hashlib.sha256(data).hexdigest(),
-                    "bytes": len(data), "eol": eol, "text": text})
-    return out, total
+        cues = None
+        if e.get("timeline"):
+            try:
+                ttarget, _ = place(e["timeline"], folder, pm, realpath)
+                ttext, _ = decode_text(read_file(ttarget, TIMELINE_BYTES))
+                try:
+                    cues = parse_timeline(ttext)
+                except ValueError as exc:
+                    raise PathRefused("bad_timeline", why="is not a timeline the Bridge can read: %s" % exc)
+            except PathRefused as exc:
+                exc.path = e["timeline"]
+                if exc.code == "too_large":
+                    exc.why = "is larger than 512 KB, the limit for a timeline"
+                raise
+        out.append({"kind": "audio", "path": rel, "label": e["label"], "sha256": sha, "bytes": n, "format": fmt,
+                    "duration": None, "peaks": None, "timeline": cues})
+        sources[pos] = (target, rel, sha, n)
+    for pos, (target, _, _, _) in sources.items():
+        out[pos]["duration"], out[pos]["peaks"] = media_info(target, out[pos]["format"], timeout)
+    return out, total, sources
 
 
 def current_sha(rel, folder):
@@ -1161,7 +1622,10 @@ def check_submit(args) -> dict:
         if label is not None and not isinstance(label, str):
             raise BadArguments("a file's label must be a string")
         label = clean(label, FILE_LABEL_MAX, one_line=True) if label else ""
-        entries.append({"path": f["path"], "label": label or None})
+        timeline = f.get("timeline")
+        if timeline is not None and timeline != "" and not isinstance(timeline, str):
+            raise BadArguments("a file's timeline must be a path")
+        entries.append({"path": f["path"], "label": label or None, "timeline": timeline or None})
     revises = args.get("revises")
     if revises is not None and revises != "":
         if not isinstance(revises, str) or not UUID_RE.fullmatch(revises):
@@ -1184,6 +1648,71 @@ def _review_id(args, required=True):
 
 
 # --------------------------------------------------------------------------- text review: the result (PHASE3 2.5)
+
+def _num(v):
+    return type(v) in (int, float) and math.isfinite(v)
+
+
+def _hub_cues(timeline):
+    """The timeline the hub sends back, kept only as far as it is well formed (it only names cues)."""
+    if not isinstance(timeline, list):
+        return []
+    out = []
+    for c in timeline[:CUES_MAX]:
+        if not (isinstance(c, dict) and _num(c.get("start")) and _num(c.get("end"))):
+            return []
+        who, cid, text = c.get("who"), c.get("id"), c.get("text")
+        out.append({"start": c["start"], "end": c["end"],
+                    "kind": c.get("kind") if c.get("kind") in CUE_KINDS else "other",
+                    "who": clean(who, CUE_WHO_MAX, one_line=True) if isinstance(who, str) else "",
+                    "id": cid if isinstance(cid, str) and CUE_ID_RE.fullmatch(cid) else "",
+                    "text": clean(text, CUE_TEXT_MAX, one_line=True) if isinstance(text, str) else ""})
+    return out
+
+
+def _audio_edit(e, cues):
+    """One edit of an audio file's edit list, or None when malformed.
+
+    A line edit's cue may come as an object {"index"?, "id"?, "who"?, "text"?, "start"?, "end"?}
+    or as an index into the file's timeline."""
+    if not isinstance(e, dict) or e.get("kind") not in EDIT_KINDS:
+        return None
+    kind, text = e["kind"], e.get("text")
+    if text is not None and not isinstance(text, str):
+        return None
+    start, end = e.get("start"), e.get("end")
+    out = {"kind": kind, "text": clean(text, CUE_TEXT_MAX, one_line=True) if text else "",
+           "cue_id": "", "who": "", "line": ""}
+    if kind in LINE_EDITS:
+        cue = e.get("cue")
+        found = None
+        if type(cue) is int and 0 <= cue < len(cues):
+            found = cues[cue]
+        elif isinstance(cue, dict):
+            found = {"id": cue.get("id"), "who": cue.get("who"), "text": cue.get("text"),
+                     "start": cue.get("start"), "end": cue.get("end")}
+            if type(cue.get("index")) is int and 0 <= cue["index"] < len(cues):
+                found = dict(cues[cue["index"]], **{k: v for k, v in found.items() if v is not None})
+        elif cue is not None:
+            return None
+        if found:
+            cid, who, line = found.get("id"), found.get("who"), found.get("text")
+            out["cue_id"] = cid if isinstance(cid, str) and CUE_ID_RE.fullmatch(cid) else ""
+            out["who"] = clean(who, CUE_WHO_MAX, one_line=True) if isinstance(who, str) else ""
+            out["line"] = clean(line, CUE_TEXT_MAX, one_line=True) if isinstance(line, str) else ""
+            if not _num(start) and _num(found.get("start")):
+                start = found["start"]
+            if not _num(end) and _num(found.get("end")):
+                end = found["end"]
+        if not _num(start) or start < 0:
+            return None
+        out["start"], out["end"] = start, end if _num(end) else None
+    else:
+        if not (_num(start) and _num(end) and 0 <= start < end):
+            return None
+        out["start"], out["end"] = start, end
+    return out
+
 
 def parse_verdict(ans):
     """The hub's `answered` object checked field by field; None when malformed."""
@@ -1209,14 +1738,31 @@ def parse_verdict(ans):
                    "quote": clean(c["quote"], QUOTE_MAX, one_line=True), "text": clean(c["text"], COMMENT_MAX)})
     fs = []
     for f in files:
-        if not isinstance(f, dict) or not isinstance(f.get("path"), str) or type(f.get("edited")) is not bool:
+        if not isinstance(f, dict) or not isinstance(f.get("path"), str):
+            return None
+        path = clean(f["path"], PATH_MAX, one_line=True)
+        if f.get("kind") == "audio":
+            edits = f.get("edits") or []
+            if not isinstance(edits, list):
+                return None
+            cues = _hub_cues(f.get("timeline"))
+            es = []
+            for e in edits:
+                x = _audio_edit(e, cues)
+                if x is None:
+                    return None
+                es.append(x)
+            es.sort(key=lambda x: x["start"])  # in order of time (a stable sort keeps his order on ties)
+            fs.append({"path": path, "kind": "audio", "edited": False, "edits": es, "cues": cues})
+            continue
+        if type(f.get("edited")) is not bool:
             return None
         sha = f.get("sha256")
         if not (isinstance(sha, str) and SHA_RE.fullmatch(sha)):
             return None
         if f["edited"] and not (isinstance(f.get("text"), str) and isinstance(f.get("edited_text"), str)):
             return None
-        fs.append({"path": clean(f["path"], PATH_MAX, one_line=True), "sha256": sha, "edited": f["edited"],
+        fs.append({"path": path, "kind": "text", "sha256": sha, "edited": f["edited"],
                    "text": f.get("text") if f["edited"] else None,
                    "edited_text": f.get("edited_text") if f["edited"] else None})
     return {"title": clean(title, TITLE_MAX, one_line=True), "verdict": ans["verdict"],
@@ -1235,17 +1781,74 @@ def _indent(text: str) -> str:
     return "\n".join("   " + ln for ln in text.split("\n"))
 
 
+def clock(t) -> str:
+    """Seconds as m:ss.t, or h:mm:ss.t from an hour."""
+    tenths = int(math.floor(t * 10 + 0.5 + 1e-9))  # half up, as people read clocks
+    h, rest = divmod(tenths, 36000)
+    m, rest = divmod(rest, 600)
+    sec = "%02d.%d" % divmod(rest, 10)
+    return "%d:%02d:%s" % (h, m, sec) if h else "%d:%s" % (m, sec)
+
+
+def _short(text, n=COVER_TEXT_MAX):
+    return text if len(text) <= n else text[:n - 1].rstrip() + "\u2026"
+
+
+def _who_id(who, cid):
+    bits = [b for b in (who, ("id " + cid) if cid else "") if b]
+    return " (%s)" % ", ".join(bits) if bits else ""
+
+
+def _cue_words(c):
+    if c["kind"] == "line":
+        return 'line "%s"%s' % (_short(c["text"]), _who_id(c["who"], c["id"]))
+    return "[%s] %s" % (c["kind"], _short(c["text"]))
+
+
+def audio_lines(f):
+    """[(first line, [second lines], [covers lines])] for one audio file's edits."""
+    out = []
+    for i, e in enumerate(f["edits"], 1):
+        label = EDIT_KINDS[e["kind"]]
+        words = (": " + e["text"]) if e["text"] else ""
+        if e["kind"] in LINE_EDITS:
+            first = "%d. line at %s%s %s%s" % (i, clock(e["start"]), _who_id(e["who"], e["cue_id"]), label, words)
+            second = ['   the line: "%s"' % e["line"]] if e["line"] else []
+            out.append((first, second, []))
+            continue
+        first = "%d. %s to %s (%.1f s) %s%s" % (i, clock(e["start"]), clock(e["end"]), e["end"] - e["start"], label, words)
+        covers = []
+        hits = [c for c in f["cues"] if c["start"] < e["end"] and c["end"] > e["start"]]
+        if hits:
+            named = "; ".join(_cue_words(c) for c in hits[:COVERS_NAMED])
+            more = "; %d more" % (len(hits) - COVERS_NAMED) if len(hits) > COVERS_NAMED else ""
+            covers = ["   covers: " + named + more]
+        out.append((first, [], covers))
+    return out
+
+
 def build_result(review_id, v, sha_now, limit=RESULT_MAX):
-    """The text of PHASE3 2.5. sha_now(path) gives the file's SHA-256 on disk now ("" changed, None unreadable)."""
+    """The text of PHASE3 2.5 and 9.3. sha_now(path) gives the file's SHA-256 on disk now ("" changed,
+    None unreadable). Over the limit, in this order: the largest text diffs go, then the covers lines,
+    then the lines quoting a re-rendered line, then the JSON line; every edit's first line stays."""
     out = ['Joe\'s verdict on review %s ("%s"), from the Bridge: %s' % (review_id, v["title"], VERDICTS[v["verdict"]]),
            "", "His note:", v["note"] or "(none)", "", "His comments (%d):" % len(v["comments"])]
     for i, c in enumerate(v["comments"], 1):
         out.append('%d. %s, line %d, on "%s":' % (i, c["path"], c["line"], c["quote"]))
         out.append(_indent(c["text"]))
     out += ["", "His edits:"]
-    blocks = []  # [head, diff or None]
-    edited = False
+    blocks = []  # text: [head, diff or None]; audio: ["audio", path, lines]
+    edited = audio_edited = rerender = False
+    as_json = {}
     for f in v["files"]:
+        if f.get("kind") == "audio":
+            if f["edits"]:
+                audio_edited = True
+                rerender = rerender or any(e["kind"] == "rerender" for e in f["edits"])
+                as_json[f["path"]] = [{"kind": e["kind"], "start": e["start"], "end": e["end"],
+                                       "cue": e["cue_id"] or None, "text": e["text"] or None} for e in f["edits"]]
+            blocks.append(["audio", f["path"], audio_lines(f)])
+            continue
         if not f["edited"]:
             blocks.append(["%s: not edited." % f["path"], None])
             continue
@@ -1260,41 +1863,79 @@ def build_result(review_id, v, sha_now, limit=RESULT_MAX):
             head = "%s: he changed this file." % f["path"]
         blocks.append([head, make_diff(f["path"], f["text"], f["edited_text"])])
     rid = review_id
-    if v["verdict"] == "approved":
-        todo = ("Apply his edits to your files exactly (review_file returns his full text of a file), then carry on."
-                if edited else "Nothing to apply. Carry on.")
-    elif v["verdict"] == "rejected":
+    apply_text = "Apply his edits to your files exactly (review_file returns his full text of a file)"
+    preview = ("He heard the cuts and fades as a preview in his browser only: nothing has been rendered or "
+               "changed.")
+    if v["verdict"] == "rejected":
         # A rejection is not a request for another version (fyre, 18 December 2026: the old text
         # told the model to resubmit, and it rightly did not).
         again = ('Joe rejected this. Tell him in the conversation what you will do next, and do not submit it '
                  'again unless he asks; if he does, pass revises="%s".' % rid)
-        todo = (("Apply his edits to your files exactly (review_file returns his full text of a file). " + again)
-                if edited else again)
+        todo = " ".join(x for x in ((apply_text + ".") if edited else "", preview if audio_edited else "", again) if x)
+    elif audio_edited and v["verdict"] == "approved":
+        # The desk's button reads "Approve as it is": an approved mix is not re-rendered for the
+        # marks he left on it. Text edits in the same review are still his to have applied.
+        asis = ("He approved the audio as it is. His marks on it are listed for the record: do not render a "
+                "new version for them unless he asks.")
+        todo = " ".join(x for x in ((apply_text + ".") if edited else "", asis, "Carry on.") if x)
+    elif audio_edited:
+        then = 'Then address his note and comments, and submit the new version with revises="%s".' % rid
+        todo = " ".join(x for x in ((apply_text + ".") if edited else "",
+                                    "Apply his edit list in your own pipeline and render a new version.", preview,
+                                    "He asked for the re-renders himself, on the Bridge." if rerender else "", then) if x)
+    elif v["verdict"] == "approved":
+        todo = (apply_text + ", then carry on.") if edited else "Nothing to apply. Carry on."
     elif edited:
-        todo = ('Apply his edits to your files exactly (review_file returns his full text of a file), then address '
-                'his note and comments, and submit the new version with revises="%s".' % rid)
+        todo = (apply_text + ', then address his note and comments, and submit the new version with revises="%s".'
+                % rid)
     else:
         todo = 'Address his note and comments, then submit the new version with revises="%s".' % rid
     tail = ["", "What to do: " + todo]
+    drop = {"covers": False, "line": False, "json": False}
 
     def render():
         body = []
-        for head, diff in blocks:
-            if diff is None:
-                body.append(head)
-            elif diff == "":
-                body.append(head + " The diff is too long to show; call review_file to read his text.")
+        for b in blocks:
+            if b[0] == "audio":
+                _, path, lines = b
+                if not lines:
+                    body.append("%s: no edits." % path)
+                    continue
+                body.append("His edit list for %s (%d), in order of time:" % (path, len(lines)))
+                for first, second, covers in lines:
+                    body.append(first)
+                    if not drop["line"]:
+                        body.extend(second)
+                    if not drop["covers"]:
+                        body.extend(covers)
+            elif b[1] is None:
+                body.append(b[0])
+            elif b[1] == "":
+                body.append(b[0] + " The diff is too long to show; call review_file to read his text.")
             else:
-                body.append(head + " Unified diff from your submitted text to his text:\n" + diff)
+                body.append(b[0] + " Unified diff from your submitted text to his text:\n" + b[1])
+        if as_json and not drop["json"]:
+            body.append("Edit list as JSON: " + json.dumps(as_json, ensure_ascii=False, separators=(",", ":")))
+        left_out = [w for w, k in (("the cues each edit covers", "covers"), ("the words of re-rendered lines", "line"),
+                                   ("the edit list as JSON", "json")) if drop[k]]
+        if left_out:
+            body.append("(To fit, these were left out: %s.)" % ", ".join(left_out))
         return "\n".join(out + body + tail)
     text = render()
     while len(text) > limit:
-        big = [b for b in blocks if b[1]]
-        if not big:
+        big = [b for b in blocks if b[0] != "audio" and b[1]]
+        if big:
+            max(big, key=lambda b: len(b[1]))[1] = ""
+        elif not drop["covers"]:
+            drop["covers"] = True
+        elif not drop["line"]:
+            drop["line"] = True
+        elif not drop["json"]:
+            drop["json"] = True
+        else:
             break
-        max(big, key=lambda b: len(b[1]))[1] = ""
         text = render()
-    if len(text) > limit:  # comments alone are too long: cut them, keep the instruction
+    if len(text) > limit:  # comments and edit lines alone are too long: cut, keep the instruction
         end = "\n".join(tail)
         text = text[:max(0, limit - len(end) - 40)] + "\n…(cut: too long to show)" + end
     return text
@@ -1319,21 +1960,29 @@ def page_text(text, from_line, max_lines, path, limit=RESULT_MAX):
 
 # --------------------------------------------------------------------------- text review: waiting (as ask)
 
+class UploadFailed(Exception):
+    def __init__(self, why, final=False, text=None):
+        super().__init__(why)
+        self.why = why
+        self.final = final   # not worth retrying
+        self.text = text     # the whole result sentence, when not AUDIO_NOT_SENT
+
+
 class Review(Ask):
     """submit_for_review's wait. As Ask, except: a closed input or a signal only stops polling
-    (the review stays open on the hub); a hub silent after acceptance is not told anything."""
+    (the review stays open on the hub); a hub silent after acceptance is not told anything.
+    Audio is sent after the POST, one streamed PUT per file the hub still needs (PHASE3 9.2)."""
 
-    progress_text = "Waiting for Joe's verdict on the Bridge (%d min)"
-
-    def __init__(self, server, rid, identity, checked, files, total, token):
+    def __init__(self, server, rid, identity, checked, token):
         self.s = server
         self.rid = rid
         self.id = str(uuid.uuid4())
         self.title = checked["title"]
-        self.files = files
-        self.total = total
-        self.body = dict(identity, id=self.id, title=checked["title"], ask=checked["ask"],
-                         revises=checked["revises"], files=files)
+        self.checked = checked
+        self.identity = identity
+        self.entries = checked["entries"]
+        self.files, self.total, self.sources, self.body = [], 0, {}, None
+        self.phase, self.sent, self.to_send = "reading", 0, 0
         self.token = token if isinstance(token, (str, int)) and not isinstance(token, bool) else None
         self.started = self.last_progress = time.monotonic()
         self.progress = 0
@@ -1345,13 +1994,24 @@ class Review(Ask):
         self._log_lock = threading.Lock()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
+    def progress_message(self, mins):
+        if self.phase == "reading":
+            return "Reading the files for review"
+        if self.phase == "uploading":
+            return "Sending audio to the Bridge (%d of %d MiB)" % (self.sent >> 20, max(1, self.to_send >> 20))
+        return "Waiting for Joe's verdict on the Bridge (%d min)" % mins
+
+    def summary(self):
+        audio = ["%s %ss" % (f["format"], f["duration"] if f["duration"] is not None else "?")
+                 for f in self.files if f.get("kind") == "audio"]
+        return "%d files, %d bytes%s" % (len(self.files), self.total, (", audio " + " ".join(audio)) if audio else "")
+
     def log_once(self, outcome):
         with self._log_lock:
             if self._logged:
                 return
             self._logged = True
-        self.s.log("submit_for_review", "%s, review %s, %d files, %d bytes"
-                   % (outcome, self.id[:8], len(self.files), self.total))
+        self.s.log("submit_for_review", "%s, review %s, %s" % (outcome, self.id[:8], self.summary()))
 
     def cancel(self):
         self.stop.set()
@@ -1365,9 +2025,19 @@ class Review(Ask):
         """Input closed or a signal: stop polling, tell the hub nothing (PHASE3 3.1)."""
         self.log_once(outcome.replace("gone:", "stopped:"))
 
+    def finish(self, text, outcome, is_error=False):
+        self.done.set()
+        with self.s.state_lock:
+            self.s.asks.pop(self.rid, None)
+        if self.stop.is_set():
+            return
+        self.log_once(outcome)
+        self.s.result(self.rid, text, is_error=is_error)
+
     def run(self):
         try:
-            self._run()
+            if self.read():
+                self._run()
         except BaseException as exc:
             self.finish(REVIEW_STOPPED % self.id if self.registered else REVIEW_UNREACHABLE,
                         "error %s" % type(exc).__name__)
@@ -1375,6 +2045,73 @@ class Review(Ask):
             self.done.set()
             with self.s.state_lock:
                 self.s.asks.pop(self.rid, None)
+
+    def read(self) -> bool:
+        """Read and check every file. False (and the refusal answered) when one is refused."""
+        s = self.s
+        try:
+            self.files, self.total, self.sources = read_review_files(self.entries, s.folder(),
+                                                                     timeout=s.media_timeout)
+        except PathRefused as exc:
+            self.done.set()
+            with s.state_lock:
+                s.asks.pop(self.rid, None)
+            if self.stop.is_set():
+                return False
+            s.log("submit_for_review", "refused: %s, %d files" % (exc.code, len(self.entries)))
+            s.result(self.rid, 'Nothing was submitted for review: "%s" %s (%s). Fix that and call '
+                               'submit_for_review again.'
+                     % (clean(exc.path, PATH_MAX, one_line=True), exc.why or REFUSALS[exc.code], exc.code),
+                     is_error=True)
+            return False
+        c = self.checked
+        self.body = dict(self.identity, id=self.id, title=c["title"], ask=c["ask"], revises=c["revises"],
+                         files=self.files)
+        if len(json.dumps(self.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > REVIEW_BODY_MAX:
+            self.finish("Nothing was submitted for review: the text files and timelines together are too large to "
+                        "send (too_large). Submit fewer or smaller files.", "refused: too_large (body)", is_error=True)
+            return False
+        self.phase = "posting"
+        return True
+
+    def need_of(self, answer):
+        """The positions the hub asks for, checked: only audio files of this review."""
+        need = answer.get("need")
+        if need is None:
+            return []
+        if not isinstance(need, list) or any(type(p) is not int or p not in self.sources for p in need):
+            raise ValueError("need names a file that is not audio of this review")
+        return list(dict.fromkeys(need))
+
+    def upload_all(self, need):
+        """Send every needed file (each tried 3 times). Raises UploadFailed."""
+        self.phase = "uploading"
+        self.to_send = sum(self.sources[p][3] for p in need)
+        self.sent = 0
+        done = set()
+        while need and not self.stop.is_set():
+            pos = need[0]
+            if pos in done:
+                raise UploadFailed("the Bridge asked for the same file again")
+            last = None
+            for attempt in range(UPLOAD_RETRIES + 1):
+                if self.stop.is_set():
+                    return
+                try:
+                    need = self.s.put_audio(self, pos)
+                    break
+                except UploadFailed as exc:
+                    last = exc
+                    if exc.final:
+                        raise
+                    self._sleep(min(BACKOFF_MIN * (attempt + 1), self.s.backoff_max))
+            else:
+                raise last
+            done.add(pos)
+            if need is None:
+                need = [p for p in self.need_left if p not in done]
+            self.need_left = need
+        self.phase = "waiting"
 
     def _run(self):
         s = self.s
@@ -1384,24 +2121,40 @@ class Review(Ask):
         need_post = True
         while not self.stop.is_set():
             if time.monotonic() - last_contact > s.give_up:
-                if self.registered:
+                if self.registered and self.phase == "waiting":
                     return self.finish(REVIEW_STOPPED % self.id, "stopped: hub silent")
+                if self.registered:
+                    s.gone_review(self.id)
                 return self.finish(REVIEW_UNREACHABLE, "gave up: no contact")
             try:
                 if need_post:
                     answer = s.hub_call("POST", "/hooks/review", raw, min(REVIEW_POST_TIMEOUT, s.http_timeout))
                     if answer.get("state") == "off":
-                        return self.finish(REVIEW_STOPPED % self.id if self.registered else REVIEW_UNREACHABLE,
+                        return self.finish(REVIEW_STOPPED % self.id if self.phase == "waiting" else REVIEW_UNREACHABLE,
                                            "hub off")
-                    if answer.get("id") != self.id or answer.get("state") not in ("pending", "answered", "gone"):
+                    if answer.get("id") != self.id or answer.get("state") not in ("uploading", "pending", "answered",
+                                                                                   "gone"):
                         raise ValueError("unexpected answer to the review")
+                    need = self.need_of(answer) if answer.get("state") in ("uploading", "pending") else []
+                    if answer.get("state") == "uploading" and not need:
+                        raise ValueError("uploading, but nothing needed")
                     self.registered = True
                     need_post = False
                     if self.stop.is_set():  # cancelled while the post was in flight
                         s.gone_review(self.id)
                         return
-                    if answer.get("state") == "pending":
-                        last_contact = time.monotonic()
+                    if need:
+                        self.need_left = need
+                        try:
+                            self.upload_all(need)
+                        except UploadFailed as exc:
+                            s.gone_review(self.id)
+                            return self.finish(exc.text or AUDIO_NOT_SENT % exc.why, "not sent: %s" % exc.why)
+                        if self.stop.is_set():
+                            return
+                    self.phase = "waiting"
+                    if answer.get("state") in ("uploading", "pending"):
+                        last_contact = time.monotonic()  # the wait begins now
                         backoff = BACKOFF_MIN
                         continue
                     if answer.get("state") == "answered":  # a re-post carries no verdict: fetch it
@@ -1418,8 +2171,10 @@ class Review(Ask):
                     continue
                 if not self.registered and code == 429:
                     return self.finish(REVIEW_LIMITED, "refused: HTTP 429")
-                if not self.registered and code == 400:
-                    return self.finish(REVIEW_REFUSED % _hub_error(exc), "refused: HTTP 400")
+                if not self.registered and code == 507:
+                    return self.finish(AUDIO_STORE_FULL, "refused: store_full")
+                if not self.registered and code in (400, 413):
+                    return self.finish(REVIEW_REFUSED % _hub_error(exc), "refused: HTTP %d" % code)
                 if 400 <= code < 500 and code not in (404, 408, 429):
                     if self.registered:
                         return self.finish(REVIEW_STOPPED % self.id, "stopped: HTTP %d" % code)
@@ -1459,7 +2214,7 @@ class Review(Ask):
         v = parse_verdict(answer)
         if v is None:
             return "bad"
-        own = {f["path"]: f["sha256"] for f in self.files}
+        own = {f["path"]: f["sha256"] for f in self.files if f.get("kind") != "audio"}
         folder = self.s.folder()
 
         def sha_now(path):
@@ -1468,7 +2223,9 @@ class Review(Ask):
             if f["path"] in own:
                 f["sha256"] = own[f["path"]]
         text = build_result(self.id, v, sha_now)
-        return text, "verdict %s, %d edited" % (v["verdict"], sum(1 for f in v["files"] if f["edited"]))
+        audio = sum(len(f["edits"]) for f in v["files"] if f.get("kind") == "audio")
+        return text, "verdict %s, %d edited, %d audio edits" % (
+            v["verdict"], sum(1 for f in v["files"] if f["edited"]), audio)
 
 
 def _hub_error(exc) -> str:

@@ -336,6 +336,15 @@ session ends it simply stops waiting, and the verdict waits on the hub for `revi
 line gives the outcome, the file count and the bytes, never a path or any text. Contract:
 `docs/PHASE3.md`, increment 3.1.
 
+**Audio review (Phase 3.2).** A review may also carry up to 4 audio files (`.wav .ogg .oga .opus
+.mp3 .flac .m4a`, 256 MiB each, 512 MiB together), each with an optional `timeline` (a JSON list of
+cues). The server checks the file's first bytes against its format, hashes it in 1 MiB pieces
+(never the whole file in memory), works out its duration and waveform peaks (WAV with the standard
+library; other formats only if `ffprobe`/`ffmpeg` are on PATH, which are then the only programs it
+ever runs, with fixed arguments and a 120 s limit), posts the review, and streams each file the hub
+still needs with a `PUT`. Joe's edit list (cuts, fades, notes, re-renders) comes back as text and as
+one line of JSON; nothing he heard was rendered anywhere. Contract: `docs/PHASE3.md`, increment 3.2.
+
 The server's instructions (read by every session) tell the agent when to report, to write for
 someone who has not read the session, and after `ask` to stop and wait.
 
