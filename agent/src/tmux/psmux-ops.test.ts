@@ -461,6 +461,25 @@ test("trust (psmux path): the dialog must name the launch's folder; another fold
   }
 });
 
+test("end (psmux path) on Claude Code typed in a shell: /exit leaves the shell and its session; ended, how exited_to_shell; then not_claude, zero bytes", { skip }, async () => {
+  const r = await rig();
+  try {
+    const sh = r.t
+      .run("new-session", "-d", "-s", "shell-host", "-x", "100", "-y", "40", "-P", "-F", "#{pane_id}", "bash", "-c", `'${r.s.claude}' --standin-key sx --standin-state idle; sleep 60; true`)
+      .trim();
+    await paneState(r.t, sh, "idle");
+    assert.deepEqual(await r.ops.request("session.end", { pane: sh, session: "shell-host", socket: r.socket }), { ok: true, outcome: "ended", how: "exited_to_shell" });
+    assert.equal(r.s.received("sx").toString(), "\x1b[200~/exit\x1b[201~\r");
+    assert.notEqual(r.t.tryRun("has-session", "-t", "=shell-host"), null, "the shell's session stays");
+    const res = await r.ops.request("session.prompt", { pane: sh, session: "shell-host", socket: r.socket, text: "echo SHOULD-NOT-APPEAR" });
+    assert.deepEqual(res.ok ? null : res.error.code, "not_claude");
+    await sleep(300);
+    assert.ok(!r.t.run("capture-pane", "-p", "-t", "=shell-host:").includes("SHOULD-NOT-APPEAR"), "nothing typed into the shell");
+  } finally {
+    await r.done();
+  }
+});
+
 test("end --force (psmux path) on a working session whose prompt comes back after the interrupt: Esc, Ctrl-U, /exit; launched or hand-started", { skip }, async () => {
   const r = await rig();
   try {

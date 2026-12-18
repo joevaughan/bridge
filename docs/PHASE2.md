@@ -890,7 +890,8 @@ Found while building; all are tests now.
   failures `trust_failed`, `bypass`, `exited`, `timeout`, `agent_stopped`.
   A socket that is not the agent's own server answers `not_claude`.
 - Shapes: `session.end` → `{"ok":true,"outcome":"ended"}` (`"how":"killed"`
-  when the agent killed its own session); modes are ids everywhere
+  when the agent killed its own session, `"how":"exited_to_shell"` when
+  Claude Code exited and left the shell it was typed into, and its session); modes are ids everywhere
   (`default` is the pane's "manual"; the agent starts Claude Code with
   `--permission-mode manual` for it); `dialog_open` carries `state`; the hub
   relays only `stops`, `mode`, `state` from an error. `hello` also carries

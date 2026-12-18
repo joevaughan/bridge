@@ -142,6 +142,19 @@ export function claudeInPane(rows: readonly PaneProc[] | null, rootPid: number, 
   return { ok: false, why: kids.length === 0 ? `the pane's ${rootName} runs no Claude Code` : `the pane's ${rootName} runs ${kids.length} Claude Code processes` };
 }
 
+/**
+ * Claude Code has left a pane that a shell holds: the pane's own process is
+ * a shell and no direct child of it is Claude Code (PROOF-2.4-fyre R12:
+ * claude typed at a prompt, then /exit, leaves the shell and its session).
+ * false whenever the table cannot be read or the root is anything else.
+ */
+export function shellWithoutClaude(rows: readonly PaneProc[] | null, rootPid: number, claudeName: string): boolean {
+  if (!rows || claudeName === "") return false;
+  const root = rows.find((r) => r.pid === rootPid);
+  if (!root || !SHELLS.includes(commandName(root.name))) return false;
+  return !rows.some((r) => r.ppid === rootPid && r.pid !== rootPid && commandName(r.name) === claudeName);
+}
+
 // ---------------------------------------------------------------- paths
 
 /** A path a Windows host accepts: a drive path (`E:\src`, `e:/src`). UNC (`\\server\share`) and device paths (`\\?\C:\`) are refused. */

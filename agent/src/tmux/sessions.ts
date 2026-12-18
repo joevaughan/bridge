@@ -42,6 +42,8 @@ import {
   sameFolder,
   SESSION_NAME_RE,
   sessionTarget,
+  SHELLS,
+  shellWithoutClaude,
   startLineMatches,
   type Flavour,
 } from "./psmux";
@@ -824,6 +826,8 @@ export class TmuxSessions implements SessionOps {
         if (!(await this.sessionExists(this.sessOf(r)))) return { ok: true, outcome: "ended" };
         continue;
       }
+      // No input box: Claude Code may have left a shell behind (the session stays).
+      if (x.cls.state === "unknown" && (await this.backAtShell(r))) return { ok: true, outcome: "ended", how: "exited_to_shell" };
       if (x.cls.state === "exit_dialog") {
         const stops = x.cls.stops ?? [];
         const fresh = await this.readRef(ref);
@@ -851,8 +855,35 @@ export class TmuxSessions implements SessionOps {
   /** After the waiting: kill only what the agent launched; never a session started by hand. */
   private async lastResort(r: Read, launched: boolean): Promise<OpResult> {
     if (!(await this.sessionExists(this.sessOf(r)))) return { ok: true, outcome: "ended" };
+    if (await this.backAtShell(r)) return { ok: true, outcome: "ended", how: "exited_to_shell" };
     if (launched && (await this.killOurs(this.sessOf(r)))) return { ok: true, outcome: "ended", how: "killed" };
     return fail("still_running");
+  }
+
+  /**
+   * Claude Code has gone from this pane and the pane is still there (claude
+   * typed in a shell, then /exit: PROOF-2.4-fyre R12). The same pane only.
+   * psmux: its own process is a shell with no Claude Code child. tmux: alive,
+   * a shell in the foreground, and no Claude Code process on its tty.
+   */
+  private async backAtShell(r: Read): Promise<boolean> {
+    if (this.psmux) {
+      const fmt = ["#{session_name}", "#{pane_id}", "#{session_id}", "#{pid}", "#{pane_pid}"].join(SEP);
+      const a = await this.run(["display-message", "-p", "-t", r.ref.target, fmt]);
+      if (a.code !== 0) return false;
+      const f = a.stdout.replace(/\r?\n$/, "").split(SEP);
+      if (f.length !== 5 || f[0] !== r.name || f[1] !== r.pane || f[2] !== r.session || f[3] !== r.pid || !/^\d{1,10}$/.test(f[4])) return false;
+      return shellWithoutClaude(await this.paneProcs(Number(f[4])), Number(f[4]), claudeNameOf(this.launchCfg.claude));
+    }
+    const x = await this.readRef(r.ref);
+    if (!this.same(r, x) || !x.tty || !SHELLS.includes(commandName(x.command))) return false;
+    let procs: RawProc[];
+    try {
+      procs = await this.procs();
+    } catch {
+      return false;
+    }
+    return !procs.some((p) => p.tty === x.tty);
   }
 
   // ------------------------------------------------------------ 14.7 dirs

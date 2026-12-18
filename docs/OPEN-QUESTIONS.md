@@ -305,7 +305,7 @@ Agent 0.3.0. Tested against real tmux 3.4 and a stand-in program that draws each
      - Launch refusals: `tmux_too_old`, and `claude_not_found` as an immediate refusal.
      - Launch `failed` codes: `trust_failed`, `bypass`, `agent_stopped`.
      - Trust answers: `not_waiting` for an answer with no question open, `not_found` for an unknown launch.
-   - **`session.end`** always answers `outcome:"ended"`, adding `"how":"killed"` when it killed the agent's own session.
+   - **`session.end`** always answers `outcome:"ended"`, adding `"how":"killed"` when it killed the agent's own session, or `"how":"exited_to_shell"` when Claude Code left and the shell it was typed into is still there (the session stays).
    - **`running` frames** carry `"prompt":"sent"|"queued"|"not_sent"` when a first prompt was given. No `failed` frame follows a `running`.
    - **`hello`** gains `launch` and `steer` (`{"modes"}`) only when those caps are advertised, so it is byte-identical when they are off. The existing exact-hello test passes unchanged.
    - **`default` is passed to Claude Code as `--permission-mode manual`** (its CLI has no `default`; spike A5). An empty label sets no `BRIDGE_LABEL`.

@@ -510,3 +510,13 @@ subfolder has an entry with trust **false** (it inherited trust). None for
 
 The namespace was ended (`psmux -L bridgeproof24 kill-server`; `ls` then
 reports no server).
+
+### After the recheck (18 December 2026)
+
+R12 fixed: when Claude Code has left a pane that a shell holds (the pane's
+own process is a shell with no Claude Code child; on tmux, a shell in the
+foreground and no Claude Code on the tty), `end` answers `ended` with
+`"how":"exited_to_shell"`, and leaves the session alone. Checked on fyre
+against real psmux: `ended` in 1.9 s, the session stays, a prompt afterwards
+is refused `not_claude` and nothing is typed. Not changed: `classify` still
+reads such a pane as `unknown` (it reads screens; the operations refuse).

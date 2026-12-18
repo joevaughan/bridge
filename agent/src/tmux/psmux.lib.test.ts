@@ -7,6 +7,7 @@ import { parseSessionSettings, ConfigError } from "../config";
 import { parseWinProcJson, winProcArgs, type PaneProc } from "../procs";
 import {
   claudeInPane,
+  shellWithoutClaude,
   commandName,
   folderAllowed,
   hexWords,
@@ -250,6 +251,23 @@ test("psmux 2.4: Claude Code from the process table: the root is Claude, or a sh
   assert.equal(no([], 50), "the pane's process is gone");
   assert.equal(no(null, 50), "the process table could not be read");
   assert.equal(claudeInPane([P(1, 0, "claude.exe")], 1, "").ok, false);
+});
+
+test("psmux 2.4: Claude Code has left a shell pane (PROOF-2.4-fyre R12): a shell root with no Claude child, and nothing else", () => {
+  const P = (pid: number, ppid: number, name: string): PaneProc => ({ pid, ppid, name, path: null });
+  for (const sh of ["pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe", "nu.exe", "bash"]) {
+    assert.equal(shellWithoutClaude([P(50, 1, sh)], 50, "claude"), true, sh);
+    assert.equal(shellWithoutClaude([P(50, 1, sh), P(51, 50, "conhost.exe")], 50, "claude"), true, sh);
+    assert.equal(shellWithoutClaude([P(50, 1, sh), P(60, 51, "claude.exe")], 50, "claude"), true, `${sh}: a grandchild does not count`);
+    assert.equal(shellWithoutClaude([P(50, 1, sh), P(52, 50, "claude.exe")], 50, "claude"), false, `${sh}: Claude Code still there`);
+    assert.equal(shellWithoutClaude([P(50, 1, sh), P(52, 50, "CLAUDE.EXE"), P(53, 50, "claude.exe")], 50, "claude"), false, sh);
+  }
+  assert.equal(shellWithoutClaude([P(100, 4, "claude.exe")], 100, "claude"), false, "Claude Code at the root");
+  assert.equal(shellWithoutClaude([P(50, 1, "python.exe")], 50, "claude"), false, "not a shell");
+  assert.equal(shellWithoutClaude([P(51, 50, "pwsh.exe")], 50, "claude"), false, "the pane's process is gone");
+  assert.equal(shellWithoutClaude([], 50, "claude"), false);
+  assert.equal(shellWithoutClaude(null, 50, "claude"), false, "the table could not be read");
+  assert.equal(shellWithoutClaude([P(50, 1, "pwsh.exe")], 50, ""), false, "no Claude executable name");
 });
 
 test("psmux 2.4: the Windows process query: its exact arguments, and its output parsed (one, many, none, garbage, a non-English Windows)", () => {
