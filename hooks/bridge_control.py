@@ -463,19 +463,22 @@ class Server:
 
     # ---- reading
 
-    def read(self, path, what):
+    def read(self, path, what, act=None):
+        """GET; `act` names the act this read prepares (its refusals then say nothing was sent)."""
         try:
             return self.call("GET", path, None, self.read_timeout)[1]
         except urllib.error.HTTPError as exc:
-            raise self.refusal(exc, what, path)
+            raise self.refusal(exc, what, path, act=act)
         except Refusal:
             raise
         except Exception as exc:  # noqa: BLE001
+            if act:
+                raise Refusal("The Bridge could not be reached (%s). Nothing was sent." % _why(exc), "unreachable")
             raise Refusal("The Bridge could not be reached (%s), so nothing could be read. Try again in a "
                           "moment." % _why(exc), "unreachable")
 
-    def status(self):
-        st = self.read("/control/status", "the status")
+    def status(self, act=None):
+        st = self.read("/control/status", "the status", act)
         sid = self.session_id()
         sessions = [s for s in _list(st.get("sessions")) if isinstance(s, dict)]
         if sid and (not self.hello_ok or (sessions and not any(s.get("self") for s in sessions))):
@@ -519,8 +522,9 @@ class Server:
                            % (" (%s)" % c if c else "", nothing), c or "403")
         if code == 409:
             return Refusal(_conflict(c) + nothing, c or "409")
-        if code == 504:
-            return Refusal(UNKNOWN_OUTCOME % (act or "request"), "504")
+        if code == 504 and act and path.startswith("/control/") and path != "/control/status" and \
+                not path.startswith("/control/places"):
+            return Refusal(UNKNOWN_OUTCOME % act, "504")
         if code in (400, 413):
             return Refusal("The Bridge refused the request as malformed%s.%s"
                            % (" (%s)" % c if c else "", nothing), c or str(code))
@@ -540,8 +544,8 @@ class Server:
         words = {"launches": "sessions it may start in an hour", "prompts": "prompts it may send in an hour",
                  "answers": "questions it may answer in an hour"}
         if name == "open_sessions":
-            return ("The controller already has as many open sessions it started as it may%s. One of them has to "
-                    "end first (Joe can end one on the Bridge). Nothing was sent." % count)
+            return ("The controller already has as many sessions it started that are still open as it may%s. One of "
+                    "them has to end first (Joe can end one on the Bridge). Nothing was sent." % count)
         if name in words:
             return "The controller has used all the %s%s.%s Nothing was sent." % (words[name], count, when)
         return "The controller has reached a limit on the Bridge.%s Nothing was sent." % when
@@ -710,7 +714,8 @@ class Server:
             inp = q.get("input")
             if isinstance(inp, dict):
                 inp = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
-            framed.append("Permission request for %s: %s" % (tool, self.words.agent(inp, 500, one_line=True)))
+            framed.append("Permission request for %s (%s ago): %s" % (tool, age(q.get("age_s")),
+                                                                     self.words.agent(inp, 500, one_line=True)))
         for q in reps:
             framed.append("Report (%s, %s ago): %s" % (self.words.agent(q.get("kind"), 20, one_line=True),
                                                        age(q.get("age_s")),
@@ -720,7 +725,8 @@ class Server:
                 if t:
                     framed.append(label + t)
         for q in revs:
-            framed.append("Review waiting: %s" % self.words.agent(q.get("title"), 120, one_line=True))
+            framed.append("Review waiting (%s): %s" % ("sent %s ago" % age(q.get("age_s")),
+                                                       self.words.agent(q.get("title"), 120, one_line=True)))
             a = self.words.agent(q.get("ask"), 2000)
             if a:
                 framed.append("  He is asked to check: " + a)
@@ -741,16 +747,18 @@ class Server:
         for h in _list(ans.get("hosts")):
             if not isinstance(h, dict):
                 continue
-            launch = h.get("launch") if isinstance(h.get("launch"), dict) else {}
-            modes = [self.plain(m, 20) for m in _list(launch.get("modes")) if isinstance(m, str)]
-            roots = [self.plain(r, CWD_MAX) for r in _list(launch.get("roots")) if isinstance(r, str)]
-            if not modes:
-                own.append("%s: cannot start sessions for the controller%s." % (
-                    self.plain(h.get("host"), 40), "" if h.get("online", True) else " (offline)"))
+            # {"host","online","can":{"launch","steer"},"launch":{"modes","default_mode","roots"}|null}
+            can = h.get("can") if isinstance(h.get("can"), dict) else {}
+            launch = h.get("launch") if isinstance(h.get("launch"), dict) else None
+            modes = [self.plain(m, 20) for m in _list((launch or {}).get("modes")) if isinstance(m, str)]
+            roots = [self.plain(r, CWD_MAX) for r in _list((launch or {}).get("roots")) if isinstance(r, str)]
+            name = self.plain(h.get("host"), 40)
+            offline = "" if h.get("online") is not False else " (offline)"
+            if can.get("launch") is False or launch is None or not modes:
+                own.append("%s%s: cannot start sessions for the controller." % (name, offline))
                 continue
-            own.append("%s%s: modes %s; folders under %s." % (
-                self.plain(h.get("host"), 40), "" if h.get("online", True) else " (offline)", ", ".join(modes),
-                ", ".join(roots) if roots else "any folder"))
+            own.append("%s%s: modes %s; %s." % (name, offline, ", ".join(modes),
+                                                 ("folders under " + ", ".join(roots)) if roots else "any folder"))
         projects = [p for p in _list(ans.get("projects")) if isinstance(p, dict)]
         if projects:
             own.append("Projects:")
@@ -822,7 +830,7 @@ class Server:
 
     def project_folder(self, project, host):
         """(registry id, folder on host) for a project named by id or name; Refusal when unclear."""
-        ans = self.read("/control/places", "list of places")
+        ans = self.read("/control/places", "list of places", act="launch")
         low = project.lower()
         hits = [p for p in _list(ans.get("projects")) if isinstance(p, dict) and
                 low in (str(p.get("id") or "").lower(), str(p.get("name") or "").lower())]
@@ -847,14 +855,14 @@ class Server:
         clear = args.get("clear", False)
         if not isinstance(clear, bool):
             raise Refusal("Invalid arguments: clear must be true or false.", "invalid arguments")
-        _, sessions = self.status()
+        _, sessions = self.status(act="prompt")
         full = self.resolve(args.get("session"), sessions)
         self.act("/control/sessions/%s/prompt" % _seg(full), {"text": text, "clear": clear}, "prompt")
         return ("Sent the prompt to %s.\nids: session %s" % (self.describe(full, sessions), full),
                 "session %s, %d chars" % (short(full), len(text)))
 
     def tool_interrupt_session(self, args):
-        _, sessions = self.status()
+        _, sessions = self.status(act="interrupt")
         full = self.resolve(args.get("session"), sessions)
         self.act("/control/sessions/%s/interrupt" % _seg(full), {}, "interrupt")
         return ("Interrupted %s.\nids: session %s" % (self.describe(full, sessions), full),
@@ -888,7 +896,7 @@ class Server:
             return ref
         if len(ref) < PREFIX_MIN:
             raise Refusal("Give the question's id, or at least its first 8 characters.", "invalid arguments")
-        st, _ = self.status()
+        st, _ = self.status(act="answer")
         hits = sorted({n.get("id") for n in _list(st.get("needs")) if isinstance(n, dict) and
                        n.get("kind") == "question" and isinstance(n.get("id"), str) and
                        n["id"].lower().startswith(ref.lower())})
@@ -931,19 +939,9 @@ def _why(exc):
 
 
 def _folders(p):
-    """[(host, folder)] of a registry project, from either {"hosts":[{"host","folder"|"cwd"|"path"}]}
-    or {"folders":[...]} or {"folders":{host: folder}}."""
-    out = []
-    for key in ("hosts", "folders"):
-        v = p.get(key)
-        if isinstance(v, dict):
-            out += [(h, f) for h, f in v.items() if isinstance(h, str) and isinstance(f, str)]
-        for e in _list(v):
-            if isinstance(e, dict):
-                f = e.get("folder") or e.get("cwd") or e.get("path")
-                if isinstance(e.get("host"), str) and isinstance(f, str):
-                    out.append((e["host"], f))
-    return out
+    """[(host, folder)] of a registry project {"id","name","hosts":[{"host","folder"}]}."""
+    return [(e["host"], e["folder"]) for e in _list(p.get("hosts"))
+            if isinstance(e, dict) and isinstance(e.get("host"), str) and isinstance(e.get("folder"), str)]
 
 
 _CONFLICTS = {

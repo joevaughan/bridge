@@ -83,6 +83,8 @@ REPORT_FAILED = "The Bridge could not be reached; the report was not recorded. C
 REPORT_LIMITED = ("The Bridge is not taking more reports from this session for now; the report was not recorded. "
                   "Carry on.")
 ANSWERED = "Joe's answer (from the Bridge): %s"
+# PHASE4 3.3: an answer the controller (Joe's agent) gave. The hub also starts its text with this line.
+CONTROLLER_LINE = "Answer from the Bridge's controller (Joe's agent), not typed by Joe:"
 ASK_UNREACHABLE = ("The Bridge could not be reached, so the question was not delivered. "
                    "Ask in the conversation instead.")
 ASK_GONE = "The question is no longer open on the Bridge. Ask in the conversation instead."
@@ -1091,9 +1093,14 @@ class Ask:
         a = answer.get("answer")
         if not isinstance(a, dict):
             return "bad"
-        text, option = a.get("text"), a.get("option")
+        text, option, by = a.get("text"), a.get("option"), a.get("by", "joe")
         if text is not None and not isinstance(text, str):
             return "bad"
+        if by not in ("joe", "controller"):
+            return "bad"  # never call an unknown author's answer Joe's
+        if by == "controller" and text and text.startswith(CONTROLLER_LINE):
+            text = text[len(CONTROLLER_LINE):]
+            text = text[2:] if text.startswith("\r\n") else text[1:] if text[:1] in ("\n", " ") else text
         if option is not None and (type(option) is not int or not self.options or not 0 <= option < len(self.options)):
             return "bad"
         text = clean(text, ANSWER_MAX, one_line=True) if text else ""
@@ -1105,6 +1112,8 @@ class Ask:
         if not parts:
             return "bad"
         reply = " - ".join(parts)[:ANSWER_MAX + LABEL_MAX + 3]
+        if by == "controller":
+            return CONTROLLER_LINE + "\n" + reply, "answered by the controller" + (" (option)" if option is not None else "")
         return ANSWERED % reply, "answered" + (" (option)" if option is not None else "")
 
 

@@ -46,24 +46,28 @@ STATUS = {
               {"host": "feng", "online": False, "can": {"launch": False, "steer": False}}],
 }
 
-PLACES = {
-    "hosts": [{"host": "pyra", "online": True, "launch": {"modes": ["default", "plan"], "default_mode": "default",
-                                                          "roots": ["/home/joev/src"]}},
-              {"host": "feng", "online": False, "launch": {"modes": [], "roots": []}}],
+PLACES = {  # the hub's shape, exactly
+    "hosts": [{"host": "pyra", "online": True, "can": {"launch": True, "steer": True},
+               "launch": {"modes": ["default", "plan"], "default_mode": "default", "roots": ["/home/joev/src"]}},
+              {"host": "feng", "online": False, "can": {"launch": True, "steer": True},
+               "launch": {"modes": ["default"], "default_mode": "default", "roots": []}},
+              {"host": "fawkes", "online": True, "can": {"launch": False, "steer": True},
+               "launch": {"modes": ["default"], "default_mode": "default", "roots": ["/srv"]}},
+              {"host": "fyre", "online": True, "can": {"launch": True, "steer": False}, "launch": None}],
     "projects": [{"id": "tintean", "name": "Tintean", "hosts": [{"host": "pyra", "folder": "/home/joev/src/tintean"},
                                                                  {"host": "feng", "folder": "/Users/joev/src/tintean"}]},
-                 {"id": "quills", "name": "Quills & Swoon", "folders": {"fyre": "E:\\src\\quills"}}],
+                 {"id": "quills", "name": "Quills & Swoon", "hosts": [{"host": "fyre", "folder": "E:\\src\\quills"}]}],
 }
 
 SESSION = {
     "session": STATUS["sessions"][1],
-    "requests": [],
     "questions": [{"id": Q_ID, "question": "Which colour for the header?", "context": "Two candidates.",
                    "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}],
                    "age_s": 190}],
     "reports": [{"id": "r1", "kind": "blocked", "title": "Tests fail", "summary": "Two tests fail on CI.",
                  "next": "Need the API key", "age_s": 600}],
-    "reviews": [{"id": "v1", "title": "Chapter 1", "ask": "Is the middle slow?"}],
+    "requests": [{"id": "p1", "tool": "Bash", "input": {"command": "npm test"}, "age_s": 70}],
+    "reviews": [{"id": "v1", "title": "Chapter 1", "ask": "Is the middle slow?", "age_s": 4000}],
     "timeline": [{"age_s": 300, "kind": "prompt", "text": "fix the header", "by": "controller"},
                  {"age_s": 190, "kind": "ask", "text": "Which colour for the header?"}],
 }

@@ -231,28 +231,41 @@ class Status(Base):
         self.assertEqual(own, "\n".join([
             "Session tintean/dev on pyra: waiting for 3 minutes, can be steered.",
             "Folder: /home/joev/src/tintean",
-            "Open: 1 question, 1 unread report, 1 review waiting.",
+            "Open: 1 question, 1 permission request, 1 unread report, 1 review waiting.",
+            "Permission requests are for Joe on the Bridge; the controller cannot decide them.",
             "ids: session %s; question %s" % (DEV_ID, Q_ID), ""]))
         self.assertEqual(framed, "\n".join([
             "Question 1 (id 9a0e0000, asked 3 minutes ago): Which colour for the header?",
             "  Context: Two candidates.",
             "  Option 1: Red - warm",
             "  Option 2: Blue - cool",
+            "Permission request for Bash (1 minute ago): npm test",
             "Report (blocked, 10 minutes ago): Tests fail",
             "  Two tests fail on CI.",
             "  Next: Need the API key",
-            "Review waiting: Chapter 1",
+            "Review waiting (sent 1 hour ago): Chapter 1",
             "  He is asked to check: Is the middle slow?",
             "Last 2 timeline items, oldest first:",
             "- 5 minutes ago, prompt (by the controller): fix the header",
             "- 3 minutes ago, ask: Which colour for the header?"]))
+
+    def test_ages_when_absent(self):
+        sess = copy(SESSION)
+        del sess["questions"][0]["age_s"]
+        self.hub.set("GET", "/control/sessions/" + DEV_ID, sess)
+        c = self.start()
+        text, _ = self.text(c, "bridge_session", {"session": DEV_ID})
+        self.assertIn("Question 1 (id 9a0e0000, asked some time ago)", text)
+        self.assertIn("Report (blocked, 10 minutes ago)", text)
 
     def test_places_text(self):
         c = self.start()
         text, _ = self.text(c, "bridge_places")
         self.assertEqual(text, "\n".join([
             "pyra: modes default, plan; folders under /home/joev/src.",
-            "feng: cannot start sessions for the controller (offline).",
+            "feng (offline): modes default; any folder.",
+            "fawkes: cannot start sessions for the controller.",
+            "fyre: cannot start sessions for the controller.",
             "Projects:",
             "- Tintean (id tintean): pyra /home/joev/src/tintean; feng /Users/joev/src/tintean",
             "- Quills & Swoon (id quills): fyre E:\\src\\quills"]))
@@ -374,8 +387,8 @@ REFUSALS = [
      "The controller has used all the sessions it may start in an hour (6). The next is allowed in about 50 minutes. "
      "Nothing was sent."),
     (Reply(429, {"error": "limit", "limit": "open_sessions"}),
-     "The controller already has as many open sessions it started as it may (4). One of them has to end first (Joe "
-     "can end one on the Bridge). Nothing was sent."),
+     "The controller already has as many sessions it started that are still open as it may (4). One of them has to "
+     "end first (Joe can end one on the Bridge). Nothing was sent."),
     (Reply(403, {"error": "mode_not_allowed"}),
      "That host does not allow sessions to be started in that mode. The controller may only use default or plan, and "
      "only where the host allows it. Nothing was sent."),
@@ -431,8 +444,17 @@ class Refusals(Base):
         text, err = self.text(c, "bridge_status")
         self.assertTrue(err)
         self.assertTrue(text.startswith("The Bridge could not be reached ("), text)
-        text, _ = self.text(c, "answer_question", {"question": Q_ID, "text": "x"})
-        self.assertTrue(text.startswith("The Bridge could not be reached (") and text.endswith("Nothing was sent."), text)
+        self.assertTrue(text.endswith("so nothing could be read. Try again in a moment."), text)
+        for tool, args in (("answer_question", {"question": Q_ID, "text": "x"}),
+                           ("answer_question", {"question": "9a0e0000", "text": "x"}),
+                           ("send_prompt", {"session": "tintean/dev", "text": "x"}),
+                           ("interrupt_session", {"session": "tintean/dev"}),
+                           ("start_session", {"host": "pyra", "project": "tintean"})):
+            text, err = self.text(c, tool, args)
+            self.assertTrue(err)
+            self.assertTrue(text.startswith("The Bridge could not be reached (") and text.endswith("Nothing was sent."),
+                            (tool, text))
+            self.assertNotIn("could be read", text)
 
     def test_act_timeout_is_not_retried(self):
         self.hub.queue("POST", "/control/sessions/%s/prompt" % DEV_ID, Reply(200, {"ok": True}, delay=4))

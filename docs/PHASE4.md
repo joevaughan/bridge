@@ -374,11 +374,14 @@ controller install|status|uninstall`. Where section 5 was silent:
    project's single folder on that host; otherwise the tool asks for `cwd`). Body sent:
    `{"host","cwd","mode","project":<id or null>,"role":<or null>,"prompt":<or null>}`; mode other
    than `default`/`plan` is refused before sending. 201 and 200 are both success.
-6. **Shapes read leniently** (the hub was not built yet): `/control/sessions/<id>` may wrap the
-   session in `"session"`; it uses `questions[].{id,question,context,options[{label,description}],age_s}`,
-   `requests[].{tool,input}`, `reports[].{kind,title,summary,next,age_s}`, `reviews[].{title,ask}`,
-   `timeline[].{age_s,kind,text|summary|title|detail,by}`. `/control/places`: `hosts[].{host,online,
-   launch{modes,roots}}` and `projects[].{id,name, hosts[{host,folder|cwd|path}] or folders{host:folder}}`.
+6. **Shapes read.** `/control/sessions/<id>` may wrap the session in `"session"`; it uses
+   `questions[].{id,question,context,options[{label,description}],age_s}`, `requests[].{tool,input,age_s}`,
+   `reports[].{kind,title,summary,next,age_s}`, `reviews[].{title,ask,age_s}`,
+   `timeline[].{age_s,kind,text|summary|title|detail,by}`; an age is shown in words, and as "some time"
+   only when `age_s` is absent. `/control/places` is read in exactly the hub's shape: hosts
+   `{"host","online","can":{"launch","steer"},"launch":{"modes","default_mode","roots"}|null}` and projects
+   `{"id","name","hosts":[{"host","folder"}]}`. A host is said not to start sessions for the controller only
+   when `can.launch` is false, `launch` is null or its `modes` are empty; empty `roots` reads "any folder".
 7. **Result layout**: the server's own lines (counts, statuses, hosts), then the `ids:` line with
    full ids, then the framing line, then every piece of session-written text (need titles, session
    details, questions, options, context, reports, review asks, permission request inputs, timeline
@@ -393,9 +396,12 @@ controller install|status|uninstall`. Where section 5 was silent:
    failure after the request may have reached the hub (time-out, reset, garbled answer): "it is not
    known whether the … arrived. It was not sent again. Check with bridge_session". Only a refused
    connection or an unresolvable name counts as "Nothing was sent". Act time-out 25 s (the hub's
-   relay has 20 s); reads 15 s. 429 names the limit and says when the next is allowed, using the
-   numbers from the hello's `limits` when they are keyed `launches`/`prompts`/`answers`/
-   `open_sessions` (or `<name>_per_hour`).
+   relay has 20 s); reads 15 s. A read that an act needs first (the status, to resolve a session or a
+   question; the places, to find a project's folder) that fails answers for the act: "…could not be
+   reached (…). Nothing was sent."; a read tool says "…so nothing could be read". 429 names the limit
+   and says when the next is allowed, using the numbers from the hello's `limits` when they are keyed
+   `launches`/`prompts`/`answers`/`open_sessions` (or `<name>_per_hour`); for `open_sessions` it says
+   which sessions count ("sessions it started that are still open") and gives no time.
 9. **Cancellation** drops the result; an act already sent is not undone.
 10. **Installer.** Copies `bridge_control.py`, `bridge_mcp.py` and `bridge_decide.py` into
     `~/.claude/bridge/`, runs `claude mcp remove --scope local bridge-control` then `claude mcp
@@ -412,3 +418,10 @@ controller install|status|uninstall`. Where section 5 was silent:
     `mcp__bridge-control`: the first use in the agent folder will ask once (answer "don't ask
     again", or add it to the agent folder's `.claude/settings.local.json`). Voice through
     backtalk's SDK client may not be able to answer that prompt (spike question 2).
+12. **The asking side (`bridge_mcp.py`, the `ask` tool).** The hub's answer carries `answer.by`
+    (`"controller"` or `"joe"`; absent means Joe). For the controller the result begins with the
+    line `Answer from the Bridge's controller (Joe's agent), not typed by Joe:`, then a newline, then
+    the chosen option's label and/or the text joined with ` - ` as in Joe's case; the hub's copy of
+    that line at the start of the text is removed (exact leading match only), and nothing says
+    "Joe's answer". Joe's result is unchanged. Any other value of `by` is treated as a malformed
+    answer (retried, then "could not be reached"), so an answer is never called Joe's by mistake.
