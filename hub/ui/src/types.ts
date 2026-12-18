@@ -56,6 +56,10 @@ export interface Session {
   needs_you?: boolean;
   /** 2.3: the host can steer it and the hub holds its pane. */
   steer?: boolean;
+  /** 4.1 (PHASE4.md 4): this is the controller's own session. */
+  controller?: boolean;
+  /** 4.1: the controller started this session. */
+  started_by?: 'controller' | null;
 }
 
 /** 2.3: what a host lets the Bridge do (PHASE2.md 16). */
@@ -151,4 +155,8 @@ export interface TimelineItem {
   project_id: string | null;
   project_name: string;
   colour: string | null;
+  /** 4.1: the controller's prompt or interrupt made this item. */
+  by?: string;
+  /** Not in the contract: a hub may say which act it was. */
+  action?: string;
 }

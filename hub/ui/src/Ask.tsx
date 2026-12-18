@@ -4,7 +4,8 @@
 import { useRef, useState } from 'preact/hooks';
 import { unauthorized } from './auth';
 import { Exact } from './RequestCard';
-import { ANSWER_TEXT_MAX, answerBody, askOutcome, contextLong, isSendKey, undeliveredLine, type AnswerBody, type Ask, type Undelivered } from './reports';
+import { CtlGlyph } from './Controller';
+import { ANSWER_TEXT_MAX, answerBody, answerWords, askOutcome, contextLong, isSendKey, undeliveredLine, type AnswerBody, type Ask, type Undelivered } from './reports';
 import { copyText } from './controls';
 
 /** Questions an answer was sent for (or is being sent for), across re-renders and remounts. */
@@ -67,6 +68,25 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
 
   const status =
     gone ? 'No longer waiting for an answer.' : phase === 'sending' ? `Sending to ${host}…` : phase === 'sent' ? `Sent to ${host}…` : phase === 'final' ? note : '';
+
+  // 4.1: the controller answered it; the hub still shows it while the session picks it up.
+  if (ask.by === 'controller')
+    return (
+      <section class="ask ask-byctl" aria-label="Question answered by the controller" data-answered-by="controller">
+        <p class="ask-q">
+          <Exact text={ask.question} />
+        </p>
+        <p class="ctl-answered">
+          <CtlGlyph />
+          Answered by the controller
+        </p>
+        {ask.answer && (
+          <p class="ctl-answer">
+            <Exact text={answerWords(ask)} />
+          </p>
+        )}
+      </section>
+    );
 
   return (
     <section class={'ask' + (withRequest ? ' after-request' : '')} aria-label="Question from the agent">

@@ -22,7 +22,8 @@ export function DrawerShell(p: {
   const props = useRef(p);
   props.current = p;
   useEffect(() => {
-    ref.current?.focus({ preventScroll: true });
+    // Unless something inside has already taken it (the controller's message box).
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus({ preventScroll: true });
     // Esc on the window, in the capture phase: it works wherever focus is (even if it fell
     // to the page body) and runs before xterm.js sees the key.
     const onEsc = (e: KeyboardEvent) => {

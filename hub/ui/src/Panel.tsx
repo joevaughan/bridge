@@ -1,4 +1,5 @@
 // Right column: Needs you (large cards), Your turn (compact cards), Working (rows).
+import { CtlMark } from './Controller';
 import type { Session } from './types';
 import { projectColour } from './colour';
 import { attachCommand, cardDomId, elapsedSince, headline, rowWhat, who } from './model';
@@ -146,6 +147,7 @@ function Meta({ s, pill, pillClass, extra }: { s: Session; pill: string; pillCla
       <span class="who" title={s.workspace_name ? `${text} (${s.workspace_name})` : text}>
         {text}
       </span>
+      <CtlMark s={s} />
       {extra}
       <span class={'pill ' + pillClass}>{pill}</span>
     </div>
@@ -169,7 +171,9 @@ export function NeedsCard({ s, ...c }: { s: Session } & Common) {
         : 'Asked you a question'
       : `Permission: ${req.tool}`
     : ask
-      ? 'Asked you a question'
+      ? ask.by === 'controller'
+        ? 'Question answered by the controller'
+        : 'Asked you a question'
       : s.review
         ? 'For review'
         : blockedReport
@@ -287,6 +291,7 @@ export function WorkRow({ s, ...c }: { s: Session } & Common) {
       <Dot s={s} />
       <span class="who" title={who(s)}>
         {who(s)}
+        <CtlMark s={s} />
       </span>
       <span class="what" title={what}>
         <span class="host">{s.host}</span>
