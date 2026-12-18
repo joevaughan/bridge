@@ -235,6 +235,17 @@ export function fixStretch(start: number, end: number, duration: number): { star
 
 // ---- cues ---------------------------------------------------------------------------------------
 
+/**
+ * Where to scroll the script list so the line being heard sits in its middle: the list's new
+ * scrollTop, or null when it is already there (within 4px). `rowTop` is the row's top measured
+ * from the list's own top edge as it is on screen now (the difference of two
+ * getBoundingClientRect tops), so it does not matter which ancestor is positioned.
+ */
+export function followTop(scrollTop: number, rowTop: number, rowHeight: number, listHeight: number): number | null {
+  const top = Math.max(0, scrollTop + rowTop - listHeight / 2 + rowHeight / 2);
+  return Math.abs(scrollTop - top) < 4 ? null : top;
+}
+
 /** The cue being heard at t (the last one that has started and not ended), else null. */
 export function cueAt(cues: Cue[], t: number): Cue | null {
   let lo = 0;

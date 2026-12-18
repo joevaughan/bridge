@@ -11,6 +11,7 @@ import {
   clock,
   clockPad,
   cueAt,
+  followTop,
   cuesIn,
   dragResult,
   editWords,
@@ -370,6 +371,12 @@ export function AudioDesk(p: {
   };
   const onDown = (e: PointerEvent) => {
     if (!(duration > 0) || e.button > 0) return;
+    // The drag is ours. Without this, text selected anywhere across the page (a sweep of the mouse
+    // that began beside the wave, Ctrl+A) makes the browser drag that selection instead: it cancels
+    // the pointer and no stretch can be marked, with nothing to say why.
+    e.preventDefault();
+    window.getSelection()?.removeAllRanges();
+    (e.currentTarget as HTMLElement).focus({ preventScroll: true });
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     const x = timeAt(e.clientX);
     setDrag({ t0: x, t1: x });
@@ -488,10 +495,15 @@ export function AudioDesk(p: {
     if (Date.now() - manualAt.current < FOLLOW_PAUSE_MS) return;
     const row = el.querySelector<HTMLElement>(`[data-cue="${cur.i}"]`);
     if (!row) return;
-    const top = row.offsetTop - el.clientHeight / 2 + row.offsetHeight / 2;
-    if (Math.abs(el.scrollTop - top) < 4) return;
+    // Measured from where the row is in the list now. (`row.offsetTop` is counted from the nearest
+    // positioned ancestor, which is not the list: on fyre, 18 December 2026, that put the line
+    // being heard some 460px above the list's top, so the lines in view ran about 18 s ahead.)
+    const lr = el.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    const top = followTop(el.scrollTop, rr.top - lr.top, rr.height, el.clientHeight);
+    if (top === null) return;
     ourScroll.current = Date.now();
-    el.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    el.scrollTo({ top, behavior: 'smooth' });
   }, [cur?.i, playing]);
   const manual = () => {
     manualAt.current = Date.now();
@@ -573,6 +585,7 @@ export function AudioDesk(p: {
               onPointerMove={onMove}
               onPointerUp={onUp}
               onPointerCancel={() => setDrag(null)}
+              onDragStart={(e) => e.preventDefault()}
             >
               <canvas ref={canvas} class="wave-cv" style={{ width: width + 'px', height: H + 'px' }} />
               {regions.map(({ e, s }) => (

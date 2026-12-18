@@ -1141,6 +1141,8 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
 .desk-btn.sm { min-height: 36px; font-size: 13px; }
 .desk-new .desk-btn { align-self: flex-start; }
 .desk-verdicts { display: flex; flex-direction: column; gap: 8px; }
+.desk-choice { margin: 0 0 2px; font-size: 13px; line-height: 1.5; color: var(--text2); }
+.desk-choice b { color: var(--text); font-weight: 600; }
 .desk-approve { min-height: 48px; width: 100%; border-radius: 10px; cursor: pointer; border: 0; background: #FBBF24; color: #1A1404; font: 600 15px var(--font-body); }
 .desk-approve:hover { background: #FCCB46; }
 .desk-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -1194,6 +1196,9 @@ h2 { margin: 0; font: 600 13px/1.2 var(--font-head); letter-spacing: .1em; text-
 .wave-sel { background: #FFFFFF26; box-shadow: inset 0 0 0 2px #FFFFFFB3; }
 .wave-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -160%); padding: 4px 10px; border-radius: 8px; background: #0E1528E6; font: 12px var(--font-mono); color: var(--text2); pointer-events: none; }
 .wave-axis { display: flex; justify-content: space-between; padding: 6px 0 0; font: 11px var(--font-mono); color: var(--muted); }
+/* Nothing around the wave can be selected as text: a drag that starts a little off the wave
+   must not leave a selection lying across it. */
+.wave-labels, .wave-axis, .wave-panel .tp-time, .wave-panel .tp-state { user-select: none; }
 .wave-sound { margin: 10px 0 0; padding: 9px 12px; border-radius: 10px; border: 1px solid #4A2A38; background: #1B1220; color: #F5C2C7; font-size: 13.5px; line-height: 1.5; }
 
 .transport { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding-top: 14px; }

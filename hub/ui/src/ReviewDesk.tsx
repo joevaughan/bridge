@@ -27,6 +27,7 @@ import {
   VERDICT_IDLE,
   verdictStep,
   verdictWord,
+  marksCountingWords,
   type DraftEvent,
   type DraftState,
   type Review,
@@ -1068,8 +1069,9 @@ function VerdictPanel(p: {
     body = (
       <div class="desk-sent" role="status" aria-live="polite" data-verdict-phase="counting">
         {tick}
-        <span>
-          {verdictWord(verdict.verdict)}. Sending to {review.host} in {secondsLeft(verdict, p.now)} s
+        <span data-counting="">
+          {verdictWord(verdict.verdict)}
+          {marksCountingWords(verdict.verdict, p.audio?.edits ?? 0)}. Sending to {review.host} in {secondsLeft(verdict, p.now)} s
         </span>
         <button type="button" class="linkish desk-undo" data-undo="" onClick={p.undo}>
           Undo
@@ -1121,7 +1123,13 @@ function VerdictPanel(p: {
         )}
         {p.audio && p.audio.edits > 0 ? (
           // 11.1: with an edit list, sending it is the main thing (it is "request changes").
+          // What each button does with the marks is said first: on fyre (18 December 2026) the list
+          // was sent by a click meant to approve.
           <div class="desk-verdicts">
+            <p class="desk-choice" data-marks={p.audio.edits}>
+              You have marked {p.audio.edits === 1 ? '1 thing' : `${p.audio.edits} things`} on the audio. <b>Send the edit list</b> asks for a new mix with {p.audio.edits === 1 ? 'it' : 'them'}.{' '}
+              <b>{p.anyEdits ? 'Approve with my text edits' : 'Approve as it is'}</b> accepts this mix: no new mix is made for {p.audio.edits === 1 ? 'the mark' : 'the marks'}.
+            </p>
             <button type="button" class="desk-approve" data-verdict="changes" onClick={() => p.choose('changes')}>
               Send the edit list
             </button>
