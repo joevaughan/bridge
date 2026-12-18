@@ -8,6 +8,9 @@ Stdlib only; Python 3.9+; Linux, macOS and Windows.
                             [--decide-timeout SECONDS] [--tools on|off] [--claude P] [--config P]
     bridge_hooks.py uninstall [--settings P] [--config P] [--dry-run]
     bridge_hooks.py status [--settings P] [--config P] [--url URL]
+    bridge_hooks.py controller install --dir AGENT_FOLDER --host NAME --url HUB --token-file P [--claude P] [--dry-run]
+    bridge_hooks.py controller status [--dir AGENT_FOLDER]
+    bridge_hooks.py controller uninstall [--dir AGENT_FOLDER] [--dry-run]
 
 Decisions (docs/PHASE2.md 3.1): the decide hook, bridge_decide.py, is registered on
 PermissionRequest only while ~/.config/bridge/hooks.json says "decisions": true.
@@ -675,11 +678,12 @@ def _cmd_shim_problem(claude: str, argv) -> str:
     return ""
 
 
-def run_claude(claude: str, argv):
-    """(returncode, combined output). Arguments as a list: no shell, no quoting by us."""
+def run_claude(claude: str, argv, cwd=None):
+    """(returncode, combined output). Arguments as a list: no shell, no quoting by us. `cwd` matters for
+    `--scope local`, which Claude Code keys on the folder it is run in."""
     try:
         proc = subprocess.run([claude] + list(argv), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=CLAUDE_TIMEOUT)
+                              encoding="utf-8", errors="replace", timeout=CLAUDE_TIMEOUT, cwd=cwd)
         return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, "could not run %s: %s" % (claude, exc)
@@ -1260,6 +1264,250 @@ def _status_tools(args, data: dict, path: Path, out) -> None:
     elif known:
         out.write("  NOTE: tools are off, so the server lists no tools; run install --tools off to unregister it.\n")
 
+# --------------------------------------------------------------------------- the controller's tools (PHASE4 5)
+
+CONTROL_NAME = "bridge_control.py"
+CONTROL_SRC = Path(__file__).resolve().with_name(CONTROL_NAME)
+CONTROL_LOG_NAME = "control.log"
+CONTROL_SERVER = "bridge-control"   # tools are mcp__bridge-control__*
+CONTROL_STATE = "controller.json"   # beside the scripts: the folder, host, url and token file last installed
+CONTROL_TIMEOUT = 10.0
+
+
+def controller_entry(host: str, url: str, token_file: str, python=None, server=None) -> dict:
+    """The stdio entry for `claude mcp add-json --scope local` (no token, only the file's path)."""
+    exe, prefix = python or (sys.executable, [])
+    args = list(prefix) + [str(server or CONTROL_SRC), "--url", url, "--host", host, "--token-file", token_file]
+    return {"type": "stdio", "command": exe, "args": args}
+
+
+def controller_commands(entry):
+    """[(argv after `claude`, what it does)], each run with cwd = the agent's folder."""
+    remove = (["mcp", "remove", "--scope", "local", CONTROL_SERVER], "remove any earlier registration")
+    if entry is None:
+        return [remove]
+    return [remove, (["mcp", "add-json", "--scope", "local", CONTROL_SERVER,
+                      json.dumps(entry, separators=(",", ":"))], "register the server for this folder only")]
+
+
+def _read_token_file(path: str):
+    """(ok, words). Never returns the token."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            tok = fh.read(4096).strip()
+    except OSError as exc:
+        return False, "cannot be read (%s)" % type(exc).__name__
+    if not tok or re.search(r"\s", tok):
+        return False, "does not hold a single token"
+    if len(tok) < 32:
+        return False, "holds a token shorter than 32 characters"
+    return True, "readable"
+
+
+def controller_hub_check(url: str, host: str, token_file: str):
+    """(ok, words) from GET /control/status with the controller's token. Not a hello: a hello would
+    move the controller's mark away from the running session."""
+    try:
+        with open(token_file, encoding="utf-8") as fh:
+            tok = fh.read(4096).strip()
+    except OSError:
+        return False, "not asked (no token)"
+    opener = _load_decider().build_opener()
+    req = urllib.request.Request(url.rstrip("/") + "/control/status", method="GET",
+                                 headers={"Authorization": "Bearer " + tok, "X-Bridge-Host": host})
+    try:
+        with opener.open(req, timeout=CONTROL_TIMEOUT) as resp:
+            body = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        why = {401: "the hub does not accept this token", 403: "the hub refuses this token here",
+               404: "the controller is switched off on the hub (BRIDGE_CONTROLLER_TOKEN unset)"}
+        return False, "HTTP %d: %s" % (exc.code, why.get(exc.code, "error"))
+    except Exception as exc:  # noqa: BLE001
+        return False, "unreachable (%s)" % type(getattr(exc, "reason", exc)).__name__
+    if not isinstance(body, dict):
+        return False, "odd answer"
+    needs = body.get("needs") if isinstance(body.get("needs"), list) else []
+    sessions = body.get("sessions") if isinstance(body.get("sessions"), list) else []
+    marked = any(isinstance(s, dict) and s.get("self") for s in sessions)
+    return True, "answers%s; %d need Joe, %d sessions; %s" % (
+        ", PAUSED by Joe" if body.get("paused") else ", not paused", len(needs), len(sessions),
+        "a controller session is marked" if marked else "no controller session is marked yet")
+
+
+def _claude_get(claude, cwd):
+    """(listed, scope words) for `claude mcp get bridge-control` run in `cwd`."""
+    code, text = run_claude(claude, ["mcp", "get", CONTROL_SERVER], cwd=cwd)
+    if code != 0:
+        return False, ""
+    scope = [ln.strip() for ln in text.splitlines() if ln.strip().lower().startswith("scope")]
+    return True, scope[0] if scope else "listed"
+
+
+def _controller_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _controller_args(args, out):
+    """Fill --dir, --host, --url, --token-file from the last install where not given."""
+    state = _controller_state(bridge_dir(resolve_settings_path(args.settings)) / CONTROL_STATE)
+    for key in ("dir", "host", "url", "token_file"):
+        if not getattr(args, key, None) and isinstance(state.get(key), str):
+            setattr(args, key, state[key])
+    return state
+
+
+def cmd_controller(args, out) -> int:
+    return {"install": controller_install, "status": controller_status,
+            "uninstall": controller_uninstall}[args.action](args, out)
+
+
+def _agent_dir(args) -> str:
+    if not args.dir:
+        raise UsageError("--dir is required: the agent's folder (the controller's sessions start there)")
+    d = os.path.abspath(os.path.expanduser(args.dir))
+    if not os.path.isdir(d):
+        raise UsageError("--dir %r is not a folder" % args.dir)
+    return d
+
+
+def controller_install(args, out) -> int:
+    validate_host(args.host or "")
+    folder = _agent_dir(args)
+    decider = _load_decider()
+    try:
+        url = decider.validate_decide_url(args.url or "")
+    except ValueError:
+        raise UsageError("--url must be the hub's https:// address (http:// only for localhost or 127.0.0.1): "
+                         "the controller's token never crosses the network in the clear")
+    if not args.token_file:
+        raise UsageError("--token-file is required (the token itself is never put on a command line)")
+    token_file = str(Path(os.path.expanduser(args.token_file)).resolve())
+    ok, words = _read_token_file(token_file)
+    if not ok:
+        raise UsageError("--token-file %s %s" % (token_file, words))
+    claude = find_claude(args.claude)
+    if not claude:
+        raise UsageError("claude is not on PATH (pass --claude PATH); the controller's tools are registered "
+                         "through Claude Code's own command")
+    python = choose_python(args.python)
+    d = bridge_dir(resolve_settings_path(args.settings))
+    server = d / CONTROL_NAME
+    entry = controller_entry(args.host, url, token_file, python=python, server=server)
+    for argv, _ in controller_commands(entry):
+        problem = _cmd_shim_problem(claude, argv)
+        if problem:
+            raise Refused(problem)
+    for src in (CONTROL_SRC, MCP_SRC, DECIDER_SRC):  # the server imports the other two from beside itself
+        _install_poster(d / src.name, args.dry_run, out, src)
+    state = json.dumps({"dir": folder, "host": args.host, "url": url, "token_file": token_file}, indent=2) + "\n"
+    for argv, what in controller_commands(entry):
+        if args.dry_run:
+            out.write("Would run in %s (%s): %s\n" % (folder, what, show_cmd(claude, argv)))
+            continue
+        code, text = run_claude(claude, argv, cwd=folder)
+        if argv[1] == "remove":
+            if code != 0 and "No MCP server" not in text:
+                out.write("  `claude mcp remove` said: %s\n" % _first_line(text))
+            continue
+        if code != 0:
+            out.write("`claude mcp add-json` failed (exit %d): %s\n" % (code, _first_line(text)))
+            return EXIT_REFUSED
+    if args.dry_run:
+        out.write("Would write %s\nDry run: nothing was changed.\n" % (d / CONTROL_STATE))
+        return EXIT_OK
+    (d / CONTROL_STATE).write_bytes(state.encode("utf-8"))
+    out.write("Controller tools registered for %s only (claude mcp, scope local, server '%s').\n"
+              % (folder, CONTROL_SERVER))
+    out.write("  runs:  %s\n" % " ".join([python[0]] + python[1] + [str(server)]))
+    out.write("  hub:   %s as host %s, token from %s\n" % (url, args.host, token_file))
+    out.write("Sessions started in that folder get the tools at their next start; other sessions never do.\n")
+    return controller_status(args, out)
+
+
+def controller_status(args, out) -> int:
+    _controller_args(args, out)
+    d = bridge_dir(resolve_settings_path(args.settings))
+    problems = []
+    out.write("controller tools (%s)\n" % CONTROL_SERVER)
+    script = d / CONTROL_NAME
+    missing = [p.name for p in (script, d / MCP_NAME, d / DECIDER_NAME) if not p.is_file()]
+    out.write("  scripts: %s\n" % ("in %s" % d if not missing else "MISSING %s in %s" % (", ".join(missing), d)))
+    if missing:
+        problems.append("scripts missing; run controller install")
+    if not args.dir:
+        out.write("  folder:  not known (pass --dir, or run controller install)\n")
+        out.write("RESULT: PROBLEM. Not installed.\n")
+        return EXIT_OK
+    folder = os.path.abspath(os.path.expanduser(args.dir))
+    out.write("  folder:  %s\n" % folder)
+    if args.token_file:
+        ok, words = _read_token_file(args.token_file)
+        out.write("  token:   file %s %s\n" % (args.token_file, words))
+        if not ok:
+            problems.append("token file")
+    else:
+        out.write("  token:   no --token-file known\n")
+        problems.append("token file")
+    claude = find_claude(getattr(args, "claude", None))
+    if not claude:
+        out.write("  claude:  not on PATH; registration not checked\n")
+        problems.append("claude not found")
+    else:
+        here, scope = _claude_get(claude, folder) if os.path.isdir(folder) else (False, "")
+        if here:
+            out.write("  registered for the folder: yes (%s)\n" % scope)
+            if scope and "local" not in scope.lower():
+                problems.append("registered at %s, not for the folder only" % scope)
+        else:
+            out.write("  registered for the folder: NO\n")
+            problems.append("not registered for the folder")
+        elsewhere = tempfile.mkdtemp(prefix="bridge-control-check-")
+        try:
+            seen, scope2 = _claude_get(claude, elsewhere)
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
+        out.write("  seen by other folders' sessions: %s\n" % ("YES (%s)" % scope2 if seen else "no"))
+        if seen:
+            problems.append("visible outside the agent's folder (user scope?); remove it there")
+    if args.url and args.host and args.token_file:
+        ok, words = controller_hub_check(args.url, args.host, args.token_file)
+        out.write("  hub %s: %s\n" % (args.url, words))
+        if not ok:
+            problems.append("hub")
+    out.write("RESULT: OK.\n" if not problems else "RESULT: PROBLEM: %s.\n" % "; ".join(problems))
+    return EXIT_OK
+
+
+def controller_uninstall(args, out) -> int:
+    _controller_args(args, out)
+    d = bridge_dir(resolve_settings_path(args.settings))
+    claude = find_claude(getattr(args, "claude", None))
+    if args.dir:
+        folder = os.path.abspath(os.path.expanduser(args.dir))
+        argv = controller_commands(None)[0][0]
+        if not claude:
+            out.write("claude is not on PATH: run `claude mcp remove --scope local %s` in %s yourself.\n"
+                      % (CONTROL_SERVER, folder))
+        elif args.dry_run:
+            out.write("Would run in %s: %s\n" % (folder, show_cmd(claude, argv)))
+        elif os.path.isdir(folder):
+            code, text = run_claude(claude, argv, cwd=folder)
+            out.write("Unregistered for %s.\n" % folder if code == 0 else
+                      "Nothing registered for %s (%s).\n" % (folder, _first_line(text)))
+    files = [p for p in (d / CONTROL_NAME, d / CONTROL_LOG_NAME, d / CONTROL_STATE) if p.is_file()]
+    if args.dry_run:
+        if files:
+            out.write("Would remove %s\n" % ", ".join(str(p) for p in files))
+        return EXIT_OK
+    for p in files:
+        p.unlink()
+    out.write("Removed %d controller file(s); the token file is left alone.\n" % len(files))
+    return EXIT_OK
+
 
 def build_parser():
     p = _Parser(prog="bridge_hooks.py", description="Install the Bridge hooks into the Claude Code user settings file.")
@@ -1292,6 +1540,25 @@ def build_parser():
     s = sub.add_parser("status", parents=[common], help="show what is installed and whether the hub answers")
     s.add_argument("--url", help="hub base URL to check (default: the installed one)")
     s.add_argument("--claude", help="the claude executable to ask about the tools (default: the one on PATH)")
+    c = sub.add_parser("controller", help="the controller's tools (bridge-control), for one agent folder only")
+    csub = c.add_subparsers(dest="action", parser_class=_Parser)
+    csub.required = True
+    for name, helptext in (("install", "register bridge-control for the agent's folder (claude mcp, scope local)"),
+                           ("status", "check the token file, the registration and the hub"),
+                           ("uninstall", "unregister it and remove its files")):
+        x = csub.add_parser(name, help=helptext)
+        x.add_argument("--settings", help="settings file whose bridge/ folder holds the scripts (default: "
+                                          "~/.claude/settings.json)")
+        x.add_argument("--dir", help="the agent's folder (default for status/uninstall: the last install's)")
+        x.add_argument("--claude", help="the claude executable (default: the one on PATH)")
+        if name != "uninstall":
+            x.add_argument("--host", help="this host's name, e.g. fyre")
+            x.add_argument("--url", help="the hub's https:// address")
+            x.add_argument("--token-file", help="file holding the controller token")
+        if name == "install":
+            x.add_argument("--python", help="Python 3 executable the server runs (default as for install)")
+        if name != "status":
+            x.add_argument("--dry-run", action="store_true", help="show what would be done, change nothing")
     return p
 
 
@@ -1303,6 +1570,8 @@ def main(argv=None, out=None) -> int:
             return cmd_install(args, out)
         if args.command == "uninstall":
             return cmd_uninstall(args, out)
+        if args.command == "controller":
+            return cmd_controller(args, out)
         return cmd_status(args, out)
     except UsageError as exc:
         sys.stderr.write("error: %s\n" % exc)

@@ -383,6 +383,32 @@ class Ask(Base):
             self.assertEqual(c.text(c.call("ask", Q))[0], "Joe's answer (from the Bridge): " + want)
             c.close()
 
+    def test_answers_from_the_controller(self):
+        L = bm.CONTROLLER_LINE
+        cases = [
+            ({"text": L + "\nUse the second one", "option": None, "by": "controller"}, L + "\nUse the second one"),
+            ({"text": L + "\n", "option": 1, "by": "controller"}, L + "\nBlue"),
+            ({"text": None, "option": 1, "by": "controller"}, L + "\nBlue"),
+            ({"text": L + "\nthe darker one", "option": 1, "by": "controller"}, L + "\nBlue - the darker one"),
+            ({"text": "no prefix here", "option": None, "by": "controller"}, L + "\nno prefix here"),
+            ({"text": "Green", "option": 0}, "Joe's answer (from the Bridge): Red - Green"),
+            ({"text": "Green", "option": 0, "by": "joe"}, "Joe's answer (from the Bridge): Red - Green"),
+            ({"text": L + " me", "option": None, "by": "joe"}, "Joe's answer (from the Bridge): " + L + " me"),
+        ]
+        for answer, want in cases:
+            self.hub.responder = self.ask_route([{"state": "answered", "answer": answer}])
+            c = self.start()
+            text = c.text(c.call("ask", Q))[0]
+            self.assertEqual(text, want, answer)
+            if answer.get("by") == "controller":
+                self.assertNotIn("Joe's answer", text)
+            c.close()
+        self.assertIn("ask answered by the controller (option)", self.logtext())
+        # an author the server does not know is never presented as Joe's
+        self.hub.responder = self.ask_route([{"state": "answered", "answer": {"text": "x", "option": None, "by": "bot"}}] * 1000)
+        c = self.start()
+        self.assertEqual(c.text(c.call("ask", Q), timeout=15)[0], bm.ASK_UNREACHABLE)
+
     def test_no_options_and_bad_arguments(self):
         self.hub.responder = self.ask_route([{"state": "answered", "answer": {"text": "yes", "option": None}}])
         c = self.start()
