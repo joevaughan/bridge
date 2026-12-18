@@ -285,6 +285,18 @@ export function verdictWord(v: Verdict): string {
   return VERB[v];
 }
 
+/**
+ * What happens to the marks on the audio, said in the five second countdown so a wrong click can
+ * still be undone knowingly: ", with your 2 marks" / ", as it is: your 2 marks ask for nothing".
+ */
+export function marksCountingWords(v: Verdict, marks: number): string {
+  if (marks <= 0) return '';
+  const n = marks === 1 ? 'your 1 mark' : `your ${marks} marks`;
+  if (v === 'changes') return `, with ${n} as the edit list`;
+  if (v === 'approved') return `, as it is: ${n} ask${marks === 1 ? 's' : ''} for no new mix`;
+  return `, with ${n} listed`;
+}
+
 // ---- drafts --------------------------------------------------------------------------------
 
 /**

@@ -8,6 +8,7 @@ import {
   dragResult,
   editWords,
   fixStretch,
+  followTop,
   gainAt,
   holdsCount,
   holdsWords,
@@ -29,7 +30,7 @@ import {
   xToTime,
   type AudioEdit,
 } from './audio';
-import { parseReview, parseReviewItem, parseSessionReview } from './review';
+import { marksCountingWords, parseReview, parseReviewItem, parseSessionReview } from './review';
 
 const cue = (o: Record<string, unknown>) => o;
 const TL = [
@@ -303,5 +304,30 @@ describe('the hub shapes of 10.2', () => {
     ]);
     expect(parseSessionReview({ id: 'r1', title: 'T', version: 2, files: 3, audio: 2 })).toMatchObject({ files: 3, audio: 2 });
     expect(parseSessionReview({ id: 'r1', files: 1 })).toMatchObject({ audio: 0 });
+  });
+});
+
+describe('keeping the line being heard in view', () => {
+  it('centres the row in the list, measured from the list as it is on screen', () => {
+    // list 460px high, scrolled to 3276; the row is 462px ABOVE the list's top edge (what fyre saw)
+    expect(followTop(3276, -462, 50, 460)).toBe(3276 - 462 - 230 + 25);
+    // already in the middle: nothing to do
+    expect(followTop(1000, 205, 50, 460)).toBeNull();
+    expect(followTop(1000, 207, 50, 460)).toBeNull();
+    // a row below the fold comes up to the middle
+    expect(followTop(0, 900, 60, 460)).toBe(900 - 230 + 30);
+    // the first rows cannot be centred: stay at the top, never a negative scroll
+    expect(followTop(0, 0, 54, 460)).toBeNull();
+    expect(followTop(40, -40, 54, 460)).toBe(0);
+  });
+});
+
+describe('what the countdown says about the marks', () => {
+  it('says what each verdict does with them', () => {
+    expect(marksCountingWords('changes', 2)).toBe(', with your 2 marks as the edit list');
+    expect(marksCountingWords('approved', 2)).toBe(', as it is: your 2 marks ask for no new mix');
+    expect(marksCountingWords('approved', 1)).toBe(', as it is: your 1 mark asks for no new mix');
+    expect(marksCountingWords('rejected', 3)).toBe(', with your 3 marks listed');
+    expect(marksCountingWords('approved', 0)).toBe('');
   });
 });

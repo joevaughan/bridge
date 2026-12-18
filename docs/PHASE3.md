@@ -820,3 +820,43 @@ note or path in any log; no CSP violation.
   cue ids. Compare is offered only while the last version's audio is still
   stored. "Asked for on v1" is a list to read.
 
+
+## 15. Proven on fyre (3.2), and what it changed
+
+Run on fyre on 18 December 2026 with the real episode (Sparks & Shrapnel
+S01E01: 134 cues, 9 min 16 s, a 9.9 MB Ogg and a 98 MB WAV), Claude Code
+2.1.352, hub at PR 41. The steps and the full results are in
+`docs/PROOF-3.2-fyre.md`.
+
+Held: every tool step. Refusals with no dialog; the 98 MB WAV accepted and
+cancelled; the verdict woke the session a second after it was given; `covers`
+named the right real cues; a second version with `revises`; cut, fade out and
+re-render marked on v2 and received by the session. ffmpeg and ffprobe were
+found and used. The Studio's files were untouched.
+
+Not confirmed there: that a resubmit skips the upload of bytes the hub
+already holds (seen off-host in the hub's log; the tool server now notes each
+upload and each reuse in `mcp.log`, sizes only), and the "Asked for on v1"
+list (seen off-host).
+
+Three faults on the desk, fixed after the proof:
+
+- **The script ran about 18 s ahead of the sound.** The right line was
+  marked, but the list scrolled some 460px too far, so the marked line sat
+  above the visible lines. The scroll target was taken from `offsetTop`,
+  which is counted from the nearest positioned ancestor, and that is not the
+  list. It is now taken from where the row and the list are on screen
+  (`followTop` in `audio.ts`). Reproduced and checked at 1920x1080 and
+  1366x768 with a nine minute, 134 cue episode.
+- **After a note, no further stretch could be marked on v1.** Not reproduced
+  as such: after a note, further drags work in every order tried. One cause
+  of exactly that symptom was found and fixed: while text is selected across
+  the wave's panel (Ctrl+A, or a sweep of the mouse that starts on the times
+  under the wave), the browser takes a drag on the wave as a drag of that
+  selection, cancels the pointer, and nothing is marked or said. The wave
+  now claims the drag and clears the selection, and the labels round it
+  cannot be selected. Whether this is what happened on fyre is not known.
+- **Send the edit list was clicked when Approve was meant.** With marks on
+  the audio, the panel now says what each button does with them before the
+  buttons, and the five second countdown says it again ("Approved, as it is:
+  your 2 marks ask for no new mix"), so Undo can be used knowingly.
