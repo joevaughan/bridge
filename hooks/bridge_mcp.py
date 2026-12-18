@@ -2138,6 +2138,11 @@ class Review(Ask):
                     need = self.need_of(answer) if answer.get("state") in ("uploading", "pending") else []
                     if answer.get("state") == "uploading" and not need:
                         raise ValueError("uploading, but nothing needed")
+                    if not self.registered and self.sources:
+                        # Sizes only, so a run can show whether held bytes were used again.
+                        s.log("submit_for_review", "review %s, audio: %d to upload (%d bytes), %d already held" % (
+                            self.id[:8], len(need), sum(self.sources[p][3] for p in need),
+                            len(self.sources) - len(need)))
                     self.registered = True
                     need_post = False
                     if self.stop.is_set():  # cancelled while the post was in flight

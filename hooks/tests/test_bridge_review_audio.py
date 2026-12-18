@@ -284,7 +284,8 @@ class Reading(unittest.TestCase):
         os.environ["PATH"] = str(self.proj / "no-bin")
         self.addCleanup(os.environ.__setitem__, "PATH", self.old_path)
         write_wav(self.proj / "mix.wav", [1000, -1000] * 4000)
-        (self.proj / "script.md").write_text("# S01E01\n")
+        # Bytes, not write_text: on Windows that writes \r\n and the size below is one more (fyre, PR 43).
+        (self.proj / "script.md").write_bytes(b"# S01E01\n")
         (self.proj / "cues.json").write_text(json.dumps(Timeline.GOOD))
 
     def read(self, *entries):
@@ -565,6 +566,15 @@ class Stdio(Base):
         c = self.go()
         self.assertTrue(c.text(c.call("submit_for_review", self.ARGS))[0].endswith("Nothing to apply. Carry on."))
         self.assertEqual(self.puts, [])
+        # The log says so, sizes only, so a run on a host can show that nothing was sent again.
+        self.assertRegex(self.logtext(), r"submit_for_review review [0-9a-f]{8}, audio: 0 to upload \(0 bytes\), 1 already held\n")
+
+    def test_an_upload_is_noted_in_the_log(self):
+        self.route([audio_verdict("approved", edits=[])])
+        c = self.go()
+        c.text(c.call("submit_for_review", self.ARGS))
+        self.assertEqual(len(self.puts), 1)
+        self.assertRegex(self.logtext(), r"audio: 1 to upload \(\d+ bytes\), 0 already held\n")
 
     def test_retries_then_success(self):
         self.put_replies = [Reply(500, b""), Reply(400, {"error": "mismatch"})]
