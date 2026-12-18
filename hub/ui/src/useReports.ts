@@ -1,8 +1,8 @@
 // Phase 2.2: the reports list as the screen keeps it: the first page, older pages on demand,
-// live arrivals from the `report` SSE event, and reads (docs/PHASE2.md section 9).
+// live arrivals from the `report` SSE event, reads and dismissals (docs/PHASE2.md section 9).
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { unauthorized } from './auth';
-import { markRead, mergeReports, parseReports, reportsQuery, type Report } from './reports';
+import { markRead, mergeReports, parseReports, reportsQuery, withoutReports, type Report } from './reports';
 
 export const PAGE = 50;
 
@@ -19,6 +19,8 @@ export interface ReportsState {
   loadOlder: () => void;
   read: (id: string) => void;
   readAll: () => void;
+  /** Delete a report on the hub, for good. Its row goes at once, and comes back if the hub refuses. */
+  dismiss: (id: string) => void;
   /** The full report, fetching it if the list only has the live stub (or does not have it). */
   full: (id: string, sessionId: string | null) => Promise<Report | null>;
 }
@@ -43,7 +45,7 @@ function postRead(path: string): void {
 }
 
 /** `person`: a signed-in person (reports exist only in sign-in mode, for persons; no probe otherwise). */
-export function useReports(liveSeq: number, live: Report | null, connected: boolean, person: boolean): ReportsState {
+export function useReports(liveSeq: number, live: Report | null, connected: boolean, person: boolean, goneSeq = 0, goneId = ''): ReportsState {
   const [enabled, setEnabled] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [list, setList] = useState<Report[]>([]);
@@ -51,6 +53,8 @@ export function useReports(liveSeq: number, live: Report | null, connected: bool
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState('');
   const [fresh, setFresh] = useState<Set<string>>(() => new Set());
+  // Dismissed reports, here or on another page: hidden whatever a late fetch still returns.
+  const [gone, setGone] = useState<Set<string>>(() => new Set());
   const listRef = useRef(list);
   listRef.current = list;
 
@@ -126,6 +130,32 @@ export function useReports(liveSeq: number, live: Report | null, connected: bool
     postRead('/api/reports/read-all');
   };
 
+  // Another page (or this one) dismissed a report.
+  useEffect(() => {
+    if (goneSeq && goneId) setGone((g) => (g.has(goneId) ? g : new Set(g).add(goneId)));
+  }, [goneSeq]);
+
+  const dismiss = (id: string) => {
+    const back = (why: string) => {
+      setGone((g) => {
+        const n = new Set(g);
+        n.delete(id);
+        return n;
+      });
+      setError(`The report was not dismissed: ${why}`);
+    };
+    setGone((g) => new Set(g).add(id));
+    void fetch('/api/reports/' + encodeURIComponent(id) + '/dismiss', { method: 'POST', cache: 'no-store', headers: { 'X-Bridge-Action': 'dismiss' } }).then(
+      (r) => {
+        if (r.status === 401) unauthorized();
+        // 404: already gone (dismissed on another page, or older than 30 days).
+        if (r.ok || r.status === 404) setError('');
+        else back(`the hub answered ${r.status}.`);
+      },
+      () => back('could not reach the hub.'),
+    );
+  };
+
   const full = async (id: string, sessionId: string | null): Promise<Report | null> => {
     const have = listRef.current.find((x) => x.id === id);
     if (have && have.full) return have;
@@ -134,5 +164,5 @@ export function useReports(liveSeq: number, live: Report | null, connected: bool
     return p.list.find((x) => x.id === id) ?? have ?? null;
   };
 
-  return { enabled, loaded, list, more, loadingOlder, error, fresh, loadOlder, read, readAll, full };
+  return { enabled, loaded, list: withoutReports(list, gone), more, loadingOlder, error, fresh, loadOlder, read, readAll, dismiss, full };
 }

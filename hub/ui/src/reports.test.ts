@@ -25,6 +25,7 @@ import {
   reportsQuery,
   reportWho,
   shownReports,
+  withoutReports,
   type Report,
 } from './reports';
 
@@ -93,6 +94,13 @@ describe('the list', () => {
     expect(ids(shownReports(more, null, keepUnread(keep, more)))).toEqual(['n', 'a', 'b']);
     // switched off and on again: only what is unread now
     expect(ids(shownReports(more, null, keepUnread(new Set(), more)))).toEqual([]);
+  });
+  it('hides dismissed reports, whatever a late fetch still returns', () => {
+    const l = [R('a', 1), R('b', 2, { unread: true }), R('c', 3)];
+    expect(withoutReports(l, new Set())).toBe(l);
+    expect(withoutReports(l, new Set(['b', 'zz'])).map((r) => r.id)).toEqual(['a', 'c']);
+    expect(withoutReports(mergeReports(l, [R('b', 2, { unread: true })]), new Set(['b'])).map((r) => r.id)).toEqual(['a', 'c']);
+    expect(countByKind(withoutReports(l, new Set(['b']))).all.unread).toBe(0);
   });
   it('names who reported', () => {
     expect(reportWho({ project_name: '', role: '', label: 'songs/arranger', host: 'pyra' })).toEqual({ project: 'songs', role: 'arranger', host: 'pyra' });

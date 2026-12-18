@@ -48,7 +48,7 @@ export function App() {
   }, []);
 
   const L = useMemo(() => lanes(hub.sessions), [hub.sessions]);
-  const reports = useReports(hub.liveSeq, hub.liveReport, hub.connected, !!acct.name);
+  const reports = useReports(hub.liveSeq, hub.liveReport, hub.connected, !!acct.name, hub.goneSeq, hub.goneReport);
   // 2.2: questions that belong to no session the screen knows.
   const { asks: allAsks, undelivered: allUndelivered } = useAsks(!!acct.name, hub.lastAt);
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
@@ -476,6 +476,10 @@ export function App() {
           colour={projectColour(enrichReport(drawer.report, hub.sessions, projectsForReports).colour)}
           now={now}
           onClose={closeDrawer}
+          onDismiss={() => {
+            reports.dismiss(drawer.report!.id);
+            closeDrawer();
+          }}
           onOpenSession={(kind, s) => setDrawer({ kind, sid: s.id, last: s, from: drawer.from })}
         />
       )}

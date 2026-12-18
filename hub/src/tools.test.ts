@@ -572,6 +572,52 @@ test('a blocked report keeps its session needing you until read, or until a new 
   }
 });
 
+test('dismiss: a report is deleted for good; the session falls back to its previous report; a blocked one stops blocking; persons are told, hosts are not', async () => {
+  const c = await start();
+  try {
+    await event(c, SID, 'SessionStart');
+    await event(c, SID, 'Stop');
+    const k = conn(c);
+    const first = (await postReport(k, reportBody({ session_id: SID }, { kind: 'done', title: 'FIRST' }))).body.id;
+    const blocked = (await postReport(k, reportBody({ session_id: SID }, { kind: 'blocked', title: 'SECRET-BLOCKED-TITLE' }))).body.id;
+    const loose = (await postReport(k, reportBody({ session_id: null }, { title: 'loose' }))).body.id;
+    assert.equal((await get(c, '/api/waiting', HOST)).body.blocking, 1);
+    assert.equal((await sessionOf(c, { Cookie: c.cookie })).s.report.id, blocked);
+    // Only a signed-in person, with the action header and the origin.
+    assert.equal((await act(c, `/api/reports/${blocked}/dismiss`, 'read')).status, 403);
+    assert.equal((await act(c, `/api/reports/${blocked}/dismiss`, 'dismiss', {}, { Origin: '' })).status, 403);
+    assert.equal((await act(c, `/api/reports/${blocked}/dismiss`, 'dismiss', {}, { Cookie: '', Authorization: `Bearer ${PYRA_TOKEN}` })).status, 403);
+    assert.equal((await get(c, '/api/reports')).body.items.length, 3, 'a refused dismiss removes nothing');
+    let ok: { status: number; body: string } | undefined;
+    const [hf, pf] = await Promise.all([
+      sseCollect(c.base, HOST, 1200),
+      sseCollect(c.base, { Cookie: c.cookie }, 1200, () => void act(c, `/api/reports/${blocked}/dismiss`, 'dismiss').then((r) => (ok = r))),
+    ]);
+    assert.deepEqual(JSON.parse(ok!.body), { ok: true });
+    assert.deepEqual(pf.filter(([e]) => e === 'report_gone').map(([, d]) => JSON.parse(d)), [{ id: blocked }]);
+    assert.equal(hf.filter(([e]) => e === 'report_gone').length, 0, 'a host token is not told');
+    assert.deepEqual((await get(c, '/api/reports')).body.items.map((x: any) => x.id), [loose, first]);
+    assert.equal((await get(c, '/api/waiting', HOST)).body.blocking, 0, 'the dismissed blocked report no longer blocks');
+    assert.equal((await sessionOf(c, { Cookie: c.cookie })).s.report.id, first, 'the card shows the previous report');
+    // Gone is gone: a second dismiss and a read are 404.
+    assert.equal((await act(c, `/api/reports/${blocked}/dismiss`, 'dismiss')).status, 404);
+    assert.equal((await act(c, `/api/reports/${blocked}/read`, 'read')).status, 404);
+    assert.equal((await act(c, '/api/reports/nope/dismiss', 'dismiss')).status, 404);
+    // A report with no session, and the last report of a session.
+    assert.equal((await act(c, `/api/reports/${loose}/dismiss`, 'dismiss')).status, 200);
+    assert.equal((await act(c, `/api/reports/${first}/dismiss`, 'dismiss')).status, 200);
+    assert.deepEqual((await get(c, '/api/reports')).body.items, []);
+    assert.ok(!(await sessionOf(c, { Cookie: c.cookie })).s.report, 'no report left on the card');
+    // The log says who dismissed what, never the text.
+    const lines = c.logs.filter((l) => l.includes('report dismissed'));
+    assert.equal(lines.length, 3);
+    assert.match(lines[0], new RegExp(`report dismissed: pyra ${blocked.slice(0, 8)} blocked by \\S+`));
+    for (const l of c.logs) assert.ok(!l.includes('SECRET-BLOCKED-TITLE'), l);
+  } finally {
+    await c.close();
+  }
+});
+
 test('retention: reports and questions older than 30 days are pruned', async () => {
   const dataDir = tmp();
   let clock = Date.now();

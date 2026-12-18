@@ -111,6 +111,7 @@ const DECIDE_RE = /^\/hooks\/decide(?:\/([A-Za-z0-9_-]{1,64})(\/gone)?)?$/;
 const ASK_HOOK_RE = /^\/hooks\/ask(?:\/([A-Za-z0-9-]{1,64})(\/gone)?)?$/;
 const ANSWER_RE = /^\/api\/asks\/([^/]{1,100})\/answer$/;
 const READ_RE = /^\/api\/reports\/([^/]{1,100})\/read$/;
+const REPORT_DISMISS_RE = /^\/api\/reports\/([^/]{1,100})\/dismiss$/;
 const LAUNCH_TRUST_RE = /^\/api\/launches\/([^/]{1,100})\/trust$/;
 const STEER_RE = /^\/api\/sessions\/([^/]{1,600})\/(prompt|interrupt|end|mode)$/;
 const HOST_FOLDERS_RE = /^\/api\/hosts\/([A-Za-z0-9._-]{1,64})\/(folders|dirs)$/;
@@ -421,6 +422,10 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     reported: (ev) => {
       const data = JSON.stringify(ev);
       for (const c of clients) if (streamOwner.has(c)) c.write(`event: report\ndata: ${data}\n\n`);
+    },
+    reportGone: (id) => {
+      const data = JSON.stringify({ id });
+      for (const c of clients) if (streamOwner.has(c)) c.write(`event: report_gone\ndata: ${data}\n\n`);
     },
     timings: opts.toolTimings,
   });
@@ -924,7 +929,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (mode !== 'off') return signinHandler(req, res, url, p);
     // 2.1: decisions exist only in sign-in mode.
     if (
-      DECISION_RE.test(p) || ANSWER_RE.test(p) || READ_RE.test(p) || p === '/api/reports/read-all' || p === '/api/reports' || p === '/api/asks' ||
+      DECISION_RE.test(p) || ANSWER_RE.test(p) || READ_RE.test(p) || REPORT_DISMISS_RE.test(p) || p === '/api/reports/read-all' || p === '/api/reports' || p === '/api/asks' ||
       p === '/api/launches' || p === '/api/steer-log' || LAUNCH_TRUST_RE.test(p) || STEER_RE.test(p) || HOST_FOLDERS_RE.test(p)
     ) {
       req.resume();
@@ -1023,6 +1028,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const rm = READ_RE.exec(p);
     if (rm && rm[1] !== 'read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.read(rm[1], user));
     if (p === '/api/reports/read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.readAll(user));
+    const rdm = REPORT_DISMISS_RE.exec(p);
+    if (rdm) return personAction(req, res, w, 'dismiss', 1024, (_raw, user) => tools.dismiss(rdm[1], user));
     // 2.3: launching and steering.
     if (p === '/api/launches' && method === 'POST') return personAction(req, res, w, 'launch', LAUNCH_BODY_MAX, (raw, user) => steering.launch(raw, user));
     const tr = LAUNCH_TRUST_RE.exec(p);

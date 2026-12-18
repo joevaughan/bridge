@@ -38,6 +38,9 @@ export interface HubState {
   /** The latest `report` event (2.2) and a counter that changes with each one. */
   liveReport: Report | null;
   liveSeq: number;
+  /** The id in the latest `report_gone` event (a report was dismissed, here or on another page) and its counter. */
+  goneReport: string;
+  goneSeq: number;
   /** The hub answered 401 and sign-in is not in use: the page needs ?token= once (older hubs). */
   authNeeded: boolean;
 }
@@ -59,6 +62,8 @@ const INITIAL: HubState = {
   launchSeq: 0,
   liveReport: null,
   liveSeq: 0,
+  goneReport: '',
+  goneSeq: 0,
   authNeeded: false,
 };
 
@@ -323,6 +328,17 @@ export function useHub(): HubState {
           r = null;
         }
         if (r) patch((s) => ({ liveReport: r, liveSeq: s.liveSeq + 1 }));
+      });
+      // A report was dismissed (persons only): every open page drops its row.
+      es.addEventListener('report_gone', (ev) => {
+        let id = '';
+        try {
+          const v = JSON.parse((ev as MessageEvent<string>).data) as { id?: unknown };
+          id = typeof v.id === 'string' ? v.id : '';
+        } catch {
+          id = '';
+        }
+        if (id) patch((s) => ({ goneReport: id, goneSeq: s.goneSeq + 1 }));
       });
       es.addEventListener('error', () => {
         onDown();

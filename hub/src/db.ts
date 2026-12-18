@@ -422,6 +422,11 @@ export class Store {
     return Number(this.db.prepare('UPDATE reports SET read_at = ?, read_by = ? WHERE id = ? AND read_at IS NULL').run(at, by, id).changes) > 0;
   }
 
+  /** Removes one report for good. Returns whether it was there. */
+  deleteReport(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM reports WHERE id = ?').run(id).changes) > 0;
+  }
+
   readAllReports(at: string, by: string): number {
     return Number(this.db.prepare('UPDATE reports SET read_at = ?, read_by = ? WHERE read_at IS NULL').run(at, by).changes);
   }
