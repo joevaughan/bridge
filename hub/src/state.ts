@@ -255,13 +255,18 @@ export function applyEvent(
       }
       break;
     }
+    // Counter only, never the status. Claude Code also runs short helpers of
+    // its own after a turn has finished (about a second after `Stop`, and
+    // again after about three minutes of quiet), and they arrive as sub-agent
+    // events: taken as work, they put every finished session back in Working
+    // and wiped its last message (seen on pyra and fyre, 17 and 18 December
+    // 2026). Real work always shows another way: a prompt (a background
+    // agent's result arrives as one, `<task-notification>`), or a tool event.
     case 'SubagentStart':
       s.subagents += 1;
-      if (!isBlocking(s)) setStatus(s, 'working', nowIso);
       break;
     case 'SubagentStop':
       s.subagents = Math.max(0, s.subagents - 1);
-      if (!isBlocking(s)) setStatus(s, 'working', nowIso);
       break;
     case 'PermissionRequest': {
       const tool = str(ev.tool_name);

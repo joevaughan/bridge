@@ -69,13 +69,42 @@ test('UserPromptSubmit -> working, stores trimmed single-line last_prompt <= 140
   assert.ok(s.last_prompt.startsWith('line one line two'));
 });
 
-test('PostToolUse, PostToolUseFailure, PermissionDenied, SubagentStart/Stop -> working', () => {
-  for (const n of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied', 'SubagentStart', 'SubagentStop']) {
+test('PostToolUse, PostToolUseFailure, PermissionDenied -> working', () => {
+  for (const n of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
     const s = run([[ev('Stop', { last_assistant_message: 'a' })], [ev(n, { tool_name: 'Bash' }), 3]]);
     assert.equal(s.status, 'working', n);
     assert.equal(s.status_since, at(3), n);
     assert.equal(s.detail, '', n);
   }
+});
+
+test('SubagentStart/Stop never change the status: a finished session stays finished', () => {
+  // Claude Code's own helpers after a turn (about 1 s after Stop, and after ~3 min of quiet) arrive as these.
+  for (const n of ['SubagentStart', 'SubagentStop']) {
+    const done = run([[ev('UserPromptSubmit', { prompt: 'p' })], [ev('Stop', { last_assistant_message: 'All done.' }), 1], [ev(n, { agent_id: 'x' }), 2]]);
+    assert.equal(done.status, 'done', n);
+    assert.equal(done.status_since, at(1), n);
+    assert.equal(done.detail, 'All done.', n);
+    assert.equal(done.last_event_at, at(2), n);
+    const ready = run([[ev('SessionStart')], [ev(n, { agent_id: 'x' }), 2]]);
+    assert.equal(ready.status, 'ready', n);
+    const ended = run([[ev('SessionEnd', { reason: 'other' })], [ev(n, { agent_id: 'x' }), 2]]);
+    assert.equal(ended.status, 'ended', n);
+    assert.equal(ended.ended_at, at(0), n);
+    const working = run([[ev('UserPromptSubmit', { prompt: 'p' })], [ev(n, { agent_id: 'x' }), 2]]);
+    assert.equal(working.status, 'working', n);
+    assert.equal(working.status_since, at(0), n);
+  }
+});
+
+test('after a finished turn, the things that do mean work still move it to working', () => {
+  const base: Array<[Record<string, unknown>, number?]> = [[ev('Stop', { last_assistant_message: 'a' })], [ev('SubagentStop', { agent_id: 'x' }), 1]];
+  // a background agent's result arrives as a prompt
+  const woken = run([...base, [ev('UserPromptSubmit', { prompt: '<task-notification> <task-id>b1</task-id>' }), 5]]);
+  assert.equal(woken.status, 'working');
+  assert.equal(woken.status_since, at(5));
+  const tool = run([...base, [ev('PostToolUse', { tool_name: 'Bash', agent_id: 'bg' }), 5]]);
+  assert.equal(tool.status, 'working');
 });
 
 test('PermissionRequest -> needs_permission with Bash command detail', () => {
