@@ -505,9 +505,10 @@ test('sessions carry review for a person only; needing you for both; the SSE rev
     assert.equal(ps.status, 'done', 'a person sees the hook status');
     for (const p of ['/api/sessions', '/api/waiting']) {
       const h = await get(c, p, HOST);
-      assert.ok(!h.raw.includes('"review"') && !h.raw.includes('R2') && !h.raw.includes('reviews_pending'), p);
+      // (the one word "review" as `bridge_need` is allowed: no review field, title or count)
+      assert.ok(!h.raw.includes('"review":') && !h.raw.includes('R2') && !h.raw.includes('reviews_pending'), p);
       const s = h.body.sessions[0];
-      assert.deepEqual([s.status, s.needs_you], ['needs_input', true], p);
+      assert.deepEqual([s.status, s.needs_you, s.bridge_need], ['needs_input', true, 'review'], p);
     }
     for (const h of [HOST, { Cookie: c.cookie }]) assert.equal((await get(c, '/api/waiting', h)).body.blocking, 1);
     // A pending review with no session counts too.

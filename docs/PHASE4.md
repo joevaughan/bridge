@@ -110,8 +110,9 @@ gets `403` on every other route (`/hooks/*`, `/api/*`, the agent socket).
 `{"ok":true,"paused":bool,"limits":{…}}`. `host` must equal
 `BRIDGE_CONTROLLER_HOST` (`403 wrong_host`). The hub marks that session of
 that host as the controller's. One session at a time: a later hello
-replaces it. The mark ends when that session ends or after 24 hours with
-no `/control/*` request. `session_id` null (no `CLAUDE_CODE_SESSION_ID`):
+replaces it. The mark ends after 24 hours with no `/control/*` request. It
+does not end when the session reports its end (section 11); the session's
+status then reads `ended`. `session_id` null (no `CLAUDE_CODE_SESSION_ID`):
 the tools work, there is no marked session and no chat.
 
 ### 3.2 Reading
@@ -549,3 +550,36 @@ controller install|status|uninstall`. Where section 5 was silent:
     that line at the start of the text is removed (exact leading match only), and nothing says
     "Joe's answer". Joe's result is unchanged. Any other value of `by` is treated as a malformed
     answer (retried, then "could not be reached"), so an answer is never called Joe's by mistake.
+
+## 11. Changes after the fyre build (18 December 2026)
+
+agent-shell 0.3.0 and backtalk's `.voice_say` were built on fyre and
+reviewed (`docs/REVIEW-4.1-fyre.md`). The build showed three things the hub
+and the hook had to do, and the review one more.
+
+1. **A pane declared by the session's host.** The hub types into a session
+   only when it holds its pane, and it learned panes only from tmux and
+   psmux. The Chat session is in neither, and setting `TMUX` there would
+   change how Claude Code behaves. The hook (`bridge_post.py`) now also
+   takes `BRIDGE_PANE`, `BRIDGE_PANE_SOCKET` and `BRIDGE_PANE_SESSION`
+   from the session's environment, all three or none, by the rules of the
+   tmux values, and only when real tmux or psmux is absent. agent-shell
+   sets them for the Chat session.
+2. **The session meant.** Every steer request the hub relays now carries
+   `session_id`. tmux and psmux go by the pane and ignore it. agent-shell's
+   Chat answers only for its own session id, so a session that merely
+   claims the Chat's pane cannot have a prompt typed into the Chat.
+3. **Why a session needs Joe, in one word.** For a host token, a session
+   that needs him for a Bridge reason carries `bridge_need`: `question`,
+   `review` or `blocked` (a question first, then a blocked report, else a
+   review). No text. A person is not sent the field.
+4. **Two processes, one session id.** On fyre the Chat and voice share a
+   session id, and voice ending sends a `SessionEnd` while the Chat lives
+   on. So the controller's mark no longer ends at `SessionEnd` (it ends
+   when replaced or after 24 hours without a `/control/*` request), and a
+   `SessionEnd` that carries no pane fields no longer makes the hub forget
+   the session's pane. A session in tmux, psmux or a declared pane reports
+   its own end with its pane, and that clears it as before.
+
+The page gained words for the Chat session's own refusals
+(`input_not_empty`, `dialog_open`, `state_changed`).

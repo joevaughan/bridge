@@ -376,7 +376,12 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (!person) {
       // 2.3: a host token (agent-shell) sees an interrupted session as `done`: ready for you, not blocking, not working.
       return base.map((s) => {
-        if (needs(s)) return { ...s, status: 'needs_input' as const, needs_you: true };
+        if (needs(s)) {
+          // 4.1: `bridge_need` says why, as one word and no text, so agent-shell can say
+          // "has a question", "has something to review" or "is blocked" aloud.
+          const k = (tools.anyNeeds ? tools.needKind(s.id, s.host) : null) ?? 'review';
+          return { ...s, status: 'needs_input' as const, needs_you: true, bridge_need: k };
+        }
         if (s.status === 'interrupted') return { ...s, status: 'done' as const };
         return s;
       });

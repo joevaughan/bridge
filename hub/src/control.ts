@@ -248,8 +248,7 @@ export class Control {
     if (!sid || !host) return null;
     const seen = this.d.store.getControllerState('seen');
     if (!seen || this.d.now() - Date.parse(seen) > this.t.markMs) return null;
-    const s = this.d.session(sid);
-    if (s && s.status === 'ended') return null;
+    // An ended session keeps the mark (see onEvent): its status is reported as it is.
     return { host, session_id: sid };
   }
 
@@ -820,12 +819,11 @@ export class Control {
   onEvent(host: string, sessionId: string, event: string, ev: Obj): void {
     if (this.closed) return;
     const h = host.toLowerCase();
-    if (event === 'SessionEnd') {
-      const sid = this.d.store.getControllerState('mark_session');
-      const mh = this.d.store.getControllerState('mark_host');
-      if (sid === sessionId && mh === h) this.clearMark('session ended');
-      return;
-    }
+    // The mark does not end at SessionEnd. On fyre the agent's Chat and its voice are two processes on one
+    // session id (measured 18 December 2026): restarting voice sends a SessionEnd while the Chat lives on,
+    // and the next event revives the session. The mark ends when a later hello replaces it or after 24 hours
+    // with no /control request; meanwhile the session's own status says whether it is running.
+    if (event === 'SessionEnd') return;
     if (event === 'UserPromptSubmit') {
       if (typeof ev.prompt !== 'string') return;
       const prompt = norm(ev.prompt);

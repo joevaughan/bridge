@@ -238,7 +238,10 @@ export class Steering {
     const at = this.iso();
     if (typeof ev.cwd === 'string' && ev.cwd.length > 0 && ev.cwd.length <= 4096 && !CONTROL_RE.test(ev.cwd)) this.d.store.seenFolder(h, ev.cwd, at);
     if (event === 'SessionEnd') {
-      if (this.panes.delete(sessionId)) {
+      // 4.1: an end reported from outside the pane (no pane fields) does not forget the pane. agent-shell's
+      // Chat and its voice share one session id; voice ending must not stop the Bridge reaching the Chat.
+      // A session in tmux, psmux or a declared pane reports its own end with its pane, as before.
+      if (paneOf(ev) !== null && this.panes.delete(sessionId)) {
         this.d.store.clearPane(sessionId);
         this.d.changed();
       }
@@ -538,7 +541,10 @@ export class Steering {
     let r: OpResult<Obj>;
     try {
       // The pane, socket and (psmux) session name are the hub's own, from the hook; `session` only when the hook sent one.
-      r = await this.d.live.request<Obj>(host, { ...payload, pane: p.pane, socket: p.socket, ...(p.session ? { session: p.session } : {}) }, { ok: (b) => okOf(action, b), err: errExtra });
+      // 4.1: `session_id` says which Claude Code session is meant. tmux and psmux go by the pane and ignore it;
+      // agent-shell's Chat session answers only for its own id, so a session that merely claims the Chat pane
+      // (pane fields come from a process's environment) cannot have a prompt typed into the Chat.
+      r = await this.d.live.request<Obj>(host, { ...payload, pane: p.pane, socket: p.socket, ...(p.session ? { session: p.session } : {}), session_id: s.id }, { ok: (b) => okOf(action, b), err: errExtra });
     } finally {
       this.inflight.delete(s.id);
     }

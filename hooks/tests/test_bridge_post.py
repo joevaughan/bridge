@@ -196,6 +196,24 @@ class Post(unittest.TestCase):
         self.assertEqual(bp.with_tmux(b'{"a":1}', {"PSMUX_SESSION": "m-a"}), b'{"a":1}')
         self.assertEqual(bp.with_tmux(b'{"tmux_session":"x"}', psmux), b'{"tmux_session":"x"}')
 
+    def test_a_pane_declared_by_the_session_host(self):
+        # 4.1: agent-shell's Chat session is not in tmux; its host declares where it is.
+        sys.path.insert(0, str(bh.POSTER_SRC.parent))
+        import bridge_post as bp
+        chat = {"BRIDGE_PANE": "%0", "BRIDGE_PANE_SOCKET": "/agent-shell/chat", "BRIDGE_PANE_SESSION": "agent-shell-chat"}
+        self.assertEqual(json.loads(bp.with_tmux(b'{"a":1}', chat)),
+                         {"a": 1, "tmux_pane": "%0", "tmux_socket": "/agent-shell/chat", "tmux_session": "agent-shell-chat"})
+        # all three or nothing, each by the rules of the tmux values
+        for bad in (dict(chat, BRIDGE_PANE="0"), dict(chat, BRIDGE_PANE_SOCKET="agent-shell/chat"),
+                    dict(chat, BRIDGE_PANE_SOCKET="/a\x1bb"), dict(chat, BRIDGE_PANE_SESSION="has space"),
+                    {k: v for k, v in chat.items() if k != "BRIDGE_PANE_SESSION"},
+                    {k: v for k, v in chat.items() if k != "BRIDGE_PANE_SOCKET"}):
+            self.assertEqual(bp.with_tmux(b'{"a":1}', bad), b'{"a":1}', bad)
+        # real tmux or psmux wins over a declaration
+        both = dict(chat, TMUX_PANE="%7", TMUX="/tmp/tmux-1000/default,123,0")
+        self.assertEqual(json.loads(bp.with_tmux(b'{"a":1}', both)),
+                         {"a": 1, "tmux_pane": "%7", "tmux_socket": "/tmp/tmux-1000/default"})
+
 
 if __name__ == "__main__":
     unittest.main()

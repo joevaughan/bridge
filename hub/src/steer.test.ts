@@ -354,6 +354,7 @@ test('prompt: sent when idle, queued when working; refused with a dialog, unknow
     assert.deepEqual(await call(c, p, 'steer', { text: 'Run the tests.' }), { status: 200, body: { ok: true, outcome: 'sent' } });
     const op = a.ops[a.ops.length - 1];
     assert.deepEqual([op.op, op.pane, op.socket, op.text, op.clear], ['session.prompt', '%7', FAKE_SOCKET, 'Run the tests.', false]);
+    assert.equal(op.session_id, SID, '4.1: the session meant is named, for a host that types into its own terminal');
     assert.deepEqual(await call(c, p, 'steer', { text: 'And then the lint.' }), { status: 200, body: { ok: true, outcome: 'queued' } });
     a.setPane('%7', { state: 'permission', mode: null });
     assert.deepEqual(await call(c, p, 'steer', { text: 'hello' }), { status: 409, body: { error: 'dialog_open', state: 'permission' } });

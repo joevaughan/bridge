@@ -313,11 +313,14 @@ test('hello: the controller host only; marks one session (replaced by a later he
     assert.equal((await get(c, '/api/controller')).body.session, null);
     await hello(c, null);
     assert.equal(hellos(), 3, 'a repeated hello without a session is not recorded either');
-    // Ends with its session.
+    // Does NOT end with a SessionEnd: on fyre voice and the Chat share one session id, and voice ending
+    // must not unmark the Chat. The session's own status says it ended; the next event revives it.
     await hello(c, CSID);
     assert.equal(hellos(), 4);
     await event(c, CSID, 'SessionEnd', { reason: 'exit' }, 'feng');
-    assert.equal((await get(c, '/api/controller')).body.session, null);
+    assert.deepEqual([(await get(c, '/api/controller')).body.session.id, (await get(c, '/api/controller')).body.session.status], [CSID, 'ended']);
+    await event(c, CSID, 'UserPromptSubmit', { prompt: 'back' }, 'feng');
+    assert.equal((await get(c, '/api/controller')).body.session.status, 'working');
     // Ends after 24 hours without a /control request (reading /api/controller does not count).
     await event(c, SID2, 'SessionStart', {}, 'feng');
     await hello(c, SID2);

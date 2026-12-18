@@ -244,6 +244,15 @@ export function failureWords(code: string, host = 'fyre', max = CHAT_MAX_DEFAULT
       return 'an earlier message is still waiting for its reply.';
     case 'not_delivered':
       return 'the session did not take the message within 30 seconds.';
+    case 'input_not_empty':
+      return "something is typed in the agent's Chat box on " + (host || 'its host') + '. Send or clear it there, then send again.';
+    case 'dialog_open':
+      return "a dialog is open in the agent's Chat session. Answer it there first.";
+    case 'state_changed':
+    case 'unknown_state':
+      return "the agent's Chat screen was not as expected, so nothing was sent. Try again.";
+    case 'refused_prefix':
+      return 'messages that start with ! or / are not sent from the Bridge.';
     case 'host_offline':
       return `the agent on ${host || 'its host'} is not connected.`;
     case 'unreachable':
