@@ -138,6 +138,14 @@ export function stripSgr(line: string): string {
 // ------------------------------------------------------------- lines ----
 
 const RULE = /^[─━═╌╍┄┅]{10,}$/;
+/**
+ * The input box's TOP rule. Claude Code writes a session's name into its right end when it has one:
+ * "──────────────── bridge-agent-shell-fyre ─" (seen on fyre, 18 December 2026, Claude Code 2.1.352;
+ * without this the named Chat session read as "no input box at the bottom"). A rule of at least ten
+ * characters, then at most one label of up to 80 characters with no rule character in it, then a
+ * short rule. The bottom rule never has a label and is still matched by RULE alone.
+ */
+const TOP_RULE = /^[─━═╌╍┄┅]{10,}(?: [^\s─━═╌╍┄┅][^─━═╌╍┄┅]{0,78} [─━═╌╍┄┅]{1,8})?$/;
 const BORDER = /^[│┃|]\s?|\s?[│┃|]$/g;
 
 /** A line as matched: SGR removed, box sides and outer spaces removed. */
@@ -246,7 +254,7 @@ export function classifyPane(capture: string): Classification {
   let r1 = -1;
   if (r2 > 0) {
     for (let i = r2 - 1; i >= Math.max(0, r2 - 40); i--) {
-      if (RULE.test(L[i])) {
+      if (TOP_RULE.test(L[i])) {
         r1 = i;
         break;
       }
@@ -265,7 +273,7 @@ export function classifyPane(capture: string): Classification {
   // A second rule + "❯" pair above the box in the live area: two input boxes.
   // A status script that prints a rule and a ❯ line could draw a fake box
   // under the real one and so hide what is typed in the real one.
-  if (box) for (let i = liveStart; i < r1 - 1; i++) if (RULE.test(L[i]) && POINTED.test(L[i + 1])) return UNKNOWN("two input boxes");
+  if (box) for (let i = liveStart; i < r1 - 1; i++) if (TOP_RULE.test(L[i]) && POINTED.test(L[i + 1])) return UNKNOWN("two input boxes");
 
   const region: { i: number; l: string }[] = [];
   for (let i = liveStart; i < n; i++) if (!(box && i > r1 && i < r2) && !(box && i > r2)) region.push({ i, l: L[i] });
@@ -403,7 +411,7 @@ export function classifyPane(capture: string): Classification {
         if (!(below.length > 0 && below.every((l) => /^\/[a-z][a-z0-9:-]*(\s|$)/.test(l)))) break;
         let m1 = -1;
         for (let i = m2 - 1; i >= Math.max(0, m2 - 40); i--)
-          if (RULE.test(L[i])) {
+          if (TOP_RULE.test(L[i])) {
             m1 = i;
             break;
           }
