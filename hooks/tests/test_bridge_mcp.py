@@ -186,11 +186,11 @@ class Protocol(Base):
         self.assertEqual(r["protocolVersion"], "2025-06-18")
         self.assertEqual(r["serverInfo"]["name"], "bridge")
         self.assertIn("tools", r["capabilities"])
-        self.assertLessEqual(len(r["instructions"]), 900)
+        self.assertLessEqual(len(r["instructions"]), 1400)
         self.assertIn("stop and wait", r["instructions"])
         tools = c.reply(c.request("tools/list"))["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["report", "ask"])
-        rep, ask = tools
+        self.assertEqual([t["name"] for t in tools], ["report", "ask", "submit_for_review", "review_result", "review_file"])
+        rep, ask = tools[:2]
         self.assertEqual(rep["inputSchema"]["required"], ["kind", "title", "summary"])
         self.assertEqual(rep["inputSchema"]["properties"]["kind"]["enum"], ["done", "review", "blocked", "progress"])
         self.assertEqual(ask["inputSchema"]["required"], ["question", "context"])
@@ -700,7 +700,7 @@ class Secrets(Base):
 
 class InProcess(unittest.TestCase):
     def test_instructions_and_descriptions(self):
-        self.assertLessEqual(len(bm.INSTRUCTIONS), 900)
+        self.assertLessEqual(len(bm.INSTRUCTIONS), 1400)  # PHASE3 2.6
         for must in ("not be at this terminal", "report", "review", "blocked", "fifteen minutes",
                      "has not read this session", "context", "stop and wait", "question dialog"):
             self.assertIn(must, bm.INSTRUCTIONS)

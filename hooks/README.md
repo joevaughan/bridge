@@ -323,6 +323,19 @@ With tools on, every Claude Code session on this host gets two tools from a smal
   (Esc), the server tells the hub and the card clears. If the hub cannot be reached for 5 minutes the
   agent is told to ask in the conversation instead.
 
+**Text review (Phase 3.1).** Three more tools: `submit_for_review` hands Joe one to ten text files
+with a title and what to check, and waits for his verdict as `ask` waits for an answer;
+`review_result` collects a verdict without waiting (with no id: every review of this session's
+folder that is waiting or has an uncollected verdict); `review_file` returns his edited text of one
+file, a page at a time. This is the only time the server reads files, and only the files the agent
+names: each path is resolved (links followed) and must lie inside the session's folder
+(`CLAUDE_PROJECT_DIR`), be a regular file, not be inside a `.git` folder, be UTF-8 without NUL, at
+most 512 KB (2 MB together); on Windows another drive, UNC and `\\?\` paths are refused. The
+server writes nothing. A review is told `gone` only when its call is cancelled (Esc); when the
+session ends it simply stops waiting, and the verdict waits on the hub for `review_result`. The log
+line gives the outcome, the file count and the bytes, never a path or any text. Contract:
+`docs/PHASE3.md`, increment 3.1.
+
 The server's instructions (read by every session) tell the agent when to report, to write for
 someone who has not read the session, and after `ask` to stop and wait.
 

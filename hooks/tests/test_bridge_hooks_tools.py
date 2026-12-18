@@ -246,7 +246,7 @@ class Tools(Base):
             capture_output=True, timeout=30)
         self.assertEqual(p.stderr, b"")
         out = [json.loads(x) for x in p.stdout.splitlines()]
-        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["report", "ask"])
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["report", "ask", "submit_for_review", "review_result", "review_file"])
         # stdin closed straight after the call: the report thread may or may not have answered; the hub got it
         self.assertEqual(hub.received[0][1], "/hooks/report")
 
