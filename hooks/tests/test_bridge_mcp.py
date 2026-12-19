@@ -189,7 +189,7 @@ class Protocol(Base):
         self.assertLessEqual(len(r["instructions"]), 1400)
         self.assertIn("stop and wait", r["instructions"])
         tools = c.reply(c.request("tools/list"))["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["report", "ask", "submit_for_review", "review_result", "review_file"])
+        self.assertEqual([t["name"] for t in tools], ["report", "ask", "submit_for_review", "review_result", "review_file", "get_attachments"])
         rep, ask = tools[:2]
         self.assertEqual(rep["inputSchema"]["required"], ["kind", "title", "summary"])
         self.assertEqual(rep["inputSchema"]["properties"]["kind"]["enum"], ["done", "review", "blocked", "progress"])
