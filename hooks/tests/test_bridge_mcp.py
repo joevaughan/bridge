@@ -189,7 +189,7 @@ class Protocol(Base):
         self.assertLessEqual(len(r["instructions"]), 1400)
         self.assertIn("stop and wait", r["instructions"])
         tools = c.reply(c.request("tools/list"))["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["report", "ask", "submit_for_review", "review_result", "review_file"])
+        self.assertEqual([t["name"] for t in tools], ["report", "ask", "submit_for_review", "review_result", "review_file", "get_attachments"])
         rep, ask = tools[:2]
         self.assertEqual(rep["inputSchema"]["required"], ["kind", "title", "summary"])
         self.assertEqual(rep["inputSchema"]["properties"]["kind"]["enum"], ["done", "review", "blocked", "progress"])
@@ -408,6 +408,29 @@ class Ask(Base):
         self.hub.responder = self.ask_route([{"state": "answered", "answer": {"text": "x", "option": None, "by": "bot"}}] * 1000)
         c = self.start()
         self.assertEqual(c.text(c.call("ask", Q), timeout=15)[0], bm.ASK_UNREACHABLE)
+
+    def test_answers_with_attachments_keep_the_line(self):
+        L = bm.CONTROLLER_LINE
+        line = ("[Joe attached 2 file(s) through the Bridge: logo-b.png, notes.pdf. Call the bridge tool "
+                "get_attachments to receive them.]")
+        J = "Joe's answer (from the Bridge):"
+        cases = [
+            ({"text": "Use this one\n" + line, "option": None}, J + " Use this one\n" + line),
+            ({"text": "\n" + line, "option": 1}, J + " Blue\n" + line),
+            ({"text": "Logo B, see attached\r\n" + line + "\n", "option": 1}, J + " Blue - Logo B, see attached\n" + line),
+            ({"text": line, "option": None}, J + "\n" + line),
+            ({"text": L + "\nthe darker one\n" + line, "option": 1, "by": "controller"},
+             L + "\nBlue - the darker one\n" + line),
+            ({"text": "Before\n" + line + "\nafter", "option": None},
+             J + " Before " + line + " after"),  # not at the end: cleaned as any answer
+            ({"text": "mid " + line + " end", "option": None}, J + " mid " + line + " end"),
+        ]
+        for answer, want in cases:
+            self.hub.responder = self.ask_route([{"state": "answered", "answer": answer}])
+            c = self.start()
+            self.assertEqual(c.text(c.call("ask", Q))[0], want, answer)
+            c.close()
+        self.assertIn("answered (option) (attachments)", self.logtext())
 
     def test_no_options_and_bad_arguments(self):
         self.hub.responder = self.ask_route([{"state": "answered", "answer": {"text": "yes", "option": None}}])

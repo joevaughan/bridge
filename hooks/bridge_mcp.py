@@ -55,10 +55,11 @@ from urllib.parse import quote, urlsplit
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_NAME = "mcp.log"
 SERVER_NAME = "bridge"
-SERVER_VERSION = "3.1.0"
+SERVER_VERSION = "4.1.1"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LINE_MAX = 4 * 1024 * 1024
 FLAGS = ("--host", "--token", "--token-file", "--config", "--progress-interval", "--give-up", "--http-timeout",
+         "--attach-idle",
          "--backoff-max", "--media-timeout")
 
 PROGRESS_INTERVAL = 25.0
@@ -213,6 +214,14 @@ FILE_DESCRIPTION = (
     "long files (at most 2000 lines a call). Says so when he did not edit the file."
 )
 
+ATTACH_DESCRIPTION = (
+    "Receive files Joe attached to you on the Bridge (screenshots, images, documents, any file). Call it "
+    "when a prompt or an answer contains a line saying Joe attached files through the Bridge. The files "
+    "are saved in .bridge-inbox in this project (git ignores it) and the result lists them; open an image "
+    "with the Read tool to see it. again: true fetches ones already fetched (as new copies)."
+)
+
+
 TOOLS = [
     {
         "name": "report",
@@ -320,7 +329,18 @@ TOOLS = [
             "required": ["review", "path"],
             "additionalProperties": False,
         },
-    }
+    },
+    {
+        "name": "get_attachments",
+        "description": ATTACH_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {"again": {"type": "boolean",
+                                     "description": "Optional: true to fetch attachments already fetched again "
+                                                    "(saved as new copies)"}},
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -457,6 +477,7 @@ class Server:
         self.http_timeout = self._num("--http-timeout", HTTP_TIMEOUT, 0.1, HTTP_TIMEOUT)
         self.backoff_max = self._num("--backoff-max", BACKOFF_MAX, 0.01, BACKOFF_MAX)
         self.media_timeout = self._num("--media-timeout", MEDIA_TIMEOUT, 0.1, MEDIA_TIMEOUT)  # tests may only shorten
+        self.attach_idle = self._num("--attach-idle", ATTACH_IDLE, 0.05, ATTACH_IDLE)
         self.bd = None
         self.hub = None
         self.why_off = None
@@ -609,13 +630,23 @@ class Server:
         if args is None:
             args = {}
         meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-        if name not in ("report", "ask", "submit_for_review", "review_result", "review_file"):
+        if name not in ("report", "ask", "submit_for_review", "review_result", "review_file", "get_attachments"):
             return self.error(rid, -32602, "unknown tool")
         if not self.tools_on:
             self.log(name, "refused: %s" % self.why_off)
             return self.result(rid, TOOLS_OFF, is_error=True)
         if name in ("submit_for_review", "review_result", "review_file"):
             return self.call_review(rid, name, args, meta)
+        if name == "get_attachments":
+            again = args.get("again", False) if isinstance(args, dict) else None
+            if not isinstance(again, bool):
+                self.log(name, "invalid arguments")
+                return self.result(rid, "Invalid arguments: again must be true or false.", is_error=True)
+            job = AttachJob(self, rid, again, meta.get("progressToken"))
+            with self.state_lock:
+                self.asks[rid] = job
+            job.thread.start()
+            return
         try:
             checked = check_report(args) if name == "report" else check_ask(args)
         except BadArguments as exc:
@@ -957,6 +988,22 @@ class Server:
         self.closed = True
 
 
+ATTACHED_HEAD, ATTACHED_TAIL = "[Joe attached ", " to receive them.]"
+
+
+def split_attached_line(text: str):
+    """(text without it, the line) when the text ends with the hub's attachments line on a line of its
+    own (PHASE4 15.2); else (text, ""). The line is cleaned on its own, as one line."""
+    body = text.rstrip("\r\n")
+    head, nl, last = body.rpartition("\n")
+    if not nl:
+        head, last = "", body
+    last = last.strip("\r")
+    if not (last.startswith(ATTACHED_HEAD) and last.endswith(ATTACHED_TAIL)):
+        return text, ""
+    return head, clean(last, 2000, one_line=True)
+
+
 class Ask:
     def __init__(self, server: Server, rid, identity, checked, token):
         self.s = server
@@ -1103,18 +1150,21 @@ class Ask:
             text = text[2:] if text.startswith("\r\n") else text[1:] if text[:1] in ("\n", " ") else text
         if option is not None and (type(option) is not int or not self.options or not 0 <= option < len(self.options)):
             return "bad"
+        text, attached = split_attached_line(text or "")
         text = clean(text, ANSWER_MAX, one_line=True) if text else ""
         parts = []
         if option is not None:
             parts.append(self.options[option]["label"])
         if text:
             parts.append(text)
-        if not parts:
+        if not parts and not attached:
             return "bad"
         reply = " - ".join(parts)[:ANSWER_MAX + LABEL_MAX + 3]
+        tail = ("\n" + attached) if attached else ""
+        how = (" (option)" if option is not None else "") + (" (attachments)" if attached else "")
         if by == "controller":
-            return CONTROLLER_LINE + "\n" + reply, "answered by the controller" + (" (option)" if option is not None else "")
-        return ANSWERED % reply, "answered" + (" (option)" if option is not None else "")
+            return (CONTROLLER_LINE + "\n" + reply).rstrip("\n") + tail, "answered by the controller" + how
+        return (ANSWERED % reply).rstrip() + tail, "answered" + how
 
 
 # --------------------------------------------------------------------------- text review: reading files (PHASE3 2.4)
@@ -2252,6 +2302,441 @@ def _hub_error(exc) -> str:
         return code + (", " + clean(path, PATH_MAX, one_line=True) if isinstance(path, str) and path else "")
     except Exception:
         return "bad_request"
+
+
+# --------------------------------------------------------------------------- attachments (PHASE4 16)
+
+ATTACH_FILES_MAX = 5
+ATTACH_CALL_BYTES = 500 * 1024 * 1024
+ATTACH_FILE_BYTES = 100 * 1024 * 1024       # the hub's limit for one file
+ATTACH_IDLE = 30.0                          # no byte for this long: the download has stalled
+ATTACH_RESUMES = 2                          # a cut download is resumed with Range, at most twice
+INBOX = ".bridge-inbox"
+PART_PREFIX = ".part-"
+PART_STALE = 3600
+SAFE_NAME_MAX = 120
+SAFE_NAME_BYTES = 200                       # UTF-8 bytes, with room for the time prefix under 255
+ATTACH_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+TYPE_RE = re.compile(r"[A-Za-z0-9!#$&^_.+-]{1,60}/[A-Za-z0-9!#$&^_.+-]{1,60}")
+_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {"COM%d" % i for i in range(1, 10)} | \
+    {"LPT%d" % i for i in range(1, 10)} | {"COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"}
+_RESERVED = set('<>:"|?*/\\')
+
+NO_SESSION = ("This session has no Bridge session id or project folder (CLAUDE_CODE_SESSION_ID, "
+              "CLAUDE_PROJECT_DIR), so nothing could be fetched or saved.")
+NOTHING_ATTACHED = "Nothing has been attached for this session."
+ATTACHED_BY = "These files were attached by Joe on the Bridge."
+
+
+def safe_name(name) -> str:
+    """The attachment's name made safe for any file system: last path component only; control,
+    bidi and reserved characters replaced by _; no leading dot or space, no trailing dot or space;
+    a Windows device name prefixed with _; at most 120 characters (and 200 UTF-8 bytes) keeping the
+    extension; empty becomes "file"."""
+    if not isinstance(name, str):
+        name = ""
+    name = re.split(r"[/\\]", name)[-1]
+    out = []
+    for ch in name:
+        o = ord(ch)
+        if ch in "[]":  # no bracketed text that could pass for one of the Bridge's own lines
+            out.append("(" if ch == "[" else ")")
+            continue
+        out.append("_" if ch in _RESERVED or o < 0x20 or 0x7F <= o <= 0x9F or o in _BIDI else ch)
+    name = "".join(out).lstrip(". ").rstrip(". ")
+    if not name:
+        name = "file"
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem or len(ext) > 16 or " " in ext:
+        stem, ext = name, ""
+    else:
+        ext = "." + ext
+    base = stem.split(".")[0].rstrip(" ").upper()
+    if base in _DEVICES:
+        stem = "_" + stem
+    stem = stem[:max(1, SAFE_NAME_MAX - len(ext))]
+    while len((stem + ext).encode("utf-8")) > SAFE_NAME_BYTES and len(stem) > 1:
+        stem = stem[:-1]
+    return (stem.rstrip(". ") or "file") + ext
+
+
+IMAGE_EXTS = {"image/png": (".png",), "image/jpeg": (".jpg", ".jpeg"), "image/gif": (".gif",),
+              "image/webp": (".webp",)}
+
+
+def image_name(safe: str, type_) -> str:
+    """For an image (the hub sniffed its type): make sure the extension fits the type, so Read opens it
+    as an image; `photo.txt` with image/jpeg becomes `photo.txt.jpg`. Other types: unchanged."""
+    exts = IMAGE_EXTS.get(type_.lower() if isinstance(type_, str) else "")
+    if not exts or safe.lower().endswith(exts):
+        return safe
+    return safe + exts[0]
+
+
+def size_words(n: int) -> str:
+    if n < 1000:
+        return "%d byte%s" % (n, "" if n == 1 else "s")
+    for unit, k in (("GB", 10 ** 9), ("MB", 10 ** 6), ("KB", 10 ** 3)):
+        if n >= k:
+            v = n / float(k)
+            return ("%.1f %s" % (v, unit)) if v < 10 else ("%d %s" % (round(v), unit))
+    return "%d bytes" % n
+
+
+def inside(child: str, parent: str) -> bool:
+    c, p = os.path.normcase(child), os.path.normcase(parent).rstrip(os.sep)
+    return c.startswith(p + os.sep)
+
+
+class InboxRefused(Exception):
+    pass
+
+
+def open_inbox(project: str) -> str:
+    """The real path of <project>/.bridge-inbox, made if missing with a .gitignore of `*`.
+
+    Refused when the project is not a folder, or .bridge-inbox is a link, is not a folder, or does not
+    resolve inside the project."""
+    if not project or not os.path.isabs(project):
+        raise InboxRefused("the project folder is not known")
+    root = os.path.realpath(project)
+    if not os.path.isdir(root):
+        raise InboxRefused("the project folder does not exist")
+    inbox = os.path.join(root, INBOX)
+    if os.path.lexists(inbox):
+        if os.path.islink(inbox) or not os.path.isdir(inbox):
+            raise InboxRefused("%s in the project is a link or not a folder; it was left alone" % INBOX)
+    else:
+        os.mkdir(inbox)
+    real = os.path.realpath(inbox)
+    if not inside(real, root) or os.path.normcase(real) != os.path.normcase(os.path.join(root, INBOX)):
+        raise InboxRefused("%s does not resolve inside the project; it was left alone" % INBOX)
+    gi = os.path.join(real, ".gitignore")
+    if not os.path.lexists(gi):
+        try:
+            fd = os.open(gi, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(b"*\n")
+        except FileExistsError:
+            pass
+    return real
+
+
+def sweep_parts(inbox: str, now=None) -> int:
+    """Remove .part-* files older than an hour (left by a download that was killed). Returns how many."""
+    now = now or time.time()
+    n = 0
+    try:
+        names = os.listdir(inbox)
+    except OSError:
+        return 0
+    for nm in names:
+        if not nm.startswith(PART_PREFIX):
+            continue
+        p = os.path.join(inbox, nm)
+        try:
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode) and now - st.st_mtime > PART_STALE:
+                os.unlink(p)
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def place_name(inbox: str, safe: str, stamp: str) -> str:
+    """`<stamp>-<safe>`, or with -2, -3 … before the extension when that name is taken."""
+    stem, dot, ext = safe.rpartition(".")
+    if not dot or not stem:
+        stem, ext = safe, ""
+    else:
+        ext = "." + ext
+    for k in range(1, 1000):
+        name = "%s-%s%s%s" % (stamp, stem, "" if k == 1 else "-%d" % k, ext)
+        if not os.path.lexists(os.path.join(inbox, name)):
+            return name
+    raise OSError("no free name")
+
+
+def move_into_place(tmp: str, inbox: str, safe: str, stamp: str) -> str:
+    """Rename tmp to a free name without ever replacing a file. Returns the name."""
+    for _ in range(20):
+        name = place_name(inbox, safe, stamp)
+        dest = os.path.join(inbox, name)
+        try:
+            if os.name == "nt":
+                os.rename(tmp, dest)  # fails if dest exists
+            else:
+                try:
+                    os.link(tmp, dest)  # fails if dest exists
+                    os.unlink(tmp)
+                except (AttributeError, NotImplementedError, PermissionError):
+                    if os.path.lexists(dest):
+                        continue
+                    os.rename(tmp, dest)
+            return name
+        except FileExistsError:
+            continue
+    raise OSError("no free name")
+
+
+class AttachFailed(Exception):
+    def __init__(self, why):
+        super().__init__(why)
+        self.why = why
+
+
+class AttachJob:
+    """One get_attachments call: lists, downloads, checks, saves. Cancellable (it sits in Server.asks)."""
+
+    def __init__(self, server, rid, again, token):
+        self.s = server
+        self.rid = rid
+        self.again = again
+        self.token = token if isinstance(token, (str, int)) and not isinstance(token, bool) else None
+        self.started = self.last_progress = time.monotonic()
+        self.progress = 0
+        self.done = threading.Event()
+        self.stop = threading.Event()
+        self.closing = False
+        self.got = self.want = 0
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def progress_message(self, mins):
+        return "Receiving attachments from the Bridge (%d of %d MB)" % (self.got // 10 ** 6, max(1, self.want // 10 ** 6))
+
+    def cancel(self):
+        self.stop.set()
+
+    def say_gone(self, why):
+        self.stop.set()
+        self.s.log("get_attachments", "stopped: %s" % why.replace("gone: ", ""))
+
+    def run(self):
+        try:
+            text, outcome, err = self.work()
+        except BaseException as exc:  # noqa: BLE001
+            text, outcome, err = ("Receiving the attachments failed (%s). Nothing more is known." % type(exc).__name__,
+                                  "error %s" % type(exc).__name__, True)
+        finally:
+            self.done.set()
+            with self.s.state_lock:
+                self.s.asks.pop(self.rid, None)
+        if self.stop.is_set():
+            self.s.log("get_attachments", "cancelled")
+            return
+        self.s.log("get_attachments", outcome)
+        self.s.result(self.rid, text, is_error=err)
+
+    def work(self):
+        s = self.s
+        sid = s.env.get("CLAUDE_CODE_SESSION_ID") or ""
+        project = s.env.get("CLAUDE_PROJECT_DIR") or ""
+        if not sid or not project or _has_controls(sid) or len(sid) > ID_MAX:
+            return NO_SESSION, "refused: no session id or project", True
+        try:
+            listing = s.hub_call("GET", "/hooks/attachments?session_id=%s" % quote(sid, safe=""), None,
+                                 REPORT_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            return _attach_http_words(exc.code), "list HTTP %d" % exc.code, True
+        except Exception as exc:  # noqa: BLE001
+            return ("The Bridge could not be reached (%s), so nothing was fetched. Try again in a moment."
+                    % type(exc).__name__, "unreachable", True)
+        if listing.get("state") == "off":
+            return "The Bridge is not taking attachments now (sign-in mode is off). Nothing was fetched.", \
+                "hub off", True
+        items = listing.get("attachments")
+        if not isinstance(items, list):
+            return "The Bridge's answer about attachments was malformed. Nothing was fetched.", "malformed list", True
+        if not items:
+            return NOTHING_ATTACHED, "nothing attached", False
+        lines, picked, skipped, budget = [], [], [], 0
+        for it in items:
+            good = (isinstance(it, dict) and isinstance(it.get("id"), str) and ATTACH_ID_RE.fullmatch(it["id"])
+                    and type(it.get("size")) is int and 0 <= it["size"] <= ATTACH_FILE_BYTES
+                    and isinstance(it.get("sha256"), str) and SHA_RE.fullmatch(it["sha256"]))
+            if not good:
+                lines.append("Not saved: an attachment the Bridge described badly was skipped.")
+                continue
+            if it.get("fetched_at") and not self.again:
+                continue
+            if len(picked) >= ATTACH_FILES_MAX or budget + it["size"] > ATTACH_CALL_BYTES:
+                skipped.append(it)
+                continue
+            picked.append(it)
+            budget += it["size"]
+        if not picked and not lines:
+            n = sum(1 for it in items if isinstance(it, dict) and it.get("fetched_at"))
+            return ("Nothing new has been attached for this session; %d attachment%s already fetched (call "
+                    "get_attachments with again: true to fetch %s again)." % (n, "" if n == 1 else "s were",
+                                                                            "it" if n == 1 else "them"),
+                    "nothing new", False)
+        try:
+            inbox = open_inbox(project)
+        except (InboxRefused, OSError) as exc:
+            why = str(exc) if isinstance(exc, InboxRefused) else "it could not be made (%s)" % type(exc).__name__
+            return "Nothing was saved: %s." % why, "refused: inbox", True
+        sweep_parts(inbox)
+        self.want = budget
+        saved_ids, failed_ids, total = [], [], 0
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        for it in picked:
+            if self.stop.is_set():
+                break
+            try:
+                name = self.fetch(it, inbox, sid, stamp)
+            except AttachFailed as exc:
+                failed_ids.append(it["id"][:8])
+                lines.append("Not saved: attachment %s (%s)." % (it["id"][:8], exc.why))
+                continue
+            saved_ids.append(it["id"][:8])
+            total += it["size"]
+            kind = it.get("type") if isinstance(it.get("type"), str) and TYPE_RE.fullmatch(it.get("type")) \
+                else "unknown type"
+            line = "Saved %s/%s (%s, %s)" % (INBOX, name, kind, size_words(it["size"]))
+            if it.get("image") is True:
+                line += " Open it with Read to see it."
+            lines.append(line)
+        for it in skipped:
+            lines.append("Not fetched now: attachment %s (over the limit of %d files or 500 MB a call; call "
+                         "get_attachments again for it)." % (it["id"][:8], ATTACH_FILES_MAX))
+        lines.append(ATTACHED_BY)
+        outcome = "saved %d, failed %d, left %d, %d bytes, ids %s%s" % (
+            len(saved_ids), len(failed_ids), len(skipped), total, " ".join(saved_ids) or "-",
+            (" failed " + " ".join(failed_ids)) if failed_ids else "")
+        return "\n".join(lines), outcome, not saved_ids
+
+    def fetch(self, it, inbox, sid, stamp):
+        """Download one attachment to .part-<id8> in the inbox, check it, rename it into place, tell the hub."""
+        aid, size, sha = it["id"], it["size"], it["sha256"]
+        tmp = os.path.join(inbox, PART_PREFIX + aid[:8])
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            try:
+                fd = os.open(tmp, flags, 0o600)
+            except FileExistsError:
+                os.unlink(tmp)
+                fd = os.open(tmp, flags, 0o600)
+        except OSError as exc:
+            raise AttachFailed("it could not be written: %s" % type(exc).__name__)
+        h = hashlib.sha256()
+        ok = False
+        try:
+            with os.fdopen(fd, "wb") as out:
+                got = 0
+                for attempt in range(ATTACH_RESUMES + 1):
+                    try:
+                        got = self.stream(aid, sid, got, size, out, h)
+                        break
+                    except _Cut:
+                        got = out.tell()  # resume from what was written
+                        if attempt == ATTACH_RESUMES:
+                            raise AttachFailed("the download was cut off and could not be resumed")
+                if got != size:
+                    raise AttachFailed("its size did not match what the Bridge said")
+            if h.hexdigest() != sha:
+                raise AttachFailed("its contents did not match the Bridge's checksum")
+            try:
+                safe = safe_name(it.get("name"))
+                if it.get("image") is True:
+                    safe = image_name(safe, it.get("type"))
+                name = move_into_place(tmp, inbox, safe, stamp)
+            except OSError as exc:
+                raise AttachFailed("it could not be saved: %s" % type(exc).__name__)
+            ok = True
+        finally:
+            if not ok:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        try:
+            self.s.hub_call("POST", "/hooks/attachments/%s/fetched" % aid,
+                            json.dumps({"session_id": sid}).encode("utf-8"), REPORT_TIMEOUT)
+        except Exception:  # noqa: BLE001
+            pass  # saved; the hub's "received" mark is only for the screen
+        return name
+
+    def stream(self, aid, sid, start, size, out, h):
+        """GET the bytes from `start` (Range when > 0) into out; returns the count so far. Raises _Cut for a
+        connection that ended early, AttachFailed for anything final. The socket times out only when idle."""
+        if self.stop.is_set():
+            raise AttachFailed("cancelled")
+        hub = self.s.hub
+        u = urlsplit(hub.base)
+        path = (u.path.rstrip("/") or "") + "/hooks/attachments/%s/content?session_id=%s" % (aid, quote(sid, safe=""))
+        idle = self.s.attach_idle
+        if u.scheme == "https":
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=idle, context=ssl.create_default_context())
+        else:  # http only for localhost / 127.0.0.1 (the decide hook's URL rules)
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=idle)
+        got = start
+        try:
+            try:
+                conn.putrequest("GET", path, skip_accept_encoding=True)
+                for k, v in hub.headers.items():
+                    conn.putheader(k, v)
+                if start:
+                    conn.putheader("Range", "bytes=%d-" % start)
+                conn.endheaders()
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException) as exc:
+                if start:
+                    raise _Cut()
+                raise AttachFailed("the Bridge could not be reached (%s)" % type(exc).__name__)
+            if resp.status == 404:
+                raise AttachFailed("the Bridge no longer has it for this session")
+            if resp.status in (401, 403):
+                raise AttachFailed("the Bridge refused this host's token (HTTP %d)" % resp.status)
+            if start and resp.status != 206:
+                raise AttachFailed("the Bridge could not resume the download (HTTP %d)" % resp.status)
+            if not start and resp.status != 200:
+                raise AttachFailed("the Bridge answered HTTP %d" % resp.status)
+            if start:
+                m = re.match(r"bytes (\d+)-", resp.getheader("Content-Range") or "")
+                if not m or int(m.group(1)) != start:
+                    raise AttachFailed("the Bridge resumed at the wrong place")
+            while True:
+                if self.stop.is_set():
+                    raise AttachFailed("cancelled")
+                try:
+                    want = min(PIECE, size + 1 - got)
+                    b = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
+                except socket_timeout():
+                    raise AttachFailed("the download stalled (no data for %d s)" % int(idle))
+                except (OSError, http.client.HTTPException):
+                    raise _Cut()
+                if not b:
+                    break
+                got += len(b)
+                self.got += len(b)
+                if got > size:
+                    raise AttachFailed("its size did not match what the Bridge said")
+                h.update(b)
+                out.write(b)
+            if got < size:
+                raise _Cut()
+            return got
+        finally:
+            conn.close()
+
+
+class _Cut(Exception):
+    pass
+
+
+def socket_timeout():
+    import socket
+    return (socket.timeout, TimeoutError)
+
+
+def _attach_http_words(code):
+    if code == 404:
+        return "The Bridge does not know attachments for this session (HTTP 404). Nothing was fetched."
+    if code in (401, 403):
+        return "The Bridge refused this host's token (HTTP %d). Nothing was fetched." % code
+    return "The Bridge answered with an error (HTTP %d). Nothing was fetched." % code
+
 
 
 class _Signalled(Exception):

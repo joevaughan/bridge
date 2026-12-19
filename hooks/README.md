@@ -416,6 +416,18 @@ the text of a report, a question or an answer, nor the token. Kept under 64 KB.
 2026-12-17T11:03:02Z ask gave up: no contact
 ```
 
+## Attachments from the Bridge (Phase 4.1b)
+
+When Joe attaches images or files to a prompt, an answer, a chat message or a new session on the
+Bridge, the session is told in one line to call `get_attachments` (a tool of the `bridge` server,
+version 4.1.1). The tool asks the hub for what is addressed to this session, downloads each file
+into a temporary `.part-*` file, checks its size and SHA-256, and only then renames it to
+`<project>/.bridge-inbox/<UTC yyyymmdd-hhmmss>-<safe name>` (the project is `CLAUDE_PROJECT_DIR`;
+the folder gets a `.gitignore` of `*`, so git ignores it). Names are made safe for every file
+system; nothing is opened, run or unpacked; at most 5 files and 500 MB a call. The agent opens an
+image with its own Read tool. `mcp.log` gets ids, counts and bytes, never a name or a path. Contract:
+`docs/PHASE4.md`, sections 13 to 18.
+
 ## The controller's tools (Phase 4.1)
 
 `bridge_control.py` is a second MCP server, `bridge-control`, for Joe's own agent only (the Chat

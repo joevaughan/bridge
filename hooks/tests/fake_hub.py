@@ -24,9 +24,13 @@ def _set(holder, value):
 
 
 class Reply:
-    def __init__(self, status=200, body=b"", delay=0.0, headers=None):
+    """parts: [(bytes, delay before them)] to send a body slowly; length: the Content-Length to claim
+    (a shorter body then ends with the connection closed, as a cut download)."""
+
+    def __init__(self, status=200, body=b"", delay=0.0, headers=None, parts=None, length=None):
         self.status, self.delay, self.headers = status, delay, headers or {}
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.parts, self.length = parts, length
 
 
 class FakeHub:
@@ -54,9 +58,17 @@ class FakeHub:
                     self.send_response(reply.status)
                     for k, v in reply.headers.items():
                         self.send_header(k, v)
-                    self.send_header("Content-Length", str(len(reply.body)))
+                    parts = reply.parts if reply.parts is not None else [(reply.body, 0)]
+                    total = sum(len(b) for b, _ in parts)
+                    self.send_header("Content-Length", str(reply.length if reply.length is not None else total))
                     self.end_headers()
-                    self.wfile.write(reply.body)
+                    for b, wait in parts:
+                        if wait:
+                            self.wfile.flush()
+                            time.sleep(wait)
+                        self.wfile.write(b)
+                    if reply.length is not None and reply.length != total:
+                        self.close_connection = True
                 except OSError:
                     pass
 

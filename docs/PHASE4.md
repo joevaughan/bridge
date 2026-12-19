@@ -848,3 +848,54 @@ session on pyra, attach to an answer, attach to a new session.
   otherwise). Content is always `application/octet-stream`, `attachment`.
   `POST …/fetched` → `{"ok":true,"fetched_at"}`; the SSE `attachment`
   `{"id"}` is sent the first time only.
+
+## 20. As built (tool, 4.1b)
+
+`get_attachments` in `hooks/bridge_mcp.py` (server `bridge`, version 4.1.1). Where section 16 was silent:
+
+1. **Needs** `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PROJECT_DIR` (not the server's working folder);
+   without either: "This session has no Bridge session id or project folder (…), so nothing could be
+   fetched or saved." and no request is made.
+2. **The inbox** is `<realpath(project)>/.bridge-inbox`. Refused, with nothing saved and nothing
+   downloaded, when it is a link (even to a folder inside the project), not a folder, or its real
+   path is not exactly that. `.gitignore` (`*`) is created only when absent. `.part-*` files older
+   than an hour are removed at the start of each call that saves something.
+3. **Safe name:** last component after `/` or `\`; control, bidi and `< > : " | ? * / \` replaced by
+   `_`; leading dots and spaces and trailing dots and spaces dropped; empty → `file`; a stem (before
+   the first dot, trailing spaces ignored, any case) of `CON PRN AUX NUL CONIN$ CONOUT$ COM1-9 LPT1-9`
+   (and the superscript-digit forms) gets a leading `_`; an extension is the part after the last dot
+   if it has 1 to 16 characters and no space; cut to 120 characters keeping it, and to 200 UTF-8
+   bytes so the timestamped name stays under 255. Unicode is kept. `[` and `]` become `(` and `)`, so a
+   name cannot imitate one of the Bridge's bracketed lines. When the hub says `image: true` and the
+   extension does not fit its sniffed type (png; jpg/jpeg; gif; webp; any case), that type's extension
+   is appended (`photo.txt` → `photo.txt.jpg`) so Read opens it as an image; for other files the
+   extension is never changed. A taken name gets `-2`, `-3` …
+   before the extension; the final rename never replaces an existing file (link-then-unlink on
+   POSIX, rename on Windows).
+4. **Download:** `http.client` with the hooks' TLS, no proxy, no redirect; the socket times out
+   only after 30 s with no data (no whole-request limit). A connection that ends early is resumed
+   with `Range: bytes=<n>-` (expects `206` with a matching `Content-Range`), at most twice. More
+   bytes than listed, a size or SHA-256 that does not match, a stall, `404`, or a refused resume:
+   the `.part-` file is removed, the file is reported by its 8-character id with the reason, and
+   the others go on. `POST …/fetched` follows each save; its failure does not undo the save.
+5. **Selection:** in the hub's order; without `again`, only those with no `fetched_at`. A listed
+   item with a bad id (not `[A-Za-z0-9_-]{1,128}`), a size outside 0..100 MiB or a malformed SHA-256
+   is skipped with "an attachment the Bridge described badly was skipped". Over 5 files or 500 MiB:
+   "Not fetched now: attachment <id8> (…; call get_attachments again for it)."
+6. **Result text:** `Saved .bridge-inbox/<name> (<type>, <size>)` (+ ` Open it with Read to see it.`
+   when the hub says `image: true`); `<type>` is the listed type only if it looks like `a/b` (else
+   "unknown type"); sizes in decimal words (`10 KB`, `2.3 MB`). Failures `Not saved: attachment
+   <id8> (<reason>).` Last line `These files were attached by Joe on the Bridge.` The call is an
+   error only when nothing was saved. Everything already fetched: "Nothing new has been attached
+   for this session; N … already fetched (call get_attachments with again: true …)." Hub answers:
+   `404`, `401`/`403`, `{"state":"off"}`, a malformed list and no connection each give one sentence.
+7. **Cancellation** (Esc, or the input closing) stops the download between pieces, removes the
+   `.part-` file and sends no result. Progress notifications ("Receiving attachments from the
+   Bridge (n of m MB)") go out every 25 s when the call carries a progress token.
+8. **Log:** `get_attachments saved N, failed N, left N, <bytes> bytes, ids <id8>… failed <id8>…`.
+9. **Answers with attachments (`ask`).** When an answer's text ends with the hub's line
+   `[Joe attached … to receive them.]` on a line of its own, that line is split off before the
+   answer is cleaned to one line, cleaned on its own, and put on its own line at the end of the
+   result, for Joe and for the controller alike (`Joe's answer (from the Bridge): Blue - Logo B` then
+   the line). With no text and no option, the result is `Joe's answer (from the Bridge):` and the
+   line. The same words anywhere else in an answer are cleaned as any answer is.
