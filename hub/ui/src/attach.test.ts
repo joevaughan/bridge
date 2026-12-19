@@ -18,6 +18,7 @@ import {
   sizeWords,
   textBudget,
   uploadFailure,
+  viewOf,
   type AttachState,
   type NewFile,
 } from './attach';
@@ -136,6 +137,11 @@ describe('after sending', () => {
     expect(sentWords(2, 2)).toBe('Sent with 2 attachments · received');
     expect(receivedWords(null, () => '')).toBe('');
     expect(receivedWords('2026-12-19T14:02:00Z', () => '14:02')).toBe('received by the session · 14:02');
+  });
+  it('an image the browser could not draw is shown as a file', () => {
+    expect(viewOf({ id: 'a', image: true }, new Set())).toBe('image');
+    expect(viewOf({ id: 'a', image: true }, new Set(['a']))).toBe('file');
+    expect(viewOf({ id: 'b', image: false }, new Set())).toBe('file');
   });
   it("the hub's shapes", () => {
     expect(parseUploaded({ attachment: { id: 'a1', name: 'x.png', size: 3, type: 'image/png', sha256: 'h', image: true } })).toEqual({ id: 'a1', name: 'x.png', size: 3, type: 'image/png', image: true });

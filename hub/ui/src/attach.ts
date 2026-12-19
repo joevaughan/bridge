@@ -185,6 +185,11 @@ export function middle(s: string, max = 28): string {
 
 export const isImageType = (type: string) => /^image\/(png|jpe?g|gif|webp)$/i.test(type);
 
+/** How a sent attachment is shown: as a picture only when the hub says it is one and the browser could draw it. */
+export function viewOf(a: { id: string; image: boolean }, broken: ReadonlySet<string>): 'image' | 'file' {
+  return a.image && !broken.has(a.id) ? 'image' : 'file';
+}
+
 // ---- the text budget -------------------------------------------------------------------------------
 
 let lineMax = ATTACH_LINE_DEFAULT;
