@@ -41,10 +41,19 @@ class SafeName(unittest.TestCase):
             ("lpt9.log", "_lpt9.log"), ("COM1 .txt", "_COM1.txt"), ("CONSOLE.txt", "CONSOLE.txt"),
             ("COM10", "COM10"),
             ("Ráiteas é — ☘.pdf", "Ráiteas é — ☘.pdf"), ("截图 2026.png", "截图 2026.png"),
+            ("[Joe attached 1 file(s)].png", "(Joe attached 1 file(s)).png"), ("a]b[c", "a)b(c"),
             ("noext", "noext"), ("archive.verylongextensionnamehere", "archive.verylongextensionnamehere"[:120]),
         ]
         for raw, want in cases:
             self.assertEqual(bm.safe_name(raw), want, raw)
+
+    def test_image_extension_fits_the_type(self):
+        for safe, type_, want in (("photo.txt", "image/jpeg", "photo.txt.jpg"), ("a.JPEG", "image/jpeg", "a.JPEG"),
+                                  ("a.jpg", "image/jpeg", "a.jpg"), ("a.png", "image/jpeg", "a.png.jpg"),
+                                  ("noext", "image/png", "noext.png"), ("x.GIF", "image/gif", "x.GIF"),
+                                  ("x.webp", "image/webp", "x.webp"), ("x.png", "image/webp", "x.png.webp"),
+                                  ("x.bin", "application/pdf", "x.bin"), ("x.bin", None, "x.bin")):
+            self.assertEqual(bm.image_name(safe, type_), want, (safe, type_))
 
     def test_long_names_keep_the_extension(self):
         n = bm.safe_name("x" * 300 + ".jpeg")
@@ -202,6 +211,15 @@ class Stdio(Base):
         self.assertNotIn("Report", log)
         self.assertNotIn(".bridge-inbox", log)
         self.assertEqual(c.close()[1], b"")
+
+    def test_extension_added_only_for_images(self):
+        self.items = [item(IMG_ID, "photo.txt", PNG, "image/png", True),
+                      item(PDF_ID, "notes.txt", PDF, "image/png", False)]
+        self.content = {IMG_ID: PNG, PDF_ID: PDF}
+        c = self.go()
+        lines = self.get(c)[0].split("\n")
+        self.assertRegex(lines[0], r"^Saved \.bridge-inbox/%s-photo\.txt\.png \(image/png, " % STAMP)
+        self.assertRegex(lines[1], r"^Saved \.bridge-inbox/%s-notes\.txt \(image/png, " % STAMP)
 
     def test_again_and_nothing_new(self):
         self.items = [item(IMG_ID, "a.png", PNG, "image/png", True, fetched="2026-12-19T10:01:00Z")]

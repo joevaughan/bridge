@@ -810,7 +810,11 @@ session on pyra, attach to an answer, attach to a new session.
    the first dot, trailing spaces ignored, any case) of `CON PRN AUX NUL CONIN$ CONOUT$ COM1-9 LPT1-9`
    (and the superscript-digit forms) gets a leading `_`; an extension is the part after the last dot
    if it has 1 to 16 characters and no space; cut to 120 characters keeping it, and to 200 UTF-8
-   bytes so the timestamped name stays under 255. Unicode is kept. A taken name gets `-2`, `-3` …
+   bytes so the timestamped name stays under 255. Unicode is kept. `[` and `]` become `(` and `)`, so a
+   name cannot imitate one of the Bridge's bracketed lines. When the hub says `image: true` and the
+   extension does not fit its sniffed type (png; jpg/jpeg; gif; webp; any case), that type's extension
+   is appended (`photo.txt` → `photo.txt.jpg`) so Read opens it as an image; for other files the
+   extension is never changed. A taken name gets `-2`, `-3` …
    before the extension; the final rename never replaces an existing file (link-then-unlink on
    POSIX, rename on Windows).
 4. **Download:** `http.client` with the hooks' TLS, no proxy, no redirect; the socket times out
@@ -834,3 +838,9 @@ session on pyra, attach to an answer, attach to a new session.
    `.part-` file and sends no result. Progress notifications ("Receiving attachments from the
    Bridge (n of m MB)") go out every 25 s when the call carries a progress token.
 8. **Log:** `get_attachments saved N, failed N, left N, <bytes> bytes, ids <id8>… failed <id8>…`.
+9. **Answers with attachments (`ask`).** When an answer's text ends with the hub's line
+   `[Joe attached … to receive them.]` on a line of its own, that line is split off before the
+   answer is cleaned to one line, cleaned on its own, and put on its own line at the end of the
+   result, for Joe and for the controller alike (`Joe's answer (from the Bridge): Blue - Logo B` then
+   the line). With no text and no option, the result is `Joe's answer (from the Bridge):` and the
+   line. The same words anywhere else in an answer are cleaned as any answer is.

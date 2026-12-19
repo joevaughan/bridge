@@ -988,6 +988,22 @@ class Server:
         self.closed = True
 
 
+ATTACHED_HEAD, ATTACHED_TAIL = "[Joe attached ", " to receive them.]"
+
+
+def split_attached_line(text: str):
+    """(text without it, the line) when the text ends with the hub's attachments line on a line of its
+    own (PHASE4 15.2); else (text, ""). The line is cleaned on its own, as one line."""
+    body = text.rstrip("\r\n")
+    head, nl, last = body.rpartition("\n")
+    if not nl:
+        head, last = "", body
+    last = last.strip("\r")
+    if not (last.startswith(ATTACHED_HEAD) and last.endswith(ATTACHED_TAIL)):
+        return text, ""
+    return head, clean(last, 2000, one_line=True)
+
+
 class Ask:
     def __init__(self, server: Server, rid, identity, checked, token):
         self.s = server
@@ -1134,18 +1150,21 @@ class Ask:
             text = text[2:] if text.startswith("\r\n") else text[1:] if text[:1] in ("\n", " ") else text
         if option is not None and (type(option) is not int or not self.options or not 0 <= option < len(self.options)):
             return "bad"
+        text, attached = split_attached_line(text or "")
         text = clean(text, ANSWER_MAX, one_line=True) if text else ""
         parts = []
         if option is not None:
             parts.append(self.options[option]["label"])
         if text:
             parts.append(text)
-        if not parts:
+        if not parts and not attached:
             return "bad"
         reply = " - ".join(parts)[:ANSWER_MAX + LABEL_MAX + 3]
+        tail = ("\n" + attached) if attached else ""
+        how = (" (option)" if option is not None else "") + (" (attachments)" if attached else "")
         if by == "controller":
-            return CONTROLLER_LINE + "\n" + reply, "answered by the controller" + (" (option)" if option is not None else "")
-        return ANSWERED % reply, "answered" + (" (option)" if option is not None else "")
+            return (CONTROLLER_LINE + "\n" + reply).rstrip("\n") + tail, "answered by the controller" + how
+        return (ANSWERED % reply).rstrip() + tail, "answered" + how
 
 
 # --------------------------------------------------------------------------- text review: reading files (PHASE3 2.4)
@@ -2320,6 +2339,9 @@ def safe_name(name) -> str:
     out = []
     for ch in name:
         o = ord(ch)
+        if ch in "[]":  # no bracketed text that could pass for one of the Bridge's own lines
+            out.append("(" if ch == "[" else ")")
+            continue
         out.append("_" if ch in _RESERVED or o < 0x20 or 0x7F <= o <= 0x9F or o in _BIDI else ch)
     name = "".join(out).lstrip(". ").rstrip(". ")
     if not name:
@@ -2336,6 +2358,19 @@ def safe_name(name) -> str:
     while len((stem + ext).encode("utf-8")) > SAFE_NAME_BYTES and len(stem) > 1:
         stem = stem[:-1]
     return (stem.rstrip(". ") or "file") + ext
+
+
+IMAGE_EXTS = {"image/png": (".png",), "image/jpeg": (".jpg", ".jpeg"), "image/gif": (".gif",),
+              "image/webp": (".webp",)}
+
+
+def image_name(safe: str, type_) -> str:
+    """For an image (the hub sniffed its type): make sure the extension fits the type, so Read opens it
+    as an image; `photo.txt` with image/jpeg becomes `photo.txt.jpg`. Other types: unchanged."""
+    exts = IMAGE_EXTS.get(type_.lower() if isinstance(type_, str) else "")
+    if not exts or safe.lower().endswith(exts):
+        return safe
+    return safe + exts[0]
 
 
 def size_words(n: int) -> str:
@@ -2602,7 +2637,10 @@ class AttachJob:
             if h.hexdigest() != sha:
                 raise AttachFailed("its contents did not match the Bridge's checksum")
             try:
-                name = move_into_place(tmp, inbox, safe_name(it.get("name")), stamp)
+                safe = safe_name(it.get("name"))
+                if it.get("image") is True:
+                    safe = image_name(safe, it.get("type"))
+                name = move_into_place(tmp, inbox, safe, stamp)
             except OSError as exc:
                 raise AttachFailed("it could not be saved: %s" % type(exc).__name__)
             ok = True
