@@ -633,3 +633,164 @@ Open after 4.1:
   draws the pointer as `>`.
 - `/clear` in the Chat tab gives Claude Code a new session id, and the
   Bridge's chat cannot reach the Chat until it is restarted.
+
+---
+
+# Increment 4.1b: attachments from the Bridge to a session
+
+## 13. Decisions (Joe, 19 December 2026)
+
+| Question | Decision |
+| --- | --- |
+| Where he can attach | All four: the controller's chat panel, the prompt box on a session card, the answer to an agent's question, and the first prompt of a new session |
+| What | Images and any other file, up to 100 MB each, up to 5 a message |
+| Where a file lands on the host | Inside the session's own project, in a `.bridge-inbox` folder that git ignores |
+| How long the hub keeps it | 7 days |
+
+Measured the same day: the proxy in front of the hub passes a 120 MB
+request body from the browser, so an attachment is uploaded in one request.
+
+## 14. Rules
+
+1. **Only a signed-in person attaches.** There is no `/control/*` route for
+   it: the controller cannot attach, list or read attachments.
+2. **The hub still writes nothing on a host.** The session's own tool
+   server fetches an attachment and saves it. Host agents do not change.
+3. **A file lands only in `.bridge-inbox` inside the session's project
+   folder**, under a name the tool server makes safe. Nothing is run,
+   opened, unpacked or interpreted by the Bridge at either end.
+4. **A session can fetch only what was addressed to it**, with its host's
+   token, for 7 days.
+5. **No content, and no file name, in any log.** Ids (8 characters), sizes
+   and types only.
+
+## 15. The hub
+
+### 15.1 Uploading (a person)
+
+`POST /api/attachments` (`X-Bridge-Action: attach`, the `Origin` rule): the
+body is the file's bytes, streamed to disk; `Content-Length` required, at
+most 100 MB (`413 too_large` before reading); `X-Attachment-Name` is the
+file's name, percent-encoded UTF-8, at most 255 characters after decoding;
+`Content-Type` is recorded as given (at most 100 characters, default
+`application/octet-stream`). Answer `201 {"attachment":{"id","name","size",
+"type","sha256","image":bool}}`. `image` is true for PNG, JPEG, GIF and
+WebP, decided from the file's first bytes, not from its name or declared
+type.
+
+An uploaded attachment is **staged**: it belongs to the person who uploaded
+it and to no session yet. A staged attachment not used within one hour is
+deleted. `DELETE /api/attachments/<id>` (`X-Bridge-Action: attach`) removes
+a staged one (the remove button on a chip).
+
+`GET /api/attachments/<id>/content` (a person): the bytes, with
+`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and
+`Content-Security-Policy: default-src 'none'; sandbox`; for an attachment
+with `image:true` the type is the sniffed image type and the disposition is
+`inline`, so the page can show it in an `<img>`. Never served to the
+controller's token.
+
+Storage: `<DATA_DIR>/attachments/<id>`, counted with the review store
+against `REVIEW_STORE_MAX_GB` (`507 store_full` when over). Deleted 7 days
+after upload, bound or not.
+
+### 15.2 Sending
+
+Each of these person routes accepts `"attachments":["<id>",…]` (at most 5,
+all staged, all uploaded by this person; otherwise `400 bad_attachments`
+and nothing is sent):
+
+| Route | The session it is addressed to |
+| --- | --- |
+| `POST /api/controller/chat` | the controller's marked session |
+| `POST /api/sessions/<id>/prompt` | that session |
+| `POST /api/asks/<id>/answer` | the session that asked |
+| `POST /api/launches` | the session the launch creates (its id is known at launch) |
+
+On success the attachments are **bound** to that host and session and one
+line is added to the end of the text that reaches the session, on a line of
+its own:
+
+`[Joe attached N file(s) through the Bridge: <names>. Call the bridge tool
+get_attachments to receive them.]`
+
+`<names>` are the names made safe for a prompt (control characters and
+brackets removed, each cut to 60 characters). The text limits of each route
+apply to the text with this line; the limits the page shows allow for it.
+With attachments the text itself may be empty (the line alone is sent). If
+the send fails (refused by the host, not steerable, not pending), the
+attachments go back to staged, so the person can send again without
+uploading again.
+
+A message, prompt, answer or launch that carries attachments lists them
+wherever the Bridge shows it to a person: `"attachments":[{"id","name",
+"size","type","image","fetched_at"|null}]`.
+
+### 15.3 Fetching (the session's host)
+
+Host token, as other `/hooks/*` routes.
+
+- `GET /hooks/attachments?session_id=<id>` → `{"attachments":[{"id","name",
+  "size","type","sha256","image","fetched_at"|null,"sent_at"}]}`: those
+  bound to that session of the token's host, oldest first, not yet deleted.
+- `GET /hooks/attachments/<id>/content?session_id=<id>` → the bytes
+  (`404` unless bound to that session of that host). `Range` is honoured.
+- `POST /hooks/attachments/<id>/fetched` `{"session_id"}` → records the
+  first time the session saved it; persons get an SSE event `attachment`
+  `{"id"}` (no text).
+
+## 16. The tool (`bridge_mcp.py`, server `bridge`)
+
+`get_attachments` (arguments: `again`, optional, true to fetch ones already
+fetched). It needs `CLAUDE_CODE_SESSION_ID` and the session's project
+folder (`CLAUDE_PROJECT_DIR`); without either it answers one sentence and
+saves nothing.
+
+- Lists what is addressed to the session, and for each one not yet fetched
+  (or all, with `again`): downloads to a temporary file inside
+  `.bridge-inbox`, checks the size and SHA-256 the hub gave, renames it
+  into place, tells the hub it was fetched.
+- The folder is `<project>/.bridge-inbox`, created when needed with a
+  `.gitignore` containing `*`. The saved name is `<UTC yyyymmdd-hhmmss>-
+  <safe name>`: the last path component only; control characters, path
+  separators, and `< > : " | ? *` replaced; no leading dot or trailing dot
+  or space; Windows device names (`CON`, `NUL`, `COM1`…) prefixed; cut to
+  120 characters keeping the extension; a clash gets `-2`, `-3`.
+- At most 5 files and 500 MB a call; a file that fails its check is
+  removed and reported; the others are kept.
+- The result is text: one line a file, `Saved <relative path> (<type>,
+  <size>)`, and for an image `Open it with Read to see it.` Then one line:
+  `These files were attached by Joe on the Bridge.` Nothing from inside a
+  file is put in the result.
+
+The agent opens an image with its own Read tool, which handles any size of
+image; a tool result does not carry the picture itself.
+
+## 17. The screen
+
+- **Attaching**, the same in all four places: paste (an image or files on
+  the clipboard), drag onto the box, or a paperclip button that opens the
+  file picker. Each file becomes a chip under the box: a thumbnail for an
+  image, the name, the size, a progress bar while it uploads, a remove
+  button. Send is off while anything is uploading. A file over 100 MB or a
+  sixth file is refused in place with the reason. An upload that fails
+  keeps its chip with Retry.
+- **After sending**: in the controller's chat the message bubble lists its
+  attachments (image thumbnails open full size; other files show name and
+  size) and, under each, "received by the session" once fetched. On a card
+  the prompt box clears and one line says "Sent with N attachment(s)"; a
+  question card shows them with the answer.
+- **Launch form**: attachments go with the first prompt; with attachments a
+  first prompt is required to be allowed to be empty (the line alone is
+  sent).
+- The page's own content policy allows `blob:` images for thumbnails made
+  in the browser before upload.
+
+## 18. Delivery for 4.1b
+
+Hub and screen in one pull request with these sections; the tool in a
+second (hooks reinstalled on every host afterwards; sessions already
+running get the tool when restarted). Tests for each; one end-to-end run
+with the real hub, the real `bridge_mcp.py` and a browser; then a short
+live check by Joe: paste a screenshot to the controller, drag a PDF to a
+session on pyra, attach to an answer, attach to a new session.
