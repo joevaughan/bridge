@@ -780,9 +780,8 @@ image; a tool result does not carry the picture itself.
   size) and, under each, "received by the session" once fetched. On a card
   the prompt box clears and one line says "Sent with N attachment(s)"; a
   question card shows them with the answer.
-- **Launch form**: attachments go with the first prompt; with attachments a
-  first prompt is required to be allowed to be empty (the line alone is
-  sent).
+- **Launch form**: attachments go with the first prompt; with attachments
+  the first prompt may be empty (the line alone is sent).
 - The page's own content policy allows `blob:` images for thumbnails made
   in the browser before upload.
 
