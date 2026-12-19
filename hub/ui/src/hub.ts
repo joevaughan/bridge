@@ -7,6 +7,7 @@ import { parseLaunch, type Launch } from './steer';
 import { parseReviewEvent, parseSessionReview, type ReviewEvent } from './review';
 import { mergeTimeline } from './model';
 import { parseCtlAnswer } from './controller';
+import { parseSent } from './attach';
 import { fetchMe, unauthorized } from './auth';
 import { parseRequest } from './decide';
 import { parseAsk, parseReportEvent, parseSessionReport, type Report } from './reports';
@@ -49,6 +50,8 @@ export interface HubState {
   /** 4.1: counters that change with each SSE `controller` (state changed) and `chat` event. */
   controllerSeq: number;
   chatSeq: number;
+  /** 4.1b: changes with each SSE `attachment` event (a session fetched one). */
+  attachmentSeq: number;
   /** The hub answered 401 and sign-in is not in use: the page needs ?token= once (older hubs). */
   authNeeded: boolean;
 }
@@ -76,6 +79,7 @@ const INITIAL: HubState = {
   goneSeq: 0,
   controllerSeq: 0,
   chatSeq: 0,
+  attachmentSeq: 0,
   authNeeded: false,
 };
 
@@ -122,6 +126,7 @@ function normalise(s: Session): Session {
     controller: s.controller === true,
     started_by: s.started_by === 'controller' ? 'controller' : null,
     answered_by_controller: parseCtlAnswer(s.answered_by_controller),
+    attachments_recent: parseSent(s.attachments_recent),
   };
 }
 
@@ -371,6 +376,8 @@ export function useHub(): HubState {
       // moved. No text in either: the page fetches.
       es.addEventListener('controller', () => patch((s) => ({ controllerSeq: s.controllerSeq + 1 })));
       es.addEventListener('chat', () => patch((s) => ({ chatSeq: s.chatSeq + 1 })));
+      // 4.1b: a session fetched an attachment (no text): the chat refetches its newest page.
+      es.addEventListener('attachment', () => patch((s) => ({ attachmentSeq: s.attachmentSeq + 1 })));
       es.addEventListener('error', () => {
         onDown();
         if (es && es.readyState === EventSource.CLOSED) {

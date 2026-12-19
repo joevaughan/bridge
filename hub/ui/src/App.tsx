@@ -130,7 +130,7 @@ export function App() {
   };
   const [feedTab, setFeedTab] = useState<'reports' | 'reviews'>('reports');
   // 4.1: the controller. Its panel is a drawer; the chat and the draft live here, not in it.
-  const ctl = useController(!!acct.name, hub.controllerSeq, hub.chatSeq);
+  const ctl = useController(!!acct.name, hub.controllerSeq, hub.chatSeq, hub.attachmentSeq);
   const ctlOpen = drawer?.kind === 'controller';
   useEffect(() => {
     if (ctl.open !== ctlOpen) ctl.setOpen(ctlOpen);

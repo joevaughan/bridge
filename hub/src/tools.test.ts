@@ -830,3 +830,21 @@ test('an answer whose server never comes back: gone (server_gone), the answer ke
     await c.close();
   }
 });
+
+test('a server that dies while its poll is held (the connection left open, nothing after): the question still goes gone (server_gone) holdMs + goneMs later, and stops blocking', async () => {
+  const c = await start({ timings: { holdMs: 300, goneMs: 500 } });
+  try {
+    const k = conn(c);
+    await event(c, SID, 'SessionStart');
+    const a = askBody({ session_id: SID });
+    await postAsk(k, a);
+    // One poll, answered `pending` at holdMs; then no poll ever again.
+    assert.deepEqual((await pollAsk(k, a.id)).body, { state: 'pending' });
+    assert.equal((await get(c, '/api/waiting')).body.blocking, 1);
+    await waitUntil(() => c.app.tools.stats().pending === 0, 3000);
+    assert.equal((await get(c, '/api/waiting')).body.blocking, 0);
+    assert.deepEqual((await pollAsk(k, a.id)).body, { state: 'gone', reason: 'server_gone' });
+  } finally {
+    await c.close();
+  }
+});

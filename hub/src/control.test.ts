@@ -196,7 +196,7 @@ test('configuration: unset is off quietly; each fault logged once without the to
   try {
     assert.ok(on.logs.includes('controller: on for host feng (launches 2/h, prompts 30/h, answers 30/h, open sessions 4)'));
     const info = (await get(on, '/api/controller')).body;
-    assert.deepEqual(info, { state: 'on', paused: false, session: null, seen_s: null, limits: { launches: 2, prompts: 30, answers: 30, open_sessions: 4 }, used: { launches: 0, prompts: 0, answers: 0, open_sessions: 0 }, chat_max: 7974 });
+    assert.deepEqual(info, { state: 'on', paused: false, session: null, seen_s: null, limits: { launches: 2, prompts: 30, answers: 30, open_sessions: 4 }, used: { launches: 0, prompts: 0, answers: 0, open_sessions: 0 }, chat_max: 7974, attach_line_max: 407 });
     assert.equal(CHAT_MAX, 8000 - CHAT_PREFIX.length);
   } finally {
     await on.close();
@@ -219,7 +219,7 @@ test('the 403 matrix: /control/* takes only the controller token; the controller
     assert.equal((await ctl(c, 'POST', '/control/status', {})).status, 405);
     // The controller token elsewhere.
     const B = { Authorization: `Bearer ${CTRL}` };
-    const reads = ['/api/sessions', '/api/me', '/api/events', '/api/waiting', '/api/timeline', '/api/asks', '/api/reviews', '/api/controller', '/api/controller/activity', '/api/controller/chat', '/healthz', '/'];
+    const reads = ['/api/sessions', '/api/me', '/api/events', '/api/waiting', '/api/timeline', '/api/asks', '/api/reviews', '/api/controller', '/api/controller/activity', '/api/controller/chat', `/api/attachments/${crypto.randomUUID()}/content`, '/healthz', '/'];
     for (const p of reads) assert.equal((await get(c, p, { ...B, 'X-Bridge-Host': 'feng' })).status, 403, p);
     const hooks: Array<[string, string]> = [
       ['POST', '/hooks/claude'],
@@ -229,6 +229,12 @@ test('the 403 matrix: /control/* takes only the controller token; the controller
       ['POST', '/hooks/review'],
       ['GET', `/hooks/ask/${crypto.randomUUID()}`],
       ['GET', '/hooks/reviews?cwd=/x&undelivered=1'],
+      // 4.1b: the controller cannot attach, list or read attachments.
+      ['POST', '/api/attachments'],
+      ['DELETE', `/api/attachments/${crypto.randomUUID()}`],
+      ['GET', `/hooks/attachments?session_id=${CSID}`],
+      ['GET', `/hooks/attachments/${crypto.randomUUID()}/content?session_id=${CSID}`],
+      ['POST', `/hooks/attachments/${crypto.randomUUID()}/fetched`],
     ];
     for (const [m, p] of hooks) {
       const r = await httpReq(c.base, p, { method: m, headers: { ...B, 'X-Bridge-Host': 'feng', 'Content-Type': 'application/json' }, body: m === 'POST' ? JSON.stringify(E(CSID, 'Stop')) : undefined });

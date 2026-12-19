@@ -41,11 +41,16 @@ export function offeredModes(list: string[] | null | undefined): string[] {
 export const PROMPT_MIN = 2;
 export const PROMPT_MAX = 8000;
 
-/** Why a prompt would be refused, in words, or null when it is fine. Mirrors the agent's checks. */
-export function promptProblem(text: string): string | null {
+/**
+ * Why a prompt would be refused, in words, or null when it is fine. Mirrors the agent's checks.
+ * 4.1b: with attachments (`attached` > 0) it may be empty, and `max` is what is left beside the
+ * hub's "[Joe attached …]" line.
+ */
+export function promptProblem(text: string, attached = 0, max = PROMPT_MAX): string | null {
   const t = text.trim();
+  if (!t && attached) return null;
   if (t.length < PROMPT_MIN) return 'Write at least two characters.';
-  if (t.length > PROMPT_MAX) return `That is ${t.length.toLocaleString('en-GB')} characters; the most is 8,000.`;
+  if (t.length > max) return `That is ${t.length.toLocaleString('en-GB')} characters; the most is ${max.toLocaleString('en-GB')}${attached ? ' with attachments' : ''}.`;
   if (t[0] === '!' || t[0] === '/') return 'Prompts that start with ! or / are not sent from the Bridge: they would run a shell or a command with no dialog.';
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0009\u000b\u000c\u000e-\u001f\u007f]/.test(t)) return 'The prompt holds a control character (a tab, escape or similar); remove it.';
@@ -53,9 +58,9 @@ export function promptProblem(text: string): string | null {
 }
 
 /** An optional first prompt: empty is fine (null), anything else follows the prompt rules. */
-export function firstPrompt(text: string): { prompt: string | null; problem: string | null } {
+export function firstPrompt(text: string, attached = 0, max = PROMPT_MAX): { prompt: string | null; problem: string | null } {
   if (!text.trim()) return { prompt: null, problem: null };
-  const p = promptProblem(text);
+  const p = promptProblem(text, attached, max);
   return { prompt: p ? null : text.trim(), problem: p };
 }
 
@@ -85,15 +90,17 @@ export interface LaunchBody {
   project: string | null;
   role: string | null;
   prompt: string | null;
+  /** 4.1b: staged attachment ids, sent with the first prompt. */
+  attachments?: string[];
 }
 
-export function launchBody(f: { host: string; cwd: string; mode: string; project: string | null; role: string; prompt: string }): LaunchBody {
-  const p = firstPrompt(f.prompt);
-  return { host: f.host, cwd: f.cwd.trim(), mode: f.mode, project: f.project, role: f.project && f.role ? f.role : null, prompt: p.prompt };
+export function launchBody(f: { host: string; cwd: string; mode: string; project: string | null; role: string; prompt: string }, attachments: string[] = [], max = PROMPT_MAX): LaunchBody {
+  const p = firstPrompt(f.prompt, attachments.length, max);
+  return { host: f.host, cwd: f.cwd.trim(), mode: f.mode, project: f.project, role: f.project && f.role ? f.role : null, prompt: p.prompt, ...(attachments.length ? { attachments } : {}) };
 }
 
 /** Everything the hub would refuse, in words, before sending. Empty when the form can go. */
-export function launchProblems(f: { host: string; cwd: string; mode: string; project: string | null; role: string; prompt: string; modes: string[]; win?: boolean }): Record<string, string> {
+export function launchProblems(f: { host: string; cwd: string; mode: string; project: string | null; role: string; prompt: string; modes: string[]; win?: boolean; attached?: number; max?: number }): Record<string, string> {
   const out: Record<string, string> = {};
   if (!f.host) out.host = 'Choose a host.';
   const cp = folderProblem(f.cwd, !!f.win);
@@ -102,13 +109,13 @@ export function launchProblems(f: { host: string; cwd: string; mode: string; pro
   // A role goes with a project; without one it is not sent (the field is off then).
   const r = f.project ? roleProblem(f.role) : null;
   if (r) out.role = r;
-  const p = firstPrompt(f.prompt).problem;
+  const p = firstPrompt(f.prompt, f.attached ?? 0, f.max ?? PROMPT_MAX).problem;
   if (p) out.prompt = p;
   return out;
 }
 
-export function promptBody(text: string, clear = false): { text: string; clear: boolean } {
-  return { text: text.trim(), clear };
+export function promptBody(text: string, clear = false, attachments: string[] = []): { text: string; clear: boolean; attachments?: string[] } {
+  return { text: text.trim(), clear, ...(attachments.length ? { attachments } : {}) };
 }
 
 // ---- answers in words ---------------------------------------------------------------------

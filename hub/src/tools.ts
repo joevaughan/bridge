@@ -5,6 +5,7 @@
 import type * as http from 'node:http';
 import * as crypto from 'node:crypto';
 import type { Store, ReportRow, AskRow } from './db';
+import { joinLine } from './attachments';
 
 export interface ToolTimings {
   /** How long `GET /hooks/ask/<id>` is held (50 s). */
@@ -163,7 +164,7 @@ export interface Answer {
  * `POST /api/asks/<id>/answer` body: `{"option","text"}`, absent keys null, unknown keys refused.
  * An empty `text` counts as none. At least one of the two.
  */
-export function parseAnswer(raw: string): Answer | null {
+export function parseAnswer(raw: string, allowEmpty = false): Answer | null {
   const o = parse(raw);
   if (!o) return null;
   for (const k of Object.keys(o)) if (k !== 'option' && k !== 'text') return null;
@@ -172,7 +173,7 @@ export function parseAnswer(raw: string): Answer | null {
   let text = o.text ?? null;
   if (text !== null && !str(text, L.answer)) return null;
   if (text === '') text = null;
-  if (option === null && text === null) return null;
+  if (option === null && text === null && !allowEmpty) return null;
   return { option: option as number | null, text: text as string | null };
 }
 
@@ -634,7 +635,9 @@ export class AgentTools {
       // 4.1: an answer from the controller says so to the asking agent; the stored text stays its own.
       // `by` lets a tool server word the result itself (and drop the line); older ones just show the text.
       const ctl = row.answered_actor === 'controller';
-      const text = ctl ? `${CONTROLLER_ANSWER_LINE}\n${row.answer_text ?? ''}` : row.answer_text;
+      // 4.1b: the attachments line ends the text the asking session receives (the stored answer keeps his own).
+      const own = row.answer_line ? joinLine(row.answer_text ?? '', row.answer_line) : row.answer_text;
+      const text = ctl ? `${CONTROLLER_ANSWER_LINE}\n${own ?? ''}` : own;
       return { state: 'answered', ...id, answer: { text, option: row.answer_option, by: ctl ? 'controller' : 'joe' } };
     }
     return { state: 'pending', ...id };
@@ -755,16 +758,18 @@ export class AgentTools {
   // ---- questions: the person's side ----
 
   /** `POST /api/asks/<id>/answer`, body already read. One answer per question. */
-  answerAsk(id: string, raw: string, username: string, actor: 'controller' | null = null): { status: number; body: unknown } {
-    const a = parseAnswer(raw);
+  answerAsk(id: string, raw: string, username: string, actor: 'controller' | null = null, line: string | null = null): { status: number; body: unknown } {
+    // 4.1b: with attachments the answer may be empty (the line alone is sent); the line counts against the limit.
+    const a = parseAnswer(raw, line !== null);
     if (!a) return { status: 400, body: { error: 'bad_answer' } };
+    if (line !== null && joinLine(a.text ?? '', line).length > L.answer) return { status: 400, body: { error: 'bad_answer', reason: 'too long with the attachments line' } };
     const row = isUuid(id) ? this.d.store.getAsk(id.toLowerCase()) : null;
     if (!row) return { status: 404, body: { error: 'not_found' } };
     if (row.state === 'gone') return { status: 410, body: { error: 'gone', reason: row.reason } };
     if (row.state === 'answered') return { status: 409, body: { error: 'already_answered' } };
     const options: Option[] | null = row.options ? JSON.parse(row.options) : null;
     if (a.option !== null && (!options || a.option >= options.length)) return { status: 400, body: { error: 'bad_answer', reason: 'option is not one of the question\'s options' } };
-    if (!this.d.store.answerAsk(row.id, a.text, a.option, username, this.iso(), actor)) return { status: 409, body: { error: 'already_answered' } };
+    if (!this.d.store.answerAsk(row.id, a.text, a.option, username, this.iso(), actor, line)) return { status: 409, body: { error: 'already_answered' } };
     this.d.log(`ask: ${logSafe(username)}${actor ? ' (controller)' : ''} answered ${logSafe(row.host)} ${row.id.slice(0, 8)}${a.option !== null ? ` (option ${a.option})` : ''}`);
     const l = this.pending.get(row.id);
     this.pending.delete(row.id);

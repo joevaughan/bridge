@@ -32,6 +32,8 @@ import type { Registry } from './registry';
 import { excerpt, deriveProjectRole, isBlocking, DETAIL_MAX } from './state';
 import type { Session } from './state';
 import type { Transition } from './timeline';
+import { joinLine, ATTACH_LINE_MAX } from './attachments';
+import type { Attachments } from './attachments';
 
 type Obj = Record<string, unknown>;
 type Reply = { status: number; body: unknown };
@@ -211,6 +213,8 @@ export interface ControlDeps {
   /** Sessions shown to persons changed (`controller`, `started_by`). */
   changed: () => void;
   timings?: Partial<ControlTimings>;
+  /** 4.1b: attachments (chat messages may carry them). */
+  attachments?: Attachments | null;
 }
 
 type ActAction = 'launch' | 'prompt' | 'interrupt' | 'answer';
@@ -722,7 +726,7 @@ export class Control {
       const s = this.d.session(m.session_id);
       session = { id: m.session_id, host: m.host, status: s ? s.status : 'unknown', steer: s ? this.d.steering.sessionSteer(s) : false };
     }
-    return { state: 'on', paused: this.paused, session, seen_s: this.seenS(), limits: this.limits, used: this.used(), chat_max: CHAT_MAX };
+    return { state: 'on', paused: this.paused, session, seen_s: this.seenS(), limits: this.limits, used: this.used(), chat_max: CHAT_MAX, attach_line_max: ATTACH_LINE_MAX };
   }
 
   /** `POST /api/controller/pause` `{"paused":bool}`. */
@@ -759,7 +763,15 @@ export class Control {
       at: r.at,
       ...(r.sender === 'joe' ? { state: r.state, ...(r.code ? { code: r.code } : {}) } : {}),
       ...(r.reply_to ? { reply_to: r.reply_to } : {}),
+      ...this.attachmentsOf(r),
     };
+  }
+
+  /** 4.1b: `attachments` on a message that carried any. */
+  private attachmentsOf(r: ChatRow): Obj {
+    if (r.sender !== 'joe' || !this.d.attachments) return {};
+    const l = this.d.attachments.byRef('chat', r.id);
+    return l.length ? { attachments: l } : {};
   }
 
   private chatChanged(id: string): void {
@@ -781,20 +793,35 @@ export class Control {
   /** `POST /api/controller/chat` `{"text"}`: typed into the marked session. Answers at once with `sent`. */
   chat(raw: string, username: string): Reply {
     const o = parse(raw);
-    if (!o || Object.keys(o).length !== 1 || typeof o.text !== 'string') return { status: 400, body: { error: 'bad_request' } };
-    if (o.text.trim().length < 1 || o.text.length > CHAT_MAX) return { status: 400, body: { error: 'bad_text' } };
-    const c = checkText(CHAT_PREFIX + o.text);
-    if (!c.ok) return { status: 400, body: { error: 'bad_text' } };
+    if (!o || Object.keys(o).some((k) => k !== 'text' && k !== 'attachments') || !(typeof o.text === 'string' || (o.text === undefined && o.attachments !== undefined))) {
+      return { status: 400, body: { error: 'bad_request' } };
+    }
+    const text = typeof o.text === 'string' ? o.text : '';
+    const withFiles = Array.isArray(o.attachments) && o.attachments.length > 0;
+    // His own text: 1 to CHAT_MAX characters; with attachments it may be empty (the line alone is typed).
+    if ((!withFiles && text.trim().length < 1) || text.length > CHAT_MAX) return { status: 400, body: { error: 'bad_text' } };
+    const id = crypto.randomUUID();
+    const att = this.d.attachments;
+    if (o.attachments !== undefined && !att) return { status: 400, body: { error: 'bad_attachments' } };
+    const r = att ? att.reserve(o.attachments, username, 'chat', id) : { ok: true as const, ids: [] as string[], line: null };
+    if (!r.ok) return r.reply;
+    const refuse = (reply: Reply): Reply => {
+      att?.release(r.ids);
+      return reply;
+    };
+    const typed = r.line ? joinLine(text, r.line) : text;
+    const c = checkText(CHAT_PREFIX + typed);
+    if (!c.ok) return refuse({ status: 400, body: { error: 'bad_text' } });
     const m = this.mark();
-    if (!m) return { status: 409, body: { error: 'no_session' } };
+    if (!m) return refuse({ status: 409, body: { error: 'no_session' } });
     const s = this.d.session(m.session_id);
-    if (!s || s.host.toLowerCase() !== m.host || !this.d.steering.sessionSteer(s)) return { status: 409, body: { error: 'not_steerable' } };
+    if (!s || s.host.toLowerCase() !== m.host || !this.d.steering.sessionSteer(s)) return refuse({ status: 409, body: { error: 'not_steerable' } });
     this.sweep();
-    if (this.d.store.chatInStates(['sent', 'delivered']).length > 0) return { status: 409, body: { error: 'busy' } };
+    if (this.d.store.chatInStates(['sent', 'delivered']).length > 0) return refuse({ status: 409, body: { error: 'busy' } });
     const row: Omit<ChatRow, 'seq'> = {
-      id: crypto.randomUUID(),
+      id,
       sender: 'joe',
-      text: o.text,
+      text,
       at: this.iso(),
       state: 'sent',
       code: null,
@@ -804,17 +831,26 @@ export class Control {
       by: username,
       delivered_at: null,
       answered_at: null,
+      line: r.line,
     };
     this.d.store.addChat(row);
     this.record({ action: 'chat_in', host: m.host, session_id: m.session_id, target: row.id, outcome: 'ok', text: null, counted: 0, by: username });
-    this.d.log(`control: chat ${row.id.slice(0, 8)} sent (${o.text.length} characters)`);
+    this.d.log(`control: chat ${row.id.slice(0, 8)} sent (${text.length} characters${r.ids.length ? `, ${r.ids.length} attachments` : ''})`);
     this.arm();
     // Typed into the session through the same code as a person's prompt (2.3); his own name in the steer log.
+    // The attachments are bound when the host has typed it, and go back to staged if it was refused.
     this.d.steering.steer(m.session_id, 'prompt', JSON.stringify({ text: c.text }), username).then(
-      (r) => {
-        if (r.status !== 200) this.failChat(row.id, String((r.body as { error?: unknown }).error ?? r.status));
+      (res) => {
+        if (res.status === 200) att?.bind(r.ids, m.host, m.session_id, 'chat', id);
+        else {
+          att?.release(r.ids);
+          this.failChat(row.id, String((res.body as { error?: unknown }).error ?? res.status));
+        }
       },
-      () => this.failChat(row.id, 'internal'),
+      () => {
+        att?.release(r.ids);
+        this.failChat(row.id, 'internal');
+      },
     );
     this.chatChanged(row.id);
     const stored = this.d.store.getChat(row.id)!;
@@ -848,7 +884,8 @@ export class Control {
         .filter((r) => r.session_id === sessionId && r.host === h && (r.state === 'sent' || (r.code === 'not_delivered' && t - Date.parse(r.at) < this.t.replyMs)))
         .reverse();
       for (const r of cands) {
-        if (!promptCarries(prompt, r.text)) continue;
+        // 4.1b: a message that is only attachments is typed as the prefix and the line.
+        if (!promptCarries(prompt, r.text.trim() === '' && r.line ? r.line : r.text)) continue;
         this.d.store.updateChat(r.id, { state: 'delivered', code: null, delivered_at: this.iso() });
         this.d.log(`control: chat ${r.id.slice(0, 8)} delivered`);
         this.chatChanged(r.id);

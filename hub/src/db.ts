@@ -89,6 +89,8 @@ export interface AskRow {
   delivered_at: string | null;
   /** 4.1: `controller` when the controller answered; null for a person (and every row before 4.1). */
   answered_actor?: string | null;
+  /** 4.1b: the attachments line added after the answer text the asking session receives. */
+  answer_line?: string | null;
 }
 
 /** 2.3: a session started from the Bridge. Never the prompt's text: its length only. */
@@ -150,6 +152,31 @@ export interface ChatRow {
   by: string | null;
   delivered_at: string | null;
   answered_at: string | null;
+  /** 4.1b: the attachments line typed after his text (null without attachments). */
+  line?: string | null;
+}
+
+/** 4.1b (PHASE4.md 15): a file a person attached. Bytes at `<DATA_DIR>/attachments/<id>`. */
+export interface AttachmentRow {
+  id: string;
+  by: string;
+  name: string;
+  size: number;
+  /** As declared by the browser (at most 100 characters). */
+  declared_type: string;
+  /** The sniffed image type, or null. */
+  image_type: string | null;
+  sha256: string;
+  /** `staged` (the person's, no session yet), `sending` (a send is under way), `bound` (to a host and session). */
+  state: 'staged' | 'sending' | 'bound';
+  host: string | null;
+  session_id: string | null;
+  /** What carried it: `chat`, `prompt`, `answer`, `launch`; and that thing's id (a transition id for `prompt`). */
+  ref_kind: string | null;
+  ref_id: string | null;
+  created_at: string;
+  sent_at: string | null;
+  fetched_at: string | null;
 }
 
 /** 4.1: the controller's record and chat are kept 30 days. */
@@ -440,6 +467,21 @@ export class Store {
     if (!acols.some((c) => c.name === 'answered_actor')) this.db.exec('ALTER TABLE asks ADD COLUMN answered_actor TEXT');
     const lacols = this.db.prepare('PRAGMA table_info(launches)').all() as Array<{ name: string }>;
     if (!lacols.some((c) => c.name === 'actor')) this.db.exec('ALTER TABLE launches ADD COLUMN actor TEXT');
+    // 4.1b: attachments.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY, by TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
+        declared_type TEXT NOT NULL, image_type TEXT, sha256 TEXT NOT NULL, state TEXT NOT NULL,
+        host TEXT, session_id TEXT, ref_kind TEXT, ref_id TEXT,
+        created_at TEXT NOT NULL, sent_at TEXT, fetched_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS attachments_session ON attachments (host, session_id);
+      CREATE INDEX IF NOT EXISTS attachments_ref ON attachments (ref_kind, ref_id);
+    `);
+    const chcols = this.db.prepare('PRAGMA table_info(chat_messages)').all() as Array<{ name: string }>;
+    if (!chcols.some((c) => c.name === 'line')) this.db.exec('ALTER TABLE chat_messages ADD COLUMN line TEXT');
+    const ascols = this.db.prepare('PRAGMA table_info(asks)').all() as Array<{ name: string }>;
+    if (!ascols.some((c) => c.name === 'answer_line')) this.db.exec('ALTER TABLE asks ADD COLUMN answer_line TEXT');
     const ccols = this.db.prepare('PRAGMA table_info(control_log)').all() as Array<{ name: string }>;
     if (!ccols.some((c) => c.name === 'extra')) this.db.exec('ALTER TABLE control_log ADD COLUMN extra TEXT');
     const tcols = this.db.prepare('PRAGMA table_info(transitions)').all() as Array<{ name: string }>;
@@ -688,12 +730,12 @@ export class Store {
   }
 
   /** Stores the answer of a pending ask. Returns false when it was not pending (answered or gone meanwhile). */
-  answerAsk(id: string, text: string | null, option: number | null, by: string, at: string, actor: string | null = null): boolean {
+  answerAsk(id: string, text: string | null, option: number | null, by: string, at: string, actor: string | null = null, line: string | null = null): boolean {
     return (
       Number(
         this.db
-          .prepare("UPDATE asks SET state = 'answered', answer_text = ?, answer_option = ?, answered_by = ?, answered_at = ?, answered_actor = ? WHERE id = ? AND state = 'pending'")
-          .run(text, option, by, at, actor, id).changes,
+          .prepare("UPDATE asks SET state = 'answered', answer_text = ?, answer_option = ?, answered_by = ?, answered_at = ?, answered_actor = ?, answer_line = ? WHERE id = ? AND state = 'pending'")
+          .run(text, option, by, at, actor, line, id).changes,
       ) > 0
     );
   }
@@ -765,8 +807,8 @@ export class Store {
 
   addChat(r: Omit<ChatRow, 'seq'>): void {
     this.db
-      .prepare('INSERT INTO chat_messages (id, sender, text, at, state, code, host, session_id, reply_to, by, delivered_at, answered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(r.id, r.sender, r.text, r.at, r.state, r.code, r.host, r.session_id, r.reply_to, r.by, r.delivered_at, r.answered_at);
+      .prepare('INSERT INTO chat_messages (id, sender, text, at, state, code, host, session_id, reply_to, by, delivered_at, answered_at, line) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.id, r.sender, r.text, r.at, r.state, r.code, r.host, r.session_id, r.reply_to, r.by, r.delivered_at, r.answered_at, r.line ?? null);
   }
 
   getChat(id: string): ChatRow | null {
@@ -793,6 +835,101 @@ export class Store {
     return this.db
       .prepare(`SELECT * FROM chat_messages WHERE sender = 'joe' AND state IN (${states.map(() => '?').join(',')}) ORDER BY seq`)
       .all(...states) as unknown as ChatRow[];
+  }
+
+  // ---- 4.1b: attachments ----
+
+  addAttachment(r: AttachmentRow): void {
+    this.db
+      .prepare(
+        'INSERT INTO attachments (id, by, name, size, declared_type, image_type, sha256, state, host, session_id, ref_kind, ref_id, created_at, sent_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(r.id, r.by, r.name, r.size, r.declared_type, r.image_type, r.sha256, r.state, r.host, r.session_id, r.ref_kind, r.ref_id, r.created_at, r.sent_at, r.fetched_at);
+  }
+
+  getAttachment(id: string): AttachmentRow | null {
+    return (this.db.prepare('SELECT * FROM attachments WHERE id = ?').get(id) as unknown as AttachmentRow | undefined) ?? null;
+  }
+
+  /** staged -> sending for all of `ids` (this person's), or none. */
+  reserveAttachments(ids: string[], by: string, refKind: string | null, refId: string | null): boolean {
+    this.db.exec('BEGIN');
+    try {
+      let n = 0;
+      const up = this.db.prepare("UPDATE attachments SET state = 'sending', ref_kind = COALESCE(?, ref_kind), ref_id = COALESCE(?, ref_id) WHERE id = ? AND by = ? AND state = 'staged'");
+      for (const id of ids) n += Number(up.run(refKind, refId, id, by).changes);
+      if (n !== ids.length) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.db.exec('COMMIT');
+      return true;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** sending -> staged. */
+  releaseAttachments(ids: string[]): void {
+    const up = this.db.prepare("UPDATE attachments SET state = 'staged' WHERE id = ? AND state = 'sending'");
+    for (const id of ids) up.run(id);
+  }
+
+  /** sending -> bound to a host and session. */
+  bindAttachments(ids: string[], host: string, sessionId: string, refKind: string, refId: string | null, at: string): void {
+    const up = this.db.prepare("UPDATE attachments SET state = 'bound', host = ?, session_id = ?, ref_kind = ?, ref_id = ?, sent_at = ? WHERE id = ? AND state = 'sending'");
+    for (const id of ids) up.run(host, sessionId, refKind, refId, at, id);
+  }
+
+  setAttachmentsRef(ids: string[], refKind: string, refId: string): void {
+    const up = this.db.prepare('UPDATE attachments SET ref_kind = ?, ref_id = ? WHERE id = ?');
+    for (const id of ids) up.run(refKind, refId, id);
+  }
+
+  attachmentsByRef(refKind: string, refId: string): AttachmentRow[] {
+    return this.db.prepare('SELECT * FROM attachments WHERE ref_kind = ? AND ref_id = ? ORDER BY created_at, rowid').all(refKind, refId) as unknown as AttachmentRow[];
+  }
+
+  /** Bound to a session of a host, oldest first by when they were sent. */
+  sessionAttachments(host: string, sessionId: string): AttachmentRow[] {
+    return this.db
+      .prepare("SELECT * FROM attachments WHERE state = 'bound' AND host = ? AND session_id = ? ORDER BY sent_at, created_at, rowid")
+      .all(host, sessionId) as unknown as AttachmentRow[];
+  }
+
+  /** Bound since `sinceIso`, newest first (for the cards). */
+  recentBoundAttachments(sinceIso: string, limit: number): AttachmentRow[] {
+    return this.db.prepare("SELECT * FROM attachments WHERE state = 'bound' AND sent_at >= ? ORDER BY sent_at DESC, id LIMIT ?").all(sinceIso, limit) as unknown as AttachmentRow[];
+  }
+
+  markAttachmentFetched(id: string, at: string): boolean {
+    return Number(this.db.prepare('UPDATE attachments SET fetched_at = ? WHERE id = ? AND fetched_at IS NULL').run(at, id).changes) > 0;
+  }
+
+  deleteAttachment(id: string): void {
+    this.db.prepare('DELETE FROM attachments WHERE id = ?').run(id);
+  }
+
+  /** Staged ones uploaded before `stagedBefore`, and any uploaded before `allBefore`. */
+  expiredAttachments(stagedBefore: string, allBefore: string): AttachmentRow[] {
+    return this.db
+      .prepare("SELECT * FROM attachments WHERE (state = 'staged' AND created_at < ?) OR created_at < ?")
+      .all(stagedBefore, allBefore) as unknown as AttachmentRow[];
+  }
+
+  /** At start: a send cut by a restart leaves its attachments staged. */
+  unstickAttachments(): number {
+    return Number(this.db.prepare("UPDATE attachments SET state = 'staged' WHERE state = 'sending'").run().changes);
+  }
+
+  attachmentIds(): string[] {
+    return (this.db.prepare('SELECT id FROM attachments').all() as Array<{ id: string }>).map((r) => r.id);
+  }
+
+  attachmentBytes(): number {
+    const r = this.db.prepare('SELECT COALESCE(SUM(size), 0) AS n FROM attachments').get() as { n: number | bigint };
+    return Number(r.n);
   }
 
   pruneControl(nowMs: number): void {

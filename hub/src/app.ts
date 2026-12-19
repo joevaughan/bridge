@@ -40,6 +40,7 @@ import { isBlocking, isStale, toApi, interruptSession } from './state';
 import { Steering, SteerTimings, LAUNCH_BODY_MAX, STEER_BODY_MAX } from './steer';
 import { Reviews, ReviewTimings, parseReview, REVIEW_BODY_MAX, REVIEW_EDIT_BODY_MAX, REVIEW_SMALL_BODY_MAX, REVIEW_MEDIA_BODY_MAX } from './review';
 import { deriveProjectRole } from './state';
+import { Attachments, AttachTimings, joinLine } from './attachments';
 import { Control, ControlEnv, ControlTimings, parseControlEnv, CHAT_BODY_MAX, CONTROL_BODY_MAX } from './control';
 
 export interface AppOptions {
@@ -87,6 +88,8 @@ export interface AppOptions {
   controller?: ControlEnv;
   /** Tests: the 4.1 chat and mark time-outs. */
   controlTimings?: Partial<ControlTimings>;
+  /** Tests: the 4.1b upload idle time-out. */
+  attachTimings?: Partial<AttachTimings>;
 }
 
 export interface RunningApp {
@@ -104,6 +107,8 @@ export interface RunningApp {
   reviews: Reviews;
   /** 4.1: the controller, or null when it is off. */
   control: Control | null;
+  /** 4.1b: attachments. */
+  attachments: Attachments;
 }
 
 const BODY_LIMIT = 1024 * 1024;
@@ -137,6 +142,11 @@ const REQUEST_ARRIVE_MS = 30_000;
 /** 4.1 (PHASE4.md section 3): the controller's routes. */
 const CONTROL_SESSION_RE = /^\/control\/sessions\/([^/]{1,600})(?:\/(prompt|interrupt))?$/;
 const CONTROL_QUESTION_RE = /^\/control\/questions\/([^/]{1,100})(?:\/(answer))?$/;
+/** 4.1b (PHASE4.md 15). */
+const ATTACH_API_RE = /^\/api\/attachments\/([^/]{1,100})(\/content)?$/;
+const ATTACH_HOOK_RE = /^\/hooks\/attachments(?:\/([^/]{1,100})\/(content|fetched))?$/;
+/** Which request lifts the 30 s deadline once it is accepted (an upload streaming its body). */
+const deadlines = new WeakMap<http.IncomingMessage, () => void>();
 const REVIEWS_DEFAULT = 50;
 const REVIEWS_MAX = 200;
 const REPORTS_DEFAULT = 50;
@@ -180,7 +190,7 @@ const SEC_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
   'Content-Security-Policy':
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
 function digest(s: string): Buffer {
@@ -388,9 +398,11 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     // 2.1: `request` only while one is shown, and only ever for a signed-in person (never a host token).
     // 2.2: likewise `ask` (a pending question) and `report` (the latest report).
-    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes && !reviews.anyPending && !control) return base;
+    if (!decisions.any && !tools.anyFields && !tools.anyNeeds && !steering.anyPanes && !reviews.anyPending && !control && !attachments.anyRecent()) return base;
     // 4.1: each session's latest controller-answered question (24 h), looked up once per call.
     const answered = control ? control.answeredBySession() : null;
+    // 4.1b: each session's recent attachments (24 h, at most 5), for a person only.
+    const recent = attachments.recentBySession();
     return base.map((s) => {
       const request = decisions.any ? decisions.requestFor(s.id, s.host) : undefined;
       const f = tools.anyFields ? tools.fieldsFor(s.id, s.host) : {};
@@ -401,7 +413,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const rv = reviews.anyPending ? reviews.fieldsFor(s.id, s.host) : {};
       // 4.1: `controller: true` (its own session) and `started_by: "controller"`, for a person only.
       const cf = control ? control.fieldsFor(s, answered!) : {};
-      return n || request || f.ask || f.report || st || rv.review || control
+      const ar = recent.get(s.host.toLowerCase() + '\u0000' + s.id);
+      return n || request || f.ask || f.report || st || rv.review || control || ar
         ? {
             ...s,
             ...(n ? { needs_you: true } : {}),
@@ -411,6 +424,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
             ...(st ? { steer: true } : {}),
             ...(rv.review ? { review: rv.review, reviews_pending: rv.reviews_pending } : {}),
             ...cf,
+            ...(ar ? { attachments_recent: ar } : {}),
           }
         : s;
     });
@@ -504,7 +518,27 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     // 3.2: audio lives under <DATA_DIR>/reviews (PHASE3.md 10.3).
     storeDir: path.join(opts.dataDir, 'reviews'),
     storeMax: opts.reviewStoreMax,
+    // 4.1b: attachments share the store's budget.
+    extraUsage: () => attachments.usage(),
   });
+
+  // ---- 4.1b: attachments (PHASE4.md sections 13 to 15) -----------------------------------
+  const attachments: Attachments = new Attachments({
+    store,
+    log,
+    now,
+    dir: path.join(opts.dataDir, 'attachments'),
+    storeMax: () => reviews.storeCap,
+    otherUsage: () => reviews.reviewBytes(),
+    event: (id) => {
+      const data = JSON.stringify({ id });
+      for (const c of clients) if (streamOwner.has(c)) c.write(`event: attachment\ndata: ${data}\n\n`);
+    },
+    changed: () => scheduleBroadcast(),
+    timings: opts.attachTimings,
+  });
+  /** A person's prompt with attachments waits for the `working` transition it causes: session id -> ids. */
+  const promptAttachments = new Map<string, { ids: string[]; until: number }>();
 
   // ---- 2.3: launches and steering (PHASE2.md sections 14 to 16) ----------------------
   const steering = new Steering({
@@ -571,6 +605,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         },
         changed: () => scheduleBroadcast(),
         timings: opts.controlTimings,
+        attachments,
       });
       log(`controller: on for host ${logSafe(pc.config.host)} (launches ${pc.config.limits.launches}/h, prompts ${pc.config.limits.prompts}/h, answers ${pc.config.limits.answers}/h, open sessions ${pc.config.limits.open_sessions})`);
     }
@@ -651,6 +686,8 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     // 4.1: the controller's record and chat, 30 days.
     store.pruneControl(t);
     control?.tick();
+    // 4.1b: staged attachments after an hour, every one after 7 days.
+    attachments.prune();
   }
   dropAndPrune();
 
@@ -663,7 +700,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   /** 2.1: a person's streams get `request`; host-token streams (agent-shell's tray) never do. */
   function payloads(): { person: string; other: string; key: string } {
     const other = statePayload(false);
-    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected || reviews.anyPending || control ? statePayload(true) : other;
+    const person = decisions.any || tools.anyFields || steering.anyPanes || live.everConnected || reviews.anyPending || control || attachments.anyRecent() ? statePayload(true) : other;
     return { person, other, key: person === other ? other : person + '\u0000' + other };
   }
 
@@ -685,9 +722,18 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     const by = nt.by ? null : control?.tagTransition(nt);
     if (by) nt = { ...nt, by };
     const t: Transition = store.saveTransition(nt);
+    // 4.1b: the `working` transition a person's prompt with attachments caused lists them.
+    const pa = promptAttachments.get(t.session_id);
+    if (pa && pa.until < now()) promptAttachments.delete(t.session_id);
+    else if (pa && t.kind === 'working') {
+      promptAttachments.delete(t.session_id);
+      attachments.setRef(pa.ids, 'prompt', String(t.id));
+    }
     if (clients.size === 0) return;
-    const data = JSON.stringify(toItem(t, sessions.get(t.session_id), registryState().registry));
-    for (const c of clients) c.write(`event: timeline\ndata: ${data}\n\n`);
+    const item = toItem(t, sessions.get(t.session_id), registryState().registry);
+    const other = JSON.stringify(item);
+    const person = JSON.stringify(withAttachments(item));
+    for (const c of clients) c.write(`event: timeline\ndata: ${streamOwner.has(c) ? person : other}\n\n`);
   }
 
   /** The registry changed: `registry` event, then a fresh `state` (sessions re-home). */
@@ -708,6 +754,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   const tickTimer = setInterval(() => {
     for (const [id, s] of sessions) if (isDropped(s, now())) sessions.delete(id);
     control?.tick();
+    attachments.prune();
     if (clients.size > 0 && payloads().key !== lastBroadcast) broadcast();
   }, TICK_MS);
   const pruneTimer = setInterval(dropAndPrune, PRUNE_MS);
@@ -979,7 +1026,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
   }
 
   /** GET /api/timeline?limit=&before=. Bad parameters are an empty 400, as in intake. */
-  function handleTimeline(res: http.ServerResponse, url: URL): void {
+  function handleTimeline(res: http.ServerResponse, url: URL, person = false): void {
     const num = (name: string): number | undefined | null => {
       const all = url.searchParams.getAll(name);
       if (all.length === 0) return undefined;
@@ -992,7 +1039,14 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (limit !== undefined && (limit < 1 || limit > TIMELINE_MAX)) return empty(res, 400);
     const reg = registryState().registry;
     const rows = store.listTransitions(limit ?? TIMELINE_DEFAULT, before);
-    return json(res, 200, { items: rows.map((t) => toItem(t, sessions.get(t.session_id), reg)) });
+    const items = rows.map((t) => toItem(t, sessions.get(t.session_id), reg));
+    return json(res, 200, { items: person ? items.map(withAttachments) : items });
+  }
+
+  /** 4.1b, for a person: a timeline item caused by a prompt with attachments lists them. */
+  function withAttachments<T extends { id: number }>(item: T): T | (T & { attachments: unknown[] }) {
+    const l = attachments.byRef('prompt', String(item.id));
+    return l.length ? { ...item, attachments: l } : item;
   }
 
   function handleRegistry(res: http.ServerResponse): void {
@@ -1029,7 +1083,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return true;
     }
     if (p === '/api/timeline') {
-      handleTimeline(res, url);
+      handleTimeline(res, url, person);
       return true;
     }
     return false;
@@ -1058,6 +1112,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     // The whole request must arrive within 30 s (as the server's requestTimeout did). An audio upload is let off
     // only once it is accepted and streaming; it then has its own idle limit (review.ts).
     const noDeadline = arriveWithin(req, res, REQUEST_ARRIVE_MS);
+    deadlines.set(req, noDeadline);
     if (mode !== 'off') {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
@@ -1075,6 +1130,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (p === '/hooks/decide' || p.startsWith('/hooks/decide/')) return handleDecideHook(req, res, p);
     if (p === '/hooks/report' || p === '/hooks/ask' || p.startsWith('/hooks/ask/')) return handleToolHook(req, res, p);
     if (p === '/hooks/reviews' || p === '/hooks/review' || p.startsWith('/hooks/review/')) return handleReviewHook(req, res, p, url, noDeadline);
+    if (p === '/hooks/attachments' || p.startsWith('/hooks/attachments/')) return handleAttachHook(req, res, p, url);
     if (mode !== 'off') return signinHandler(req, res, url, p);
     // 2.1: decisions exist only in sign-in mode.
     if (
@@ -1082,6 +1138,11 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       p === '/api/reviews' || REVIEW_API_RE.test(p) ||
       p === '/api/launches' || p === '/api/steer-log' || LAUNCH_TRUST_RE.test(p) || STEER_RE.test(p) || HOST_FOLDERS_RE.test(p)
     ) {
+      req.resume();
+      return json(res, 403, SIGN_IN_REQUIRED);
+    }
+    // 4.1b: attachments need sign-in mode.
+    if (p === '/api/attachments' || p.startsWith('/api/attachments/')) {
       req.resume();
       return json(res, 403, SIGN_IN_REQUIRED);
     }
@@ -1180,7 +1241,34 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
     if (decm) return handleDecision(req, res, w, decm[1]);
     // 2.2: a person's actions on questions and reports.
     const am = ANSWER_RE.exec(p);
-    if (am) return personAction(req, res, w, 'answer', ANSWER_BODY_MAX, (raw, user) => tools.answerAsk(am[1], raw, user));
+    if (am) return personAction(req, res, w, 'answer', ANSWER_BODY_MAX, (raw, user) => answerWith(am[1], raw, user));
+    // 4.1b: uploading, removing and reading an attachment.
+    if (p === '/api/attachments') {
+      if (method !== 'POST') {
+        req.resume();
+        return empty(res, 405, { Allow: 'POST' });
+      }
+      if (!w) {
+        req.resume();
+        return json(res, 401, UNAUTHORIZED);
+      }
+      if (w.kind !== 'person') {
+        req.resume();
+        return json(res, 403, { error: 'host tokens may not do this' });
+      }
+      if (clean(req.headers[ACTION_HEADER], 40) !== 'attach') {
+        req.resume();
+        return json(res, 403, { error: 'missing X-Bridge-Action: attach' });
+      }
+      if (req.headers.origin !== cfg.publicUrl) {
+        req.resume();
+        return json(res, 403, { error: 'bad origin' });
+      }
+      // Its own streamed route (the generic body reader would refuse it at 1 MB).
+      return attachments.upload(req, res, w.row.username || w.row.sub, () => deadlines.get(req)?.());
+    }
+    const atm = ATTACH_API_RE.exec(p);
+    if (atm && method === 'DELETE' && atm[2] === undefined) return personAction(req, res, w, 'attach', 1024, (_raw, user) => attachments.delete(atm[1], user), 'DELETE');
     const rm = READ_RE.exec(p);
     if (rm && rm[1] !== 'read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.read(rm[1], user));
     if (p === '/api/reports/read-all') return personAction(req, res, w, 'read', 1024, (_raw, user) => tools.readAll(user));
@@ -1224,7 +1312,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       return personAction(req, res, w, 'chat', CHAT_BODY_MAX, (raw, user) => control!.chat(raw, user));
     }
     // 2.3: launching and steering.
-    if (p === '/api/launches' && method === 'POST') return personAction(req, res, w, 'launch', LAUNCH_BODY_MAX, (raw, user) => steering.launch(raw, user));
+    if (p === '/api/launches' && method === 'POST') return personAction(req, res, w, 'launch', LAUNCH_BODY_MAX, (raw, user) => launchWith(raw, user));
     const tr = LAUNCH_TRUST_RE.exec(p);
     if (tr) return personAction(req, res, w, 'trust', 1024, (raw, user) => steering.trust(tr[1], raw, user));
     const sm = STEER_RE.exec(p);
@@ -1236,7 +1324,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         req.resume();
         return empty(res, 400);
       }
-      return personAction(req, res, w, 'steer', STEER_BODY_MAX, (raw, user) => steering.steer(id, sm[2] as 'prompt' | 'interrupt' | 'end' | 'mode', raw, user));
+      return personAction(req, res, w, 'steer', STEER_BODY_MAX, (raw, user) => steerWith(id, sm[2] as 'prompt' | 'interrupt' | 'end' | 'mode', raw, user));
     }
     const dm = /^\/api\/sessions\/([^/]{1,600})\/dismiss$/.exec(p);
     if (dm) {
@@ -1284,6 +1372,13 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         const r = control.activity(before);
         return json(res, r.status, r.body);
       }
+      // 4.1b: an attachment's bytes, to a signed-in person only.
+      if (atm && atm[2] === '/content') {
+        if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
+        const r = attachments.content(atm[1], req, res);
+        if (r) json(res, r.status, r.body);
+        return;
+      }
       if (tm || hf || rg || p === '/api/reviews' || p === '/api/inventory' || p === '/api/terminal-log' || p === '/api/decision-log' || p === '/api/reports' || p === '/api/asks' || p === '/api/launches' || p === '/api/steer-log') {
         if (w.kind !== 'person') return json(res, 403, { error: 'person_only' });
         if (p === '/api/reviews') {
@@ -1309,7 +1404,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
           const r = reviews.get(rg[1]);
           return json(res, r.status, r.body);
         }
-        if (p === '/api/launches') return json(res, 200, steering.launches());
+        if (p === '/api/launches') return json(res, 200, { launches: steering.launches().launches.map((l) => withRef('launch', l.id, l)) });
         if (p === '/api/steer-log') {
           const limit = intParam(url, 'limit');
           if (limit === null || (limit !== undefined && (limit < 1 || limit > TERMINAL_LOG_MAX))) return empty(res, 400);
@@ -1330,7 +1425,13 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
         }
         if (p === '/api/decision-log') return handleDecisionLog(res, url);
         if (p === '/api/reports') return handleReports(res, url);
-        if (p === '/api/asks') return json(res, 200, { asks: tools.pendingList(), undelivered: tools.lostList(), answered: tools.answeredList() });
+        if (p === '/api/asks') {
+          return json(res, 200, {
+            asks: tools.pendingList(),
+            undelivered: tools.lostList().map((a) => withRef('answer', a.id, a)),
+            answered: tools.answeredList().map((a) => withRef('answer', a.id, a)),
+          });
+        }
         if (p === '/api/inventory') return json(res, 200, live.inventory());
         if (p === '/api/terminal-log') return handleTerminalLog(res, url);
         return handleTranscript(req, res, url, tm![1], w.row.username || w.row.sub);
@@ -1494,6 +1595,125 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const b = parseAsk(raw);
       if (!b) return json(res, 400, { error: 'bad_request' });
       tools.ask(own, b, res, notFound);
+    });
+  }
+
+  // ---- 4.1b: sending with attachments (PHASE4.md 15.2) ----
+
+  type R = { status: number; body: unknown };
+
+  function parseObj(raw: string): Record<string, unknown> | null {
+    try {
+      const o: unknown = JSON.parse(raw);
+      return typeof o === 'object' && o !== null && !Array.isArray(o) ? (o as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** `attachments` on an item a person reads, when it carried any. */
+  function withRef<T extends object>(kind: string, id: string, item: T): T | (T & { attachments: unknown[] }) {
+    const l = attachments.byRef(kind, id);
+    return l.length ? { ...item, attachments: l } : item;
+  }
+
+  /** `POST /api/sessions/<id>/prompt` with `attachments`: the line after his text; bound when the host has typed it. */
+  async function steerWith(id: string, action: 'prompt' | 'interrupt' | 'end' | 'mode', raw: string, user: string): Promise<R> {
+    const o = parseObj(raw);
+    if (!o || o.attachments === undefined) return steering.steer(id, action, raw, user);
+    if (action !== 'prompt') return { status: 400, body: { error: 'bad_request' } };
+    const s = sessions.get(id);
+    if (!s || isDropped(s, now())) return { status: 404, body: { error: 'no such session' } };
+    if (!(o.text === undefined || typeof o.text === 'string')) return { status: 400, body: { error: 'bad_request' } };
+    const r = attachments.reserve(o.attachments, user);
+    if (!r.ok) return r.reply;
+    const { attachments: _drop, ...rest } = o;
+    void _drop;
+    const body = r.line ? { ...rest, text: joinLine(typeof o.text === 'string' ? o.text : '', r.line) } : rest;
+    const res = await steering.steer(id, 'prompt', JSON.stringify(body), user);
+    if (res.status === 200 && r.ids.length) {
+      attachments.bind(r.ids, s.host, s.id, 'prompt', null);
+      promptAttachments.set(s.id, { ids: r.ids, until: now() + 2 * 60_000 });
+    } else attachments.release(r.ids);
+    return res;
+  }
+
+  /** `POST /api/asks/<id>/answer` with `attachments`: the asking session's answer ends with the line. */
+  function answerWith(id: string, raw: string, user: string): R {
+    const o = parseObj(raw);
+    if (!o || o.attachments === undefined) return tools.answerAsk(id, raw, user);
+    const a = tools.getAsk(id);
+    if (!a) return { status: 404, body: { error: 'not_found' } };
+    if (a.state === 'pending' && a.session_id === null && Array.isArray(o.attachments) && o.attachments.length > 0) {
+      // Nowhere to fetch them from: a question with no session cannot receive attachments.
+      return { status: 400, body: { error: 'bad_attachments', reason: 'the question has no session' } };
+    }
+    const r = attachments.reserve(o.attachments, user, 'answer', a.id);
+    if (!r.ok) return r.reply;
+    const { attachments: _drop, ...rest } = o;
+    void _drop;
+    const res = tools.answerAsk(id, JSON.stringify(rest), user, null, r.line);
+    if (res.status === 200 && r.ids.length) attachments.bind(r.ids, a.host, a.session_id as string, 'answer', a.id);
+    else attachments.release(r.ids);
+    return res;
+  }
+
+  /** `POST /api/launches` with `attachments`: they go with the first prompt, to the session the launch creates. */
+  async function launchWith(raw: string, user: string): Promise<R> {
+    const o = parseObj(raw);
+    if (!o || o.attachments === undefined) return steering.launch(raw, user);
+    if (!(o.prompt === undefined || o.prompt === null || typeof o.prompt === 'string')) return { status: 400, body: { error: 'bad_request' } };
+    const r = attachments.reserve(o.attachments, user);
+    if (!r.ok) return r.reply;
+    const { attachments: _drop, ...rest } = o;
+    void _drop;
+    const body = r.line ? { ...rest, prompt: joinLine(typeof o.prompt === 'string' ? o.prompt : '', r.line) } : rest;
+    const res = await steering.launch(JSON.stringify(body), user);
+    const l = (res.body as { launch?: { id: string; host: string; session_id: string | null } } | null)?.launch;
+    if (res.status === 201 && l && l.session_id && r.ids.length) attachments.bind(r.ids, l.host, l.session_id, 'launch', l.id);
+    else attachments.release(r.ids);
+    if (res.status === 201 && l && r.ids.length) return { status: 201, body: { launch: withRef('launch', l.id, l) } };
+    return res;
+  }
+
+  /**
+   * 4.1b (PHASE4.md 15.3): the session's host fetches what was addressed to it. Own host token; anything not
+   * bound to that session of that host is the same 404. `{"state":"off"}` outside sign-in mode.
+   */
+  function handleAttachHook(req: http.IncomingMessage, res: http.ServerResponse, p: string, url: URL): void {
+    const own = hookHost(req, res);
+    if (!own) return;
+    const m = ATTACH_HOOK_RE.exec(p);
+    if (!m) {
+      req.resume();
+      return json(res, 404, { error: 'not_found' });
+    }
+    const want = m[2] === 'fetched' ? 'POST' : 'GET';
+    const method = req.method ?? 'GET';
+    if (!(method === want || (want === 'GET' && method === 'HEAD'))) {
+      req.resume();
+      return empty(res, 405, { Allow: want });
+    }
+    if (mode !== 'on' || !cfg) {
+      req.resume();
+      return json(res, 200, { state: 'off' });
+    }
+    const sids = url.searchParams.getAll('session_id');
+    const sid = sids.length === 1 && sids[0].length <= 200 ? sids[0] : null;
+    if (m[1] === undefined) {
+      if (sid === null) return json(res, 400, { error: 'bad_request' });
+      const r = attachments.hookList(own, sid);
+      return json(res, r.status, r.body);
+    }
+    if (m[2] === 'content') {
+      const r = attachments.hookContent(own, m[1], sid, req, res);
+      if (r) json(res, r.status, r.body);
+      return;
+    }
+    readBody(req, res, 4096).then((buf) => {
+      if (!buf) return;
+      const r = attachments.hookFetched(own, m[1], buf.toString('utf8'));
+      json(res, r.status, r.body);
     });
   }
 
@@ -1936,7 +2156,7 @@ export function startApp(opts: AppOptions): Promise<RunningApp> {
       const port = typeof addr === 'object' && addr ? addr.port : opts.port;
       // Discovery runs in the background: the hub serves (and takes hook events) while the provider is down.
       oidc?.start();
-      resolve({ port, close, live, decisions, tools, steering, reviews, control });
+      resolve({ port, close, live, decisions, tools, steering, reviews, control, attachments });
     });
   });
 }

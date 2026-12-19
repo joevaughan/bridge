@@ -7,9 +7,32 @@ import type { HostCaps, Session } from './types';
 import { bridgePost } from './useLaunches';
 import { isSendKey } from './reports';
 import { who } from './model';
-import { afterClear, failureCode, modeLine, modeName, offeredModes, outcomeWords, promptBody, promptProblem, refusal, type Words } from './steer';
+import { AttachButton, AttachChips, SentAttachments, useAttachments, zoneProps } from './Attach';
+import { sentWords, textBudget } from './attach';
+import { afterClear, failureCode, modeLine, modeName, offeredModes, outcomeWords, promptBody, promptProblem, PROMPT_MAX, refusal, type Words } from './steer';
 
 type OpenTerminal = (s: Session, from: HTMLElement) => void;
+
+/**
+ * 4.1b: one quiet line from the session's `attachments_recent` (the hub's last few, however they
+ * were sent: a prompt, an answer, a launch, from any page): "Sent with N attachments", then
+ * "· received". It opens to the list.
+ */
+export function SentAttachLine({ s }: { s: Session }) {
+  const [open, setOpen] = useState(false);
+  const list = s.attachments_recent ?? [];
+  if (!list.length) return null;
+  const received = list.filter((a) => a.fetched_at).length;
+  return (
+    <div class="att-recent" data-sent-line-wrap="" onClick={(e) => e.stopPropagation()}>
+      <button type="button" class="att-sentline" aria-expanded={open} data-sent-line="" onClick={() => setOpen(!open)}>
+        <span>{sentWords(list.length, received)}</span>
+        <span class="att-sentmore">{open ? 'hide' : 'show'}</span>
+      </button>
+      {open && <SentAttachments list={list} />}
+    </div>
+  );
+}
 
 async function steer(s: Session, op: 'prompt' | 'interrupt' | 'end' | 'mode', body: unknown): Promise<{ ok: true; json: Record<string, unknown> } | { ok: false; code: string; json: Record<string, unknown> }> {
   const r = await bridgePost('/api/sessions/' + encodeURIComponent(s.id) + '/' + op, 'steer', body);
@@ -56,10 +79,13 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
   const t = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(t.current), []);
   const working = s.status === 'working';
+  const att = useAttachments();
+  const n = att.chips.length;
+  const max = textBudget(PROMPT_MAX, n);
 
   const send = async (clear: boolean) => {
-    if (sending.current) return; // a double click or a held Ctrl+Enter sends once
-    const local = promptProblem(text);
+    if (sending.current || !att.ready) return; // a double click or a held Ctrl+Enter sends once
+    const local = promptProblem(text, n, max);
     if (local) {
       setProblem({ text: local, next: 'none' });
       return;
@@ -67,10 +93,13 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
     sending.current = true;
     setBusy(true);
     setProblem(null);
-    const r = await steer(s, 'prompt', promptBody(text, clear));
+    const ids = att.ids;
+    const r = await steer(s, 'prompt', promptBody(text, clear, ids));
     sending.current = false;
     setBusy(false);
     if (r.ok) {
+      // Bound to the session now: the chips go; the line comes from the session's attachments_recent.
+      att.clear();
       setDone(outcomeWords(typeof r.json.outcome === 'string' ? r.json.outcome : 'sent'));
       clearTimeout(t.current);
       t.current = setTimeout(() => {
@@ -94,19 +123,20 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
       </div>
     );
   }
+  const shown = open || !!text || n > 0;
   return (
-    <div class={'st-prompt' + (open || text ? ' is-open' : '')}>
+    <div {...zoneProps(att, 'st-prompt' + (shown ? ' is-open' : ''))}>
       <textarea
         ref={box}
         class="st-text"
-        rows={open || text ? 3 : 1}
+        rows={shown ? 3 : 1}
         value={text}
         placeholder="Send a prompt…"
         aria-label={`Prompt for ${who(s)} on ${s.host}`}
-        maxLength={8200}
+        maxLength={max + 200}
         onFocus={() => setOpen(true)}
         onBlur={() => {
-          if (!text) setOpen(false);
+          if (!text && !n) setOpen(false);
         }}
         onInput={(e) => setText((e.currentTarget as HTMLTextAreaElement).value)}
         onKeyDown={(e) => {
@@ -116,7 +146,8 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
           }
         }}
       />
-      {(open || text) && (
+      {shown && <AttachChips a={att} />}
+      {shown && (
         <>
           {problem && (
             <Refusal w={problem} s={s} onOpenTerminal={onOpenTerminal}>
@@ -128,13 +159,15 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
             </Refusal>
           )}
           <div class="dz-row st-row">
-            <button type="button" class="dbtn st-send" data-send="" aria-busy={busy ? 'true' : undefined} disabled={!text.trim()} onMouseDown={(e) => e.preventDefault()} onClick={() => void send(false)}>
+            <button type="button" class="dbtn st-send" data-send="" aria-busy={busy ? 'true' : undefined} disabled={(!text.trim() && !n) || !att.ready} onMouseDown={(e) => e.preventDefault()} onClick={() => void send(false)}>
               {busy ? 'Sending…' : working ? 'Queue prompt' : 'Send'}
             </button>
-            <span class="dz-keys">{working ? 'It is working: this runs when the current turn ends.' : 'Ctrl+Enter sends · Enter is a new line'}</span>
+            <AttachButton a={att} label={`Attach files for ${who(s)}`} />
+            <span class="dz-keys">{att.wait || (working ? 'It is working: this runs when the current turn ends.' : 'Ctrl+Enter sends · Enter is a new line')}</span>
           </div>
         </>
       )}
+
     </div>
   );
 }

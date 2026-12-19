@@ -3,6 +3,7 @@
 // reply after a delay), GET /api/controller/activity, and the interrupt of the controller's own
 // session (the Stop button). One controller for the whole stand-in; the world passes in the
 // session objects so the state event carries its status. Not part of the bundle.
+import { attachLine, bind, checkIds, listOf } from './attach-mock.mjs';
 
 const MIN = 60_000;
 export const CTL_SID = 'ctl-agent';
@@ -102,11 +103,12 @@ function info() {
     limits: LIMITS,
     used: c.used,
     chat_max: CHAT_MAX,
+    attach_line_max: 400,
   };
 }
 
 // As the hub: only Joe's messages carry a state (and a code when failed).
-const pub = (m) => ({ id: m.id, from: m.from, text: m.text, at: m.at, ...(m.from === 'joe' ? { state: m.state, ...(m.code ? { code: m.code } : {}) } : {}) });
+const pub = (m) => ({ id: m.id, from: m.from, text: m.text, at: m.at, ...(m.from === 'joe' ? { state: m.state, ...(m.code ? { code: m.code } : {}) } : {}), ...(m.att && m.att.length ? { attachments: listOf(m.att) } : {}) });
 
 function page(list, before, n = 50) {
   const sorted = [...list].sort((a, b) => Number(b.id) - Number(a.id));
@@ -145,12 +147,16 @@ export function ctlApi(method, p, body, action, emit) {
   if (p === '/api/controller/chat' && method === 'POST') {
     if (action !== 'chat') return log(403), [403, { error: 'missing X-Bridge-Action' }];
     const text = body && typeof body.text === 'string' ? body.text : '';
-    if (text.trim().length < 1 || text.length > CHAT_MAX) return log(400), [400, { error: 'bad_text' }];
+    const ids = body && body.attachments;
+    if (!checkIds(ids)) return log(400), [400, { error: 'bad_attachments' }];
+    const line = attachLine(ids);
+    if ((text.trim().length < 1 && !line) || text.length > CHAT_MAX - (line ? 400 : 0)) return log(400), [400, { error: 'bad_text' }];
     const i = info();
     if (!i.session) return log(409), [409, { error: 'no_session' }];
     if (!i.session.steer) return log(409), [409, { error: 'not_steerable' }];
     if (c.chat.some((m) => m.from === 'joe' && (m.state === 'sent' || m.state === 'delivered'))) return log(409), [409, { error: 'busy' }];
-    const m = { id: String(++c.chatNext), from: 'joe', text, at: new Date().toISOString(), state: 'sent' };
+    const m = { id: String(++c.chatNext), from: 'joe', text, at: new Date().toISOString(), state: 'sent', att: ids || [] };
+    if (ids && ids.length) bind(ids, c.session.host, CTL_SID);
     c.chat.push(m);
     log(201);
     // Delivery, then the reply, as the hub pairs them with the session's events.

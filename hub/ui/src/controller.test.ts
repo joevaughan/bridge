@@ -86,7 +86,7 @@ describe('GET /api/controller and the chip', () => {
   });
 });
 
-const M = (o: Partial<ChatMessage>): ChatMessage => ({ id: '1', from: 'joe', text: 'hi', at: '2026-12-18T10:00:00Z', state: 'answered', code: '', local: false, ...o });
+const M = (o: Partial<ChatMessage>): ChatMessage => ({ id: '1', from: 'joe', text: 'hi', at: '2026-12-18T10:00:00Z', state: 'answered', code: '', local: false, attachments: [], ...o });
 
 describe('chat state in words', () => {
   it('each state', () => {
