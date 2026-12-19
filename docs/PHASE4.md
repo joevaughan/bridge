@@ -586,3 +586,50 @@ and the hook had to do, and the review one more.
 
 The page gained words for the Chat session's own refusals
 (`input_not_empty`, `dialog_open`, `state_changed`).
+
+## 12. Proven on fyre (4.1)
+
+Joe ran the six live checks at the end of `docs/REVIEW-4.1-fyre.md` on fyre
+on 18 and 19 December 2026 and reported all six working: agent-shell 0.3.3
+(bridge-agent 0.4.2), backtalk-local with `.voice_say`, Claude Code
+2.1.352, the controller's tools installed for the agent's folder.
+
+1. A message from the Bridge's chat panel is typed into the Chat session
+   and its reply shows in the panel.
+2. With something half typed in the Chat tab, a Bridge message is refused
+   (`input_not_empty`) and the typed text is untouched.
+3. A long message of several lines arrives whole, once.
+4. Stop on the Bridge interrupts a turn.
+5. A question asked through the Bridge from a session on pyra is spoken as
+   one fixed sentence.
+6. The tray mute silences it.
+
+Three faults were found by running it live, each fixed and tested from
+what the live session actually showed:
+
+- **The Chat's input box was not recognised** (every message answered
+  `unknown_state`). Two causes, found one after the other: the session's
+  name written into the box's top rule (bridge-agent 0.4.1), and the
+  box's pointer drawn as `>` with a no-break space in agent-shell's own
+  pty, where the classifier required `❯` (0.4.2). The first fix was built
+  from a screenshot and was not enough; the second from the screen's bytes.
+- **A long message was shown as not delivered** although it was typed,
+  read and answered: Claude Code reports a long paste wrapped in
+  `<pasted_content>` tags, and the hub paired a message only when the
+  reported prompt ended with its text (section 4.1, now "contains").
+
+Not run live: the hourly limits and the cap on open sessions, the Pause
+switch against a real act, an `ask` answered by the controller as read by
+the asking agent, and the 30 minute and 24 hour timers. All are covered by
+the hub's tests and the end-to-end run off-host.
+
+Open after 4.1:
+
+- The three points on the clean-up after a paste that did not land
+  (comment on `agent-core` pull request 9) and the two on the microphone
+  guard and dropped characters (comment on `backtalk-local` pull request 2).
+- Host agents on pyra, feng and fawkes are still bridge-agent 0.4.0. The
+  two box fixes matter there only for a named session or a terminal that
+  draws the pointer as `>`.
+- `/clear` in the Chat tab gives Claude Code a new session id, and the
+  Bridge's chat cannot reach the Chat until it is restarted.
