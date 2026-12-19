@@ -176,6 +176,20 @@ function norm(s: string): string {
   return s.replace(/\r\n?/g, '\n').trim();
 }
 
+/**
+ * Is this prompt, as the session's hook reports it, his chat message `text` typed by the hub?
+ *
+ * Not "ends with": Claude Code wraps a long paste in the prompt it reports, the prefix included:
+ * `\n\n<pasted_content id="…">\n[From Joe, on the Bridge] …text…\n</pasted_content id="…">\n` (read
+ * from the live session on fyre, 19 December 2026; a 2,014 character message was typed, answered, and
+ * shown as not delivered). So: the prompt contains the prefix followed by his text, with white space
+ * left out of the comparison on both sides.
+ */
+export function promptCarries(prompt: string, text: string): boolean {
+  const squash = (s: string) => s.replace(/\s+/g, '');
+  return squash(prompt).includes(squash(CHAT_PREFIX + text));
+}
+
 export interface ControlDeps {
   store: Store;
   log: (line: string) => void;
@@ -834,7 +848,7 @@ export class Control {
         .filter((r) => r.session_id === sessionId && r.host === h && (r.state === 'sent' || (r.code === 'not_delivered' && t - Date.parse(r.at) < this.t.replyMs)))
         .reverse();
       for (const r of cands) {
-        if (!prompt.endsWith(norm(r.text))) continue;
+        if (!promptCarries(prompt, r.text)) continue;
         this.d.store.updateChat(r.id, { state: 'delivered', code: null, delivered_at: this.iso() });
         this.d.log(`control: chat ${r.id.slice(0, 8)} delivered`);
         this.chatChanged(r.id);
