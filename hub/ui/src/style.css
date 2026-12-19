@@ -1456,3 +1456,7 @@ button.ctl-actbtn:hover { background: #131B3680; }
 }
 .row-att:empty { display: none; }
 .row-att .att-sentline { padding-left: 19px; }
+.att-recent { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+button.att-sentline { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; min-height: 24px; padding: 0; border: 0; background: none; cursor: pointer; text-align: left; }
+button.att-sentline:hover { color: var(--text); }
+.att-sentmore { text-decoration: underline; text-decoration-color: #3A4468; text-underline-offset: 3px; }

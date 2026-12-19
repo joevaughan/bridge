@@ -820,7 +820,12 @@ async function answer(req, res, w, mode, id) {
     (body.option === null || (body.option >= 0 && body.option < a.options.length)) && (body.text === null || String(body.text).length <= 4000);
   if (!ok) return entry(400), json(res, 400, { error: 'bad_answer' });
   a.answered = true; // a session's question stays on it (as "Sent to …") until /__dev/asks?vanish=<sid>
-  if (withFiles) bindAttach(body.attachments, a.host, a.session_id);
+  // A session's question is kept under its session's id; a question with no session carries its own.
+  if (withFiles) {
+    const sid = [...w.asks.entries()].find(([, v]) => v === a)?.[0] ?? a.session_id;
+    const host = w.sessions.find((x) => x.id === sid)?.host ?? a.host;
+    bindAttach(body.attachments, host, sid);
+  }
   entry(200);
   sendState(w);
   return json(res, 200, { ok: true, state: 'delivered' });

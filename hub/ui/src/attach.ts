@@ -116,14 +116,15 @@ export function attachStep(s: AttachState, a: AttachAction): AttachState {
   }
 }
 
+/** One sentence. A file's name is never at its start and never changes case. */
 function refusedWords(big: string[], over: number): string {
   const parts: string[] = [];
-  if (big.length === 1) parts.push(`${middle(big[0], 40)} is over 100 MB, the most for one file`);
-  else if (big.length > 1) parts.push(`${big.length} files are over 100 MB, the most for one file`);
-  if (over) parts.push(`${over === 1 ? 'one file was' : `${over} files were`} left out: at most ${MAX_FILES} a message`);
+  if (big.length === 1) parts.push(`Not attached, over 100 MB (the most for one file): ${middle(big[0], 40)}`);
+  else if (big.length > 1) parts.push(`Not attached: ${big.length} files are over 100 MB, the most for one file`);
+  if (over) parts.push(`${parts.length ? 'and ' : ''}${over === 1 ? 'one file was' : `${over} files were`} left out: at most ${MAX_FILES} a message`);
   if (!parts.length) return '';
   const s = parts.join('; ');
-  return s.charAt(0).toUpperCase() + s.slice(1) + '.';
+  return (parts.length === 1 && over ? s.charAt(0).toUpperCase() + s.slice(1) : s) + '.';
 }
 
 /** Send waits while anything is uploading or has failed (remove it, or retry). */

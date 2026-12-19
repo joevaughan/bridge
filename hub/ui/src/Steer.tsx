@@ -7,28 +7,30 @@ import type { HostCaps, Session } from './types';
 import { bridgePost } from './useLaunches';
 import { isSendKey } from './reports';
 import { who } from './model';
-import { AttachButton, AttachChips, useAttachments, zoneProps } from './Attach';
+import { AttachButton, AttachChips, SentAttachments, useAttachments, zoneProps } from './Attach';
 import { sentWords, textBudget } from './attach';
 import { afterClear, failureCode, modeLine, modeName, offeredModes, outcomeWords, promptBody, promptProblem, PROMPT_MAX, refusal, type Words } from './steer';
 
 type OpenTerminal = (s: Session, from: HTMLElement) => void;
 
 /**
- * 4.1b: the ids sent with each session's last prompt from this page. Kept outside the box: once
- * prompted, a session moves from its card to a Working row, and the line goes with it.
+ * 4.1b: one quiet line from the session's `attachments_recent` (the hub's last few, however they
+ * were sent: a prompt, an answer, a launch, from any page): "Sent with N attachments", then
+ * "· received". It opens to the list.
  */
-const sentBySession = new Map<string, string[]>();
-
-/** "Sent with N attachments", then "· received" as the session's `attachments_recent` shows them fetched. */
 export function SentAttachLine({ s }: { s: Session }) {
-  const ids = sentBySession.get(s.id);
-  if (!ids || !ids.length) return null;
-  const recent = s.attachments_recent ?? [];
-  const received = ids.filter((id) => recent.some((a) => a.id === id && a.fetched_at)).length;
+  const [open, setOpen] = useState(false);
+  const list = s.attachments_recent ?? [];
+  if (!list.length) return null;
+  const received = list.filter((a) => a.fetched_at).length;
   return (
-    <p class="att-sentline" role="status" data-sent-line="">
-      {sentWords(ids.length, received)}
-    </p>
+    <div class="att-recent" data-sent-line-wrap="" onClick={(e) => e.stopPropagation()}>
+      <button type="button" class="att-sentline" aria-expanded={open} data-sent-line="" onClick={() => setOpen(!open)}>
+        <span>{sentWords(list.length, received)}</span>
+        <span class="att-sentmore">{open ? 'hide' : 'show'}</span>
+      </button>
+      {open && <SentAttachments list={list} />}
+    </div>
   );
 }
 
@@ -96,9 +98,7 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
     sending.current = false;
     setBusy(false);
     if (r.ok) {
-      // Bound to the session now: the chips go, one quiet line stays.
-      if (ids.length) sentBySession.set(s.id, ids);
-      else sentBySession.delete(s.id);
+      // Bound to the session now: the chips go; the line comes from the session's attachments_recent.
       att.clear();
       setDone(outcomeWords(typeof r.json.outcome === 'string' ? r.json.outcome : 'sent'));
       clearTimeout(t.current);
@@ -113,7 +113,6 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
     }
   };
 
-  const sentLine = <SentAttachLine s={s} />;
   if (done) {
     return (
       <div class="st-prompt sent" role="status">
@@ -121,7 +120,6 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
           <i class="dz-pulse calm" aria-hidden="true" />
           {done}
         </p>
-        {sentLine}
       </div>
     );
   }
@@ -169,7 +167,7 @@ export function PromptBox({ s, onOpenTerminal, startOpen = false }: { s: Session
           </div>
         </>
       )}
-      {!shown && sentLine}
+
     </div>
   );
 }

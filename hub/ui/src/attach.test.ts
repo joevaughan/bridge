@@ -63,9 +63,11 @@ describe('the chips', () => {
     expect(s.refused).toBe('One file was left out: at most 5 a message.');
     s = attachStep(ATTACH_EMPTY, { t: 'add', files: [F('big', MAX_BYTES + 1, 'video.mov'), F('ok', MAX_BYTES)] });
     expect(s.chips.map((c) => c.key)).toEqual(['ok']);
-    expect(s.refused).toBe('Video.mov is over 100 MB, the most for one file.');
+    expect(s.refused).toBe('Not attached, over 100 MB (the most for one file): video.mov.');
+    // A name keeps its case, whatever it starts with.
+    expect(attachStep(ATTACH_EMPTY, { t: 'add', files: [F('x', MAX_BYTES + 1, 'big1.bin')] }).refused).toContain('big1.bin');
     s = attachStep(ATTACH_EMPTY, { t: 'add', files: [F('1', MAX_BYTES + 1), F('2', MAX_BYTES + 2), F('3'), F('4'), F('5'), F('6'), F('7'), F('8')] });
-    expect(s.refused).toBe('2 files are over 100 MB, the most for one file; one file was left out: at most 5 a message.');
+    expect(s.refused).toBe('Not attached: 2 files are over 100 MB, the most for one file; and one file was left out: at most 5 a message.');
     // A refusal clears with the next action that removes or adds.
     expect(attachStep(s, { t: 'remove', key: '3' }).refused).toBe('');
   });
