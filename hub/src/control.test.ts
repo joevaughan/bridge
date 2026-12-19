@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import { startLive, LiveCtx, httpReq, waitUntil, post, E, LIVE_PUBLIC, PYRA_TOKEN, FENG_TOKEN, SHARED_TOKEN, REGISTRY_YAML, tmp, FakeAgent } from './testkit';
 import { decideCall, bashInput } from './fake-decide';
 import { FAKE_SOCKET } from './fake-agent';
-import { parseControlEnv, cutUtf8, CHAT_PREFIX, CHAT_MAX } from './control';
+import { parseControlEnv, cutUtf8, promptCarries, CHAT_PREFIX, CHAT_MAX } from './control';
 import { CONTROLLER_ANSWER_LINE } from './tools';
 import type { AppOptions } from './app';
 
@@ -802,4 +802,31 @@ test('the record is pruned at 30 days with the other pruning; the hub\'s log lin
     await c.close();
   }
   for (const l of c.logs) assert.ok(!l.includes(SECRET), l);
+});
+
+test('chat pairing: a long message that Claude Code wraps as pasted content is delivered and answered (fyre, 19 December 2026)', async () => {
+  // What the live session reported for a 2,014 character, 36 line chat message: the prefix and the text
+  // inside a wrapper, with blank lines round it. "Ends with his text" called that not delivered.
+  const text = ['speak-up.js `writeRequest`: on Windows a rename over a file backtalk', '  has open fails; the sentence is lost.', '', '## After the fixes', '5. Within a minute backtalk says "<Project> on pyra has a question'].join('\n');
+  const wrapped = `\n\n<pasted_content id="f011">\n${CHAT_PREFIX}${text}\n</pasted_content id="f011">\n`;
+  assert.equal(promptCarries(wrapped, text), true);
+  assert.equal(promptCarries(`${CHAT_PREFIX}${text}`, text), true, 'a short message, typed as it is');
+  assert.equal(promptCarries(`${CHAT_PREFIX}${text.replace(/\n/g, '\r\n')}  \r\n`, text), true, 'line ends and trailing space do not matter');
+  assert.equal(promptCarries(text, text), false, 'the same words typed in the Chat tab, without the prefix, are not his Bridge message');
+  assert.equal(promptCarries(wrapped.replace('backtalk says', 'backtalk said'), text), false, 'another text');
+  assert.equal(promptCarries(`${CHAT_PREFIX}${text.slice(0, 40)}`, text), false, 'only its start');
+
+  const c = await start();
+  try {
+    await feng(c);
+    const r = await act(c, 'POST', '/api/controller/chat', 'chat', { text });
+    assert.equal(r.status, 201);
+    await event(c, CSID, 'UserPromptSubmit', { prompt: wrapped }, 'feng');
+    assert.equal((await get(c, '/api/controller/chat')).body.messages[0].state, 'delivered');
+    await event(c, CSID, 'Stop', { last_assistant_message: 'Read it.' }, 'feng');
+    const msgs = (await get(c, '/api/controller/chat')).body.messages;
+    assert.deepEqual([msgs[0].from, msgs[0].text, msgs[1].state], ['controller', 'Read it.', 'answered']);
+  } finally {
+    await c.close();
+  }
 });

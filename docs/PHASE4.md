@@ -215,7 +215,10 @@ session, and the reply is what that session says at the end of that turn.
   text `[From Joe, on the Bridge] ` followed by his text. The agent's error,
   if any, sets the message's state to `failed` with the code.
 - Pairing: the message becomes `delivered` when a `UserPromptSubmit` event
-  arrives from that session whose prompt ends with his text. The next
+  arrives from that session whose prompt contains the prefix followed by
+  his text, white space aside (Claude Code wraps a long paste in
+  `<pasted_content>` tags in the prompt it reports, so "ends with" called a
+  delivered long message not delivered: fyre, 19 December 2026). The next
   `Stop` event of that session after that is the reply: its
   `last_assistant_message` (up to 32 KiB) is stored as a message
   `"from":"controller"`, and his message becomes `answered`. No
