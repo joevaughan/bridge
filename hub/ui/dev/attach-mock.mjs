@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 const MAX = 100 * 1024 * 1024;
-const DEFAULT = { upload: 'ok', slowMs: 0, fetchMs: 1500, fetch: 'ok' };
+const DEFAULT = { upload: 'ok', slowMs: 0, fetchMs: 1500, fetch: 'ok', garbage: false };
 export const attachDev = { ...DEFAULT };
 export let attachLog = [];
 const store = new Map();
@@ -27,6 +27,9 @@ export function attachDevSet(q) {
   if (q.has('slow')) attachDev.slowMs = Math.max(0, Number(q.get('slow')) || 0);
   if (q.has('fetch')) attachDev.fetch = q.get('fetch') === 'never' ? 'never' : 'ok';
   if (q.has('fetchms')) attachDev.fetchMs = Math.max(0, Number(q.get('fetchms')) || 0);
+  // The next upload is taken as a JPEG (as the hub's sniff would, from its first bytes) but served
+  // as bytes no browser can draw.
+  if (q.has('garbage')) attachDev.garbage = q.get('garbage') === '1';
   return { ...attachDev };
 }
 
@@ -78,6 +81,10 @@ export async function upload(req, res, json) {
     id: randomUUID(), name, size: got, type: img || String(req.headers['content-type'] || 'application/octet-stream').slice(0, 100), sha256: createHash('sha256').update(bytes).digest('hex'),
     image: !!img, bytes, state: 'staged', session_id: null, host: null, fetched_at: null, at: new Date().toISOString(),
   };
+  if (attachDev.garbage) {
+    Object.assign(a, { image: true, type: 'image/jpeg', bytes: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('not really a picture'.repeat(20))]) });
+    attachDev.garbage = false;
+  }
   store.set(a.id, a);
   log(201, { id: a.id, size: got, type: a.type });
   const { bytes: _b, state: _s, session_id: _i, host: _h, fetched_at: _f, at: _a, ...out } = a;

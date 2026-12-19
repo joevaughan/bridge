@@ -15,6 +15,7 @@ import {
   attachWait,
   contentUrl,
   fileName,
+  viewOf,
   isImageType,
   middle,
   parseUploaded,
@@ -262,9 +263,11 @@ function FileGlyph() {
 
 function ChipEl({ c, thumb, onRemove, onRetry }: { c: Chip; thumb: string | null; onRemove: () => void; onRetry: () => void }) {
   const pct = c.size ? Math.round((c.loaded / c.size) * 100) : 0;
+  // A picture the browser cannot draw is shown as a file: never a broken-image icon.
+  const [bad, setBad] = useState(false);
   return (
     <li class={'att-chip s-' + c.status} data-chip={c.status} title={c.name}>
-      {thumb ? <img class="att-thumb" src={thumb} alt="" /> : <span class="att-thumb file"><FileGlyph /></span>}
+      {thumb && !bad ? <img class="att-thumb" src={thumb} alt="" onError={() => setBad(true)} /> : <span class="att-thumb file" data-thumb-fallback={thumb ? '' : undefined}><FileGlyph /></span>}
       <span class="att-meta">
         <span class="att-name">
           <Exact text={middle(c.name)} />
@@ -298,8 +301,13 @@ function ChipEl({ c, thumb, onRemove, onRetry }: { c: Chip; thumb: string | null
 // ---- something already sent ------------------------------------------------------------------------
 
 /** The attachments of a sent message, prompt or answer; images open full size. */
+/**
+ * The attachments of something sent, one under another on the message's side, each followed by
+ * its own "received" line. An image the browser cannot draw falls back to the file chip.
+ */
 export function SentAttachments({ list, big = false, showReceived = true }: { list: SentAttachment[]; big?: boolean; showReceived?: boolean }) {
   const [view, setView] = useState<SentAttachment | null>(null);
+  const [broken, setBroken] = useState<ReadonlySet<string>>(() => new Set());
   if (!list.length) return null;
   return (
     <>
@@ -307,13 +315,13 @@ export function SentAttachments({ list, big = false, showReceived = true }: { li
         {list.map((a) => {
           const got = showReceived ? receivedWords(a.fetched_at, clock) : '';
           return (
-            <li key={a.id} class="att-sentitem" data-sent-att={a.id}>
-              {a.image ? (
-                <button type="button" class="att-sentimg" aria-label={`Open ${a.name} full size`} onClick={() => setView(a)}>
-                  <img src={contentUrl(a.id)} alt={a.name} loading="lazy" />
+            <li key={a.id} class="att-sentitem" data-sent-att={a.id} data-view={viewOf(a, broken)}>
+              {viewOf(a, broken) === 'image' ? (
+                <button type="button" class="att-sentimg" aria-label={`Open ${a.name} full size`} title={a.name} onClick={() => setView(a)}>
+                  <img src={contentUrl(a.id)} alt="" loading="lazy" onError={() => setBroken((b) => new Set(b).add(a.id))} />
                 </button>
               ) : (
-                <a class="att-sentfile" href={contentUrl(a.id)} download={a.name}>
+                <a class="att-sentfile" href={contentUrl(a.id)} download={a.name} title={a.name}>
                   <FileGlyph />
                   <span class="att-name">
                     <Exact text={middle(a.name, 40)} />
@@ -330,7 +338,7 @@ export function SentAttachments({ list, big = false, showReceived = true }: { li
           );
         })}
       </ul>
-      {view && <Viewer a={view} onClose={() => setView(null)} />}
+      {view && viewOf(view, broken) === 'image' && <Viewer a={view} onClose={() => setView(null)} />}
     </>
   );
 }
