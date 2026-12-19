@@ -29,6 +29,8 @@ export function DrawerShell(p: {
     const onEsc = (e: KeyboardEvent) => {
       const q = props.current;
       if (drawerAction(e, q.kind, q.holdsKeys) !== 'close') return;
+      // Something open over the drawer takes Esc itself (an image shown full size).
+      if (document.querySelector('[data-own-esc]')) return;
       // An open list inside the drawer (the folder suggestions) takes Esc first.
       const t = e.target as HTMLElement | null;
       if (t && t.getAttribute && t.getAttribute('aria-expanded') === 'true') return;

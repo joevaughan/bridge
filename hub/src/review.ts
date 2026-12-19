@@ -35,6 +35,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { REVIEW_AUDIO_RETAIN_MS } from './db';
+import { streamToTemp, sendRanged } from './upload';
 import type { Store, ReviewRow, ReviewFileRow, ReviewCommentRow, ReviewEditRow } from './db';
 
 export interface ReviewTimings {
@@ -416,26 +417,7 @@ function jsonOf<T>(s: string | null): T | null {
   }
 }
 
-/**
- * One `Range` header against a file of `size` bytes (single range only): `bytes=a-b`, `bytes=a-`, `bytes=-n`.
- * Anything else (several ranges, another unit, malformed, b < a) is ignored, as RFC 9110 allows: the whole file.
- */
-export function parseRange(h: string | undefined, size: number): { start: number; end: number } | 'none' | 'unsatisfiable' {
-  if (h === undefined) return 'none';
-  const m = /^bytes=([0-9]*)-([0-9]*)$/.exec(h.trim());
-  if (!m || (m[1] === '' && m[2] === '')) return 'none';
-  if (m[1].length > 15 || m[2].length > 15) return 'none';
-  if (m[1] === '') {
-    const n = Number(m[2]);
-    if (n === 0) return 'unsatisfiable';
-    return { start: Math.max(0, size - n), end: size - 1 };
-  }
-  const a = Number(m[1]);
-  if (m[2] !== '' && Number(m[2]) < a) return 'none';
-  if (a >= size) return 'unsatisfiable';
-  const b = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
-  return { start: a, end: b };
-}
+export { parseRange } from './upload';
 
 function fmtDur(d: number | null): string {
   return d === null ? '?' : `${Math.round(d * 10) / 10}s`;
@@ -482,6 +464,8 @@ export interface ReviewDeps {
   storeDir: string;
   /** 3.2: the cap on the whole audio store, bytes (REVIEW_STORE_MAX_GB; 20 GiB). */
   storeMax?: number;
+  /** 4.1b: bytes held or promised elsewhere in the same budget (attachments), counted against storeMax. */
+  extraUsage?: () => number;
 }
 
 export class Reviews {
@@ -508,6 +492,21 @@ export class Reviews {
     // An upload cut by the restart is not resumed: the review waits for the rest until its 30 minutes are up.
     for (const row of d.store.uploadingReviews()) this.armDrop(row);
     this.sweep();
+  }
+
+  /** The cap on the shared store (reviews' audio and attachments). */
+  get storeCap(): number {
+    return this.storeMax;
+  }
+
+  /** Review bytes held and promised to uploads in flight (without attachments). */
+  reviewBytes(): number {
+    return this.d.store.storeUsage() + this.d.store.reservedBytes();
+  }
+
+  /** Everything counted against the cap. */
+  usedBytes(): number {
+    return this.reviewBytes() + (this.d.extraUsage ? this.d.extraUsage() : 0);
   }
 
   private liveOf(row: ReviewRow): Live {
@@ -784,7 +783,7 @@ export class Reviews {
     const needed = b.files.map((f, i) => (f.kind === 'audio' && reuse[i] === null ? i : -1)).filter((i) => i >= 0);
     const neededBytes = needed.reduce((n, i) => n + b.files[i].bytes, 0);
     if (neededBytes > 0) {
-      const used = this.d.store.storeUsage() + this.d.store.reservedBytes();
+      const used = this.usedBytes();
       if (used + neededBytes > this.storeMax) {
         this.d.log(`review store full: ${logSafe(host)} ${b.id.slice(0, 8)} needs ${neededBytes} bytes, ${used} of ${this.storeMax} in use`);
         return storeFull();
@@ -896,101 +895,64 @@ export class Reviews {
     const id8 = row.id.slice(0, 8);
     const dir = path.join(this.d.storeDir, row.id);
     const tmp = path.join(dir, `.${pos}.${crypto.randomBytes(6).toString('hex')}.part`);
-    let ws: fs.WriteStream;
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-      ws = fs.createWriteStream(tmp, { flags: 'wx' });
-    } catch {
-      this.inflight.delete(key);
-      this.slots.set(host, (this.slots.get(host) ?? 1) - 1);
-      this.d.log(`review upload: ${logSafe(host)} ${id8} #${pos} store error`);
-      return refuse(500, { error: 'store_error' });
-    }
-    const hash = crypto.createHash('sha256');
-    let n = 0;
-    let done = false;
-    let ended = false;
-    let idle: NodeJS.Timeout | null = null;
     const release = () => {
-      done = true;
-      if (idle) clearTimeout(idle);
-      idle = null;
       this.inflight.delete(key);
       const left = (this.slots.get(host) ?? 1) - 1;
       if (left > 0) this.slots.set(host, left);
       else this.slots.delete(host);
     };
-    /** The partial file is removed before the refusal is answered. */
-    const removeTmp = (then: () => void) => {
-      const rm = () =>
-        fs.unlink(tmp, () => {
-          this.rmdirQuiet(dir);
-          then();
-        });
-      if (ws.closed) rm();
-      else ws.once('close', rm);
-    };
-    const fail = (status: number | null, body: unknown, why: string) => {
-      if (done) return;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {
       release();
-      ws.destroy();
-      if (!ended) req.pause();
-      this.d.log(`review upload: ${logSafe(host)} ${id8} #${pos} ${n} of ${f.bytes} bytes ${why}`);
-      removeTmp(() => {
+      this.d.log(`review upload: ${logSafe(host)} ${id8} #${pos} store error`);
+      return refuse(500, { error: 'store_error' });
+    }
+    // Streamed to a temporary file while hashed (upload.ts); the partial file is gone before a refusal is answered.
+    void streamToTemp(req, tmp, f.bytes, this.t.uploadIdleMs).then((r) => {
+      release();
+      const fail = (status: number | null, body: unknown, why: string, ended: boolean) => {
+        this.rmdirQuiet(dir);
+        this.d.log(`review upload: ${logSafe(host)} ${id8} #${pos} ${r.bytes} of ${f.bytes} bytes ${why}`);
         if (status === null) return;
         reply(status, body, !ended);
         if (!ended) req.resume();
-      });
-    };
-    const armIdle = () => {
-      if (idle) clearTimeout(idle);
-      idle = setTimeout(() => {
-        res.once('finish', () => req.socket?.destroy());
-        fail(408, { error: 'timeout' }, 'stalled');
-      }, this.t.uploadIdleMs);
-    };
-    armIdle();
-    req.on('data', (chunk: Buffer) => {
-      if (done) return;
-      n += chunk.length;
-      if (n > f.bytes) return fail(400, { error: 'mismatch' }, 'too long');
-      hash.update(chunk);
-      armIdle();
-      if (!ws.write(chunk)) {
-        req.pause();
-        ws.once('drain', () => {
-          if (!done) req.resume();
-        });
+      };
+      if (!r.ok) {
+        if (r.why === 'aborted') return fail(null, null, r.why, r.ended);
+        if (r.why === 'stalled') {
+          res.once('finish', () => req.socket?.destroy());
+          return fail(408, { error: 'timeout' }, r.why, r.ended);
+        }
+        if (r.why === 'store error') return fail(500, { error: 'store_error' }, r.why, r.ended);
+        return fail(400, { error: 'mismatch' }, r.why, r.ended);
       }
-    });
-    req.on('end', () => {
-      if (done) return;
-      ended = true;
-      if (idle) clearTimeout(idle);
-      idle = null;
-      ws.end();
-    });
-    req.on('close', () => {
-      if (!ended) fail(null, null, 'aborted');
-    });
-    ws.on('error', () => fail(500, { error: 'store_error' }, 'store error'));
-    ws.on('close', () => {
-      if (done || !ended) return;
-      const digest = hash.digest('hex');
-      if (n !== f.bytes) return fail(400, { error: 'mismatch' }, 'too short');
-      if (digest !== f.sha256) return fail(400, { error: 'mismatch' }, 'sha256 differs');
+      const drop = () => {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // gone
+        }
+      };
+      if (r.sha256 !== f.sha256) {
+        drop();
+        return fail(400, { error: 'mismatch' }, 'sha256 differs', true);
+      }
       const cur = this.d.store.getReview(row.id);
       const cf = this.d.store.reviewFile(row.id, pos);
-      if (!cur || cur.state !== 'uploading' || !cf || cf.content !== 'needed') return fail(404, { error: 'not_found' }, 'review gone meanwhile');
+      if (!cur || cur.state !== 'uploading' || !cf || cf.content !== 'needed') {
+        drop();
+        return fail(404, { error: 'not_found' }, 'review gone meanwhile', true);
+      }
       const name = `${row.id}/${pos}.${f.format}`;
       try {
         fs.renameSync(tmp, path.join(this.d.storeDir, name));
       } catch {
-        return fail(500, { error: 'store_error' }, 'store error');
+        drop();
+        return fail(500, { error: 'store_error' }, 'store error', true);
       }
-      release();
       this.d.store.markFileHeld(row.id, pos, name);
-      this.d.log(`review upload: ${logSafe(host)} ${id8} #${pos} ${n} bytes ok`);
+      this.d.log(`review upload: ${logSafe(host)} ${id8} #${pos} ${r.bytes} bytes ok`);
       const need = this.needOf(row.id);
       if (need.length === 0) this.becomePending(row.id);
       reply(200, { ok: true, need });
@@ -1429,24 +1391,7 @@ export class Reviews {
       'Content-Security-Policy': "default-src 'none'; sandbox",
       'Referrer-Policy': 'no-referrer',
     };
-    const range = parseRange(typeof req.headers.range === 'string' ? req.headers.range : undefined, size);
-    if (range === 'unsatisfiable') {
-      res.writeHead(416, { ...base, 'Content-Range': `bytes */${size}`, 'Content-Length': '0', 'Content-Type': 'application/octet-stream' });
-      res.end();
-      return;
-    }
-    const start = range === 'none' ? 0 : range.start;
-    const end = range === 'none' ? size - 1 : range.end;
-    const headers = { ...base, 'Content-Length': String(end - start + 1), ...(range === 'none' ? {} : { 'Content-Range': `bytes ${start}-${end}/${size}` }) };
-    res.writeHead(range === 'none' ? 200 : 206, headers);
-    if (req.method === 'HEAD' || size === 0) {
-      res.end();
-      return;
-    }
-    const rs = fs.createReadStream(p, { start, end });
-    rs.on('error', () => res.destroy());
-    res.on('close', () => rs.destroy());
-    rs.pipe(res);
+    sendRanged(req, res, p, size, base);
   }
 
   /** `PUT /api/reviews/<id>/files/<position>/media` `{"duration"?, "peaks"?}`: each stored only if the hub has none. */

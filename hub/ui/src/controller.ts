@@ -1,6 +1,7 @@
 // Phase 4.1: the controller (docs/PHASE4.md sections 4 and 6). Pure: the hub's shapes, the
 // chip's state, the words for a chat message's state and for each act on record, the limit
 // lines, the chat list with its optimistic messages, and when to keep the chat at the bottom.
+import { parseSent, type SentAttachment } from './attach';
 
 /** When the hub does not send `chat_max` (the prompt limit less the `[From Joe, on the Bridge] ` prefix). */
 export const CHAT_MAX_DEFAULT = 7900;
@@ -109,6 +110,8 @@ export interface ChatMessage {
   code: string;
   /** An optimistic message not yet acknowledged by the hub. */
   local: boolean;
+  /** 4.1b: what went with it. */
+  attachments: SentAttachment[];
 }
 
 const STATES: MsgState[] = ['sent', 'delivered', 'answered', 'failed', 'unanswered'];
@@ -120,7 +123,7 @@ export function parseMessage(o: unknown): ChatMessage | null {
   if (!id || typeof o.text !== 'string' || (o.from !== 'joe' && o.from !== 'controller')) return null;
   const from = o.from;
   const state = STATES.includes(o.state as MsgState) ? (o.state as MsgState) : from === 'controller' ? 'answered' : 'sent';
-  return { id, from, text: o.text, at: str(o.at), state, code: str(o.code), local: false };
+  return { id, from, text: o.text, at: str(o.at), state, code: str(o.code), local: false, attachments: parseSent(o.attachments) };
 }
 
 /** The answer of `POST /api/controller/chat`: `{"message":{…}}`. */
@@ -163,7 +166,7 @@ export const CHAT_EMPTY: ChatState = { list: [], more: false, loaded: false };
 
 export type ChatAction =
   | { t: 'page'; messages: ChatMessage[]; older: boolean }
-  | { t: 'local'; id: string; text: string; at: string }
+  | { t: 'local'; id: string; text: string; at: string; attachments?: SentAttachment[] }
   | { t: 'acked'; id: string; message: ChatMessage }
   | { t: 'refused'; id: string; code: string };
 
@@ -176,7 +179,7 @@ export type ChatAction =
 export function chatStep(s: ChatState, a: ChatAction): ChatState {
   switch (a.t) {
     case 'local':
-      return { ...s, list: orderChat([...s.list, { id: a.id, from: 'joe', text: a.text, at: a.at, state: 'sending', code: '', local: true }]) };
+      return { ...s, list: orderChat([...s.list, { id: a.id, from: 'joe', text: a.text, at: a.at, state: 'sending', code: '', local: true, attachments: a.attachments ?? [] }]) };
     case 'refused':
       return { ...s, list: s.list.map((m) => (m.id === a.id ? { ...m, state: 'failed', code: a.code } : m)) };
     case 'acked': {

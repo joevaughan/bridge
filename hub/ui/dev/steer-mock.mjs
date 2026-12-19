@@ -1,6 +1,7 @@
 // Phase 2.3 for the mock hub: host caps, launches (one that needs trust, one that fails, one
 // that just runs), steering with a switch for every refusal code, folders and a small fake
 // tree for `dirs`. Not part of the bundle. Used by mock-hub.mjs.
+import { attachLine, bind, checkIds } from './attach-mock.mjs';
 
 export const CAPS = {
   pyra: { can: { launch: true, steer: true }, launch: { modes: ['default', 'acceptEdits', 'plan', 'auto'], default_mode: 'acceptEdits', roots: ['/home/joe'] }, steer: { modes: ['default', 'acceptEdits', 'plan', 'auto'] } },
@@ -146,10 +147,12 @@ export function launch(body, emit, addSession) {
   const label = b.project ? (b.role ? `${b.project}/${b.role}` : b.project) : '';
   if (label && !LABEL_RE.test(label)) return [400, { error: 'bad_label' }];
   if (b.prompt !== null && b.prompt !== undefined && (typeof b.prompt !== 'string' || /^[!/]/.test(b.prompt.trim()) || b.prompt.trim().length < 2)) return [400, { error: 'bad_text' }];
+  if (!checkIds(b.attachments)) return [400, { error: 'bad_attachments' }];
   const id = `9a1c${String(++seq).padStart(4, '0')}-6b2d-4f00-8e11-${Date.now().toString(16).padStart(12, '0').slice(-12)}`;
   const sid = `5e55${String(seq).padStart(4, '0')}-0000-4000-8000-${Date.now().toString(16).padStart(12, '0').slice(-12)}`;
   const l = { id, host: b.host, cwd: b.cwd, mode: b.mode, label, state: 'starting', session_id: sid, code: '', at: new Date().toISOString(), prompt: b.prompt ?? null, project: b.project ?? null, role: b.role ?? '' };
   launches.unshift(l);
+  if (b.attachments) l.attachments = bind(b.attachments, b.host, sid);
   const ev = () => emit({ id: l.id, host: l.host, state: l.state, cwd: l.cwd, ...(l.code ? { code: l.code } : {}) });
   setTimeout(() => {
     if (b.cwd.includes('broken')) Object.assign(l, { state: 'failed', code: 'claude_not_found' });
@@ -223,7 +226,13 @@ export async function steerOp(s, op, body, action, send) {
   const now = new Date().toISOString();
   if (op === 'prompt') {
     const t = body && typeof body.text === 'string' ? body.text.trim() : '';
-    if (t.length < 2 || t.length > 8000 || /^[!/]/.test(t)) return entry(409), [409, { error: t && /^[!/]/.test(t) ? 'refused_prefix' : 'bad_text' }];
+    // 4.1b: with attachments the text may be empty; the hub's line counts against 8,000.
+    const ids = body && body.attachments;
+    if (!checkIds(ids)) return entry(400), [400, { error: 'bad_attachments' }];
+    const line = attachLine(ids);
+    const empty = !t && ids && ids.length;
+    if ((!empty && t.length < 2) || t.length + (line ? line.length + 1 : 0) > 8000 || /^[!/]/.test(t)) return entry(409), [409, { error: t && /^[!/]/.test(t) ? 'refused_prefix' : 'bad_text' }];
+    bind(ids, s.host, s.id);
     const queued = s.status === 'working';
     if (!queued) Object.assign(s, { status: 'working', status_since: now, last_prompt: t.slice(0, 200), last_event_at: now });
     entry(200);

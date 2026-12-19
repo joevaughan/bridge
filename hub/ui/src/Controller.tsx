@@ -37,6 +37,8 @@ import {
   type Known,
 } from './controller';
 import type { ControllerState } from './useController';
+import { AttachButton, AttachChips, SentAttachments, zoneProps } from './Attach';
+import { textBudget } from './attach';
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
@@ -327,7 +329,8 @@ function Message({ m, state }: { m: ChatMessage; state: string }) {
   const joe = m.from === 'joe';
   return (
     <div class={'ctl-msg ' + (joe ? 'from-joe' : 'from-ctl') + ' st-' + m.state} data-msg={m.id} data-from={m.from}>
-      <div class="ctl-bubble">{joe ? <p class="ctl-plain"><Exact text={m.text} /></p> : <Md text={m.text} />}</div>
+      {(m.text || !m.attachments.length) && <div class="ctl-bubble">{joe ? <p class="ctl-plain"><Exact text={m.text} /></p> : <Md text={m.text} />}</div>}
+      {m.attachments.length > 0 && <SentAttachments list={m.attachments} big />}
       <p class="ctl-meta">
         {!joe && <span class="ctl-who">Controller · </span>}
         {m.at && <time dateTime={m.at}>{clock(m.at)}</time>}
@@ -374,8 +377,12 @@ function Composer({ c, busy, onSent }: { c: ControllerState; busy: boolean; onSe
   const ref = useRef<HTMLTextAreaElement>(null);
   const [err, setErr] = useState('');
   const text = c.draft;
-  const max = chatMax(c.info);
-  const problem = composerProblem(text, max);
+  const att = c.att;
+  const n = att.chips.length;
+  // With attachments the hub adds its line to the text: the limit shown allows for it.
+  const max = textBudget(chatMax(c.info), n);
+  const raw = composerProblem(text, max);
+  const problem = raw === 'empty' && n ? '' : raw;
   const count = countWords(text.length, max);
   const fit = () => {
     const t = ref.current;
@@ -387,7 +394,7 @@ function Composer({ c, busy, onSent }: { c: ControllerState; busy: boolean; onSe
   // At once, so typing straight after opening lands here (the drawer leaves focus that is inside it).
   useLayoutEffect(() => ref.current?.focus({ preventScroll: true }), []);
   const go = async () => {
-    if (problem || busy) return;
+    if (problem || busy || !att.ready) return;
     const t = text;
     c.setDraft('');
     setErr('');
@@ -397,7 +404,7 @@ function Composer({ c, busy, onSent }: { c: ControllerState; busy: boolean; onSe
     if (code && code !== 'busy') c.setDraft(t);
   };
   return (
-    <div class="ctl-compose">
+    <div {...zoneProps(att, 'ctl-compose')}>
       <label class="sr" for="ctl-text">
         Message to the controller
       </label>
@@ -418,16 +425,18 @@ function Composer({ c, busy, onSent }: { c: ControllerState; busy: boolean; onSe
           }
         }}
       />
+      <AttachChips a={att} />
       <div class="ctl-row">
+        <AttachButton a={att} label="Attach files for the controller" />
         <span id="ctl-hint" class="ctl-hint">
-          {busy ? 'One message at a time: wait for the reply, or Stop it.' : 'Enter sends · Shift+Enter for a new line'}
+          {busy ? 'One message at a time: wait for the reply, or Stop it.' : att.wait || 'Enter sends · Shift+Enter for a new line'}
         </span>
         {count && (
           <span class={'ctl-count' + (text.length > max ? ' bad' : '')} data-ctl-count="">
             {count}
           </span>
         )}
-        <button type="button" class="dbtn ctl-send" data-ctl-send="" disabled={!!problem || busy} onClick={() => void go()}>
+        <button type="button" class="dbtn ctl-send" data-ctl-send="" disabled={!!problem || busy || !att.ready} onClick={() => void go()}>
           Send
         </button>
       </div>

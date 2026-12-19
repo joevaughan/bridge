@@ -6,11 +6,15 @@ import { unauthorized } from './auth';
 import { Exact } from './RequestCard';
 import { ANSWER_TEXT_MAX, answerBody, askOutcome, contextLong, isSendKey, undeliveredLine, type AnswerBody, type Ask, type Undelivered } from './reports';
 import { copyText } from './controls';
+import { AttachButton, AttachChips, SentAttachments, useAttachments, zoneProps } from './Attach';
+import { textBudget, type SentAttachment } from './attach';
 
 /** Questions an answer was sent for (or is being sent for), across re-renders and remounts. */
 const sentAsks = new Set<string>();
 /** Questions whose answer is on its way right now. */
 export const asksInFlight = new Set<string>();
+/** 4.1b: what went with each answer sent from this page, to show beside it. */
+const sentWith = new Map<string, SentAttachment[]>();
 
 type Phase = 'idle' | 'sending' | 'sent' | 'final';
 
@@ -24,9 +28,15 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
   const [unfolded, setUnfolded] = useState(!withRequest);
   const box = useRef<HTMLTextAreaElement>(null);
   const long = contextLong(ask.context);
+  const att = useAttachments();
+  const n = att.chips.length;
+  const max = textBudget(ANSWER_TEXT_MAX, n);
+  const body = (option: number | null) => answerBody(option, text, n, max);
 
   const send = (b: AnswerBody | null) => {
-    if (!b || sentAsks.has(ask.id)) return; // never twice
+    if (!b || sentAsks.has(ask.id) || !att.ready) return; // never twice; never while uploading
+    const ids = att.ids;
+    const going: SentAttachment[] = att.chips.map((c) => ({ id: c.id, name: c.name, size: c.size, type: c.type, image: false, fetched_at: null }));
     sentAsks.add(ask.id);
     asksInFlight.add(ask.id);
     setError('');
@@ -35,7 +45,7 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
       method: 'POST',
       cache: 'no-store',
       headers: { 'Content-Type': 'application/json', 'X-Bridge-Action': 'answer' },
-      body: JSON.stringify(b),
+      body: JSON.stringify(ids.length ? { ...b, attachments: ids } : b),
     })
       .then(
         async (r) => {
@@ -51,7 +61,11 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
       )
       .then((o) => {
         asksInFlight.delete(ask.id);
-        if (o.kind === 'sent') setPhase('sent');
+        if (o.kind === 'sent') {
+          if (going.length) sentWith.set(ask.id, going);
+          att.clear();
+          setPhase('sent');
+        }
         else if (o.kind === 'final') {
           setNote(o.text);
           setPhase('final');
@@ -96,17 +110,18 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
           )}
         </div>
       )}
+      {status && sentWith.get(ask.id) && <SentAttachments list={sentWith.get(ask.id)!} showReceived={false} />}
       {status ? (
         <p class={'dz-status ask-status' + (phase === 'sent' || phase === 'sending' ? ' sent' : ' final')} role="status" aria-live="polite">
           {(phase === 'sent' || phase === 'sending') && !gone && <i class="dz-pulse calm" aria-hidden="true" />}
           {status}
         </p>
       ) : !unfolded ? null : (
-        <div class="ask-form">
+        <div {...zoneProps(att, 'ask-form')}>
           {ask.options.length > 0 && (
             <div class="ask-opts" role="group" aria-label="Options">
               {ask.options.map((o, i) => (
-                <button key={i} type="button" class="ask-opt" data-ask-option={i} onClick={() => send(answerBody(i, text))}>
+                <button key={i} type="button" class="ask-opt" data-ask-option={i} disabled={!att.ready} onClick={() => send(body(i))}>
                   <span class="ask-label">
                     <Exact text={o.label} />
                   </span>
@@ -119,35 +134,37 @@ export function AskPanel({ ask, host, gone, withRequest }: { ask: Ask; host: str
               ))}
             </div>
           )}
-          <label class="dz-label" for={'ask-' + ask.id}>
+          <label class="dz-label" for={'ask-text-' + ask.id}>
             {ask.options.length ? 'Or answer in your own words (sent with an option if you choose one)' : 'Your answer'}
           </label>
           <textarea
             ref={box}
-            id={'ask-' + ask.id}
+            id={'ask-text-' + ask.id}
             class="ask-text"
             rows={2}
-            maxLength={ANSWER_TEXT_MAX}
+            maxLength={max}
             value={text}
             spellcheck={true}
             onInput={(e) => setText((e.currentTarget as HTMLTextAreaElement).value)}
             onKeyDown={(e) => {
               if (isSendKey(e)) {
                 e.preventDefault();
-                send(answerBody(null, text));
+                send(body(null));
               }
             }}
           />
+          <AttachChips a={att} />
           {error && (
             <p class="dz-error" role="alert">
               {error}
             </p>
           )}
           <div class="dz-row">
-            <button type="button" class="dbtn ask-send" data-ask-send="" disabled={!text.trim()} onClick={() => send(answerBody(null, text))}>
+            <button type="button" class="dbtn ask-send" data-ask-send="" disabled={(!text.trim() && !n) || !att.ready} onClick={() => send(body(null))}>
               Send answer
             </button>
-            <span class="dz-keys">Ctrl+Enter sends · Enter is a new line</span>
+            <AttachButton a={att} label="Attach files to the answer" />
+            <span class="dz-keys">{att.wait || 'Ctrl+Enter sends · Enter is a new line'}</span>
           </div>
         </div>
       )}
@@ -201,6 +218,7 @@ export function UndeliveredLine({ u, onDismiss }: { u: Undelivered; onDismiss: (
           )}
         </div>
       )}
+      {open && u.attachments.length > 0 && <SentAttachments list={u.attachments} showReceived={false} />}
     </div>
   );
 }
