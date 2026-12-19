@@ -793,3 +793,55 @@ running get the tool when restarted). Tests for each; one end-to-end run
 with the real hub, the real `bridge_mcp.py` and a browser; then a short
 live check by Joe: paste a screenshot to the controller, drag a PDF to a
 session on pyra, attach to an answer, attach to a new session.
+
+## 19. As built (hub, 4.1b)
+
+- **Shared code.** The audio review upload and serving were moved into
+  `hub/src/upload.ts` (`streamToTemp`: to a temporary file while hashed, the
+  partial file removed before a refusal is answered; `sendRanged`: one range
+  from disk). Attachments use the same two. An accepted upload is let off
+  the 30 s request deadline and has its own: 60 s with nothing arriving
+  (`408 {"error":"timeout"}`).
+- **Upload** `POST /api/attachments` → `201 {"attachment":{"id","name",
+  "size","type","sha256","image"}}`. `type` is the sniffed image type for an
+  image, else the declared type (`application/octet-stream` when none).
+  Refusals: `411 length_required`; `413 too_large` (before reading); `400
+  bad_length` (not a number; a body that ends short is refused by the HTTP
+  parser itself with an empty `400`); `400 bad_name` (missing, bad
+  percent-encoding, empty, over 255 characters, a NUL); `400 bad_type` (over
+  100 characters or a control character); `507 store_full` (the review store
+  and attachments together against `REVIEW_STORE_MAX_GB`). The folder
+  `<DATA_DIR>/attachments` is made by the first upload; at start any file in
+  it no row holds (partial uploads included) is removed.
+- **Reading** `GET /api/attachments/<id>/content`: any signed-in person.
+  A non-image is served as `application/octet-stream` whatever was declared.
+  `Content-Disposition` has a fixed `filename="attachment"` and the name made
+  safe in `filename*`. `Range` honoured; `Cache-Control: private,
+  max-age=3600`.
+- **Delete** `DELETE /api/attachments/<id>` → `{"ok":true}`; `404` unknown
+  or another person's; `409 not_staged`.
+- **States.** `staged`, `sending` (held by a send under way, so no other send
+  can take it), `bound`. A restart turns `sending` back into `staged`.
+  Pruned with the 30 s tick and the hourly pass.
+- **Sending.** `400 bad_attachments`: not a list, more than 5, not ids,
+  repeated, unknown, another person's, not staged. `attachments` on
+  interrupt, end or mode: `400 bad_request`. An answer to a question with no
+  session: `400 bad_attachments` (nowhere to fetch them from). The line is
+  joined with `\n`; text of only white space counts as empty. Limits with the
+  line: prompt and launch 8,000 (`400 bad_text`), answer 4,000 (`400
+  bad_answer`), chat: his own text at most `chat_max` and the prefix, his
+  text and the line at most 8,000 (`400 bad_text`). `attach_line_max` (407)
+  includes the line break before the line.
+- **Chat.** The attachments are bound when the host has typed the message;
+  if it is refused they go back to staged but stay listed on the failed
+  message until another send takes them.
+- **Where persons see them** (the key only when there are any):
+  `attachments` on Joe's chat messages, on `/api/asks` `answered` and
+  `undelivered` items, on `/api/launches` items and the launch's `201`, on
+  the timeline item `working` that the prompt caused (the next one within 2
+  minutes; persons only, also in the SSE `timeline` event); sessions (persons
+  only) carry `attachments_recent` when they have any from the last 24 hours.
+- **Fetching.** `GET /hooks/attachments` needs `session_id` (`400`
+  otherwise). Content is always `application/octet-stream`, `attachment`.
+  `POST …/fetched` → `{"ok":true,"fetched_at"}`; the SSE `attachment`
+  `{"id"}` is sent the first time only.
