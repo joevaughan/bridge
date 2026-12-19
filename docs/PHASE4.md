@@ -803,8 +803,11 @@ session on pyra, attach to an answer, attach to a new session.
   the 30 s request deadline and has its own: 60 s with nothing arriving
   (`408 {"error":"timeout"}`).
 - **Upload** `POST /api/attachments` → `201 {"attachment":{"id","name",
-  "size","type","sha256","image"}}`. `type` is the sniffed image type for an
-  image, else the declared type (`application/octet-stream` when none).
+  "size","type","sha256","image"}}`. `type`, the same in every answer and
+  listing: an image's sniffed type; else the declared type as recorded
+  (`application/octet-stream` when none), except that a declared type
+  starting with `image/` on a file that is not one (SVG included) is recorded
+  as `application/octet-stream`.
   Refusals: `411 length_required`; `413 too_large` (before reading); `400
   bad_length` (not a number; a body that ends short is refused by the HTTP
   parser itself with an empty `400`); `400 bad_name` (missing, bad

@@ -245,9 +245,20 @@ test('upload: streamed to disk, 201 with the attachment; the type sniffed, not t
     // Not an image: declared type kept, served as a download whatever was declared.
     const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>x</script></svg>');
     const s = (await upload(c, svg, { name: 'pic.svg', type: 'image/svg+xml' })).body.attachment;
-    assert.deepEqual([s.type, s.image], ['image/svg+xml', false]);
+    assert.deepEqual([s.type, s.image], ['application/octet-stream', false], 'SVG declared as an image is not one here');
     const g = await bin(c, `/api/attachments/${s.id}/content`, { Cookie: c.cookie, Range: 'bytes=0-3' });
     assert.deepEqual([g.status, g.headers['content-type'], g.body.toString(), String(g.headers['content-disposition']).split(';')[0]], [206, 'application/octet-stream', '<svg', 'attachment']);
+    // A declared image type on a file that is not an image: octet-stream, in every listing alike.
+    const fake = (await upload(c, Buffer.from('just text'), { name: 'fake.png', type: 'image/png' })).body.attachment;
+    assert.deepEqual([fake.type, fake.image], ['application/octet-stream', false]);
+    await event(c, SID, 'SessionStart', { cwd: '/home/joe/src/lattice' }, 'pyra', '%7');
+    const ag = await c.agent({ caps: CAPS, launch: LAUNCH_HELLO });
+    ag.setPane('%7', { state: 'idle', mode: 'default', input: '' });
+    assert.equal((await act(c, 'POST', `/api/sessions/${SID}/prompt`, 'steer', { text: 'see', attachments: [fake.id] })).status, 200);
+    assert.equal((await hookList(c, SID)).body.attachments[0].type, 'application/octet-stream');
+    assert.equal((await get(c, '/api/sessions')).body.sessions.find((x: any) => x.id === SID).attachments_recent[0].type, 'application/octet-stream');
+    const txt = (await upload(c, Buffer.from('notes'), { name: 'n.txt', type: 'text/plain' })).body.attachment;
+    assert.equal(txt.type, 'text/plain', 'any other declared type is kept');
     const d = (await upload(c, PDF, { name: 'doc.pdf' })).body.attachment;
     assert.equal(d.type, 'application/octet-stream', 'no Content-Type: octet-stream');
     // Who may read: a person; not a host token; not signed out.

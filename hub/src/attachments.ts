@@ -282,12 +282,15 @@ export class Attachments {
         return fail(500, 'store_error', 'store error', true);
       }
       const image = sniffImage(head);
+      // One rule for `type` everywhere: an image's sniffed type, else the declared type, except that a declared
+      // image type on a file that is not one is recorded as octet-stream (nothing downstream is told otherwise).
+      const recorded = image === null && /^image\//i.test(declared) ? 'application/octet-stream' : declared;
       const row: AttachmentRow = {
         id,
         by: username,
         name,
         size,
-        declared_type: declared,
+        declared_type: recorded,
         image_type: image,
         sha256: r.sha256,
         state: 'staged',
