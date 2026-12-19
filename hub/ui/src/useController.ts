@@ -4,6 +4,8 @@
 import { useEffect, useReducer, useRef, useState } from 'preact/hooks';
 import { unauthorized } from './auth';
 import { bridgePost } from './useLaunches';
+import { useAttachments, type Attachments } from './Attach';
+import { setAttachLineMax } from './attach';
 import {
   CHAT_EMPTY,
   CONTROLLER_OFF,
@@ -50,6 +52,8 @@ export interface ControllerState {
   olderActivity: () => Promise<void>;
   /** The page's own pause change, until the hub confirms it. */
   pausing: boolean;
+  /** 4.1b: the chat's attachments; kept with the draft when the panel closes. */
+  att: Attachments;
 }
 
 async function getJson(path: string): Promise<{ status: number; json: unknown }> {
@@ -70,7 +74,8 @@ async function getJson(path: string): Promise<{ status: number; json: unknown }>
 
 let localSeq = 0;
 
-export function useController(person: boolean, controllerSeq: number, chatSeq: number): ControllerState {
+export function useController(person: boolean, controllerSeq: number, chatSeq: number, attachmentSeq = 0): ControllerState {
+  const att = useAttachments();
   const [info, setInfo] = useState<ControllerInfo>(CONTROLLER_OFF);
   const [chat, dispatch] = useReducer(chatStep, CHAT_EMPTY);
   const [activity, setActivity] = useState<ActivityState>({ items: [], more: false, loaded: false, error: '' });
@@ -89,7 +94,10 @@ export function useController(person: boolean, controllerSeq: number, chatSeq: n
   const loadInfo = async () => {
     const r = await getJson('/api/controller');
     // 404 / 403: an older hub, or sign-in off: nothing of the controller is shown.
-    if (r.status === 200) setInfo(parseController(r.json));
+    if (r.status === 200) {
+      setInfo(parseController(r.json));
+      if (r.json && typeof r.json === 'object') setAttachLineMax((r.json as Record<string, unknown>).attach_line_max);
+    }
     else if (r.status === 404 || r.status === 403) setInfo(CONTROLLER_OFF);
   };
   const loadChat = async () => {
@@ -114,7 +122,7 @@ export function useController(person: boolean, controllerSeq: number, chatSeq: n
   useEffect(() => {
     if (!person || info.state !== 'on') return;
     void loadChat();
-  }, [person, info.state, chatSeq]);
+  }, [person, info.state, chatSeq, attachmentSeq]);
   useEffect(() => {
     if (person && info.state === 'on' && actOn.current) void loadActivity();
   }, [controllerSeq]);
@@ -164,10 +172,14 @@ export function useController(person: boolean, controllerSeq: number, chatSeq: n
 
   const send = async (text: string) => {
     const id = 'local:' + ++localSeq;
-    dispatch({ t: 'local', id, text, at: new Date().toISOString() });
-    const r = await bridgePost('/api/controller/chat', 'chat', { text });
+    const ids = att.ids;
+    const going = att.chips.map((c) => ({ id: c.id, name: c.name, size: c.size, type: c.type, image: false, fetched_at: null }));
+    dispatch({ t: 'local', id, text, at: new Date().toISOString(), attachments: going });
+    const r = await bridgePost('/api/controller/chat', 'chat', ids.length ? { text, attachments: ids } : { text });
     const m = r.status >= 200 && r.status < 300 ? parsePosted(r.json) : null;
     if (m) {
+      // Bound to the controller's session: the chips go. On a refusal they stay (the hub restages them).
+      att.clear();
       dispatch({ t: 'acked', id, message: m });
       return '';
     }
@@ -205,5 +217,5 @@ export function useController(person: boolean, controllerSeq: number, chatSeq: n
     if (l.length) await loadActivity(l[l.length - 1].id);
   };
 
-  return { info, chat, activity, draft, setDraft, unread, pulse, open, setOpen, setPaused, send, stop, older, activityOn, olderActivity, pausing };
+  return { info, chat, activity, draft, setDraft, unread, pulse, open, setOpen, setPaused, send, stop, older, activityOn, olderActivity, pausing, att };
 }

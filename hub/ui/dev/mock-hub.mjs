@@ -70,6 +70,12 @@
 //   POST /__dev/controller?deliver=ok|fail|offline|unanswered&delay=<ms>   how the next message goes
 //   POST /__dev/controller?reset=1                defaults, chat and activity rebuilt
 //   GET  /__dev/controller                         {log, chat, paused}
+// Phase 4.1b (signed in): POST /api/attachments (streamed), DELETE and GET …/content; the four sends
+// take "attachments":[ids]; each bound one is "fetched" after a delay (SSE `attachment` {id}).
+//   POST /__dev/attach?slow=<ms per chunk>          read uploads slowly (progress shows)
+//   POST /__dev/attach?upload=ok|fail|store_full|net how uploads answer
+//   POST /__dev/attach?fetch=ok|never&fetchms=<ms>   whether and when sessions fetch them
+//   GET  /__dev/attach                               {log, store}
 //   POST /__dev/review?audio=404|bad|ok         audio answered 404 (as pruned), or bytes no browser plays
 //
 // Phase 2.3 (signed in): hosts carry `can` / `launch` (pyra launches and steers, feng steers,
@@ -93,6 +99,7 @@ import { WebSocketServer } from 'ws';
 import { hostsFor, itemFor, registryFor, sessionsFor, timelineFor } from './fixtures.mjs';
 import { decideScenario } from './decide-fixtures.mjs';
 import { session as makeSession } from './fixtures.mjs';
+import { attachDevSet, attachDump, attachRoute, bind as bindAttach, checkIds, recentFor, setAttachEmit, upload as uploadAttachment } from './attach-mock.mjs';
 import { bindCtlSession, ctlAnswers, ctlApi, ctlDevSet, ctlDump, ctlMarks, CTL_SID, CTL_TIMELINE } from './controller-mock.mjs';
 import { audioDev, audioReviewsFor, resetAudioDev, serveAudio } from './review-audio.mjs';
 import { pendingCount, resetReviewDev, reviewApi, reviewDev, reviewLog, reviewsFor, sessionReview } from './review-mock.mjs';
@@ -105,7 +112,7 @@ const DEFAULT_SCENARIO = process.env.SCENARIO || 'rich';
 const DIST = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const PUBLIC = resolve(fileURLToPath(new URL('../../public/', import.meta.url)));
 const AUTH_MODES = new Set(['off', 'signedin', 'signedout', 'nohold']);
-export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const SCENARIOS = new Set(['rich', 'allclear', 'noregistry', 'empty', 'many', 'regerror', 'decide', 'review', 'audio']);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.json': 'application/json' };
 
@@ -197,7 +204,7 @@ function withCaps(h, mode) {
 const sessionsOut = (w, mode) =>
   mode !== 'signedin'
     ? w.sessions.map(({ answered_by_controller, ...s }) => s)
-    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), ...sessionReview(w.reviews, s.id), ...ctlMarks(s), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
+    : w.sessions.map((s) => ({ ...s, ...termFields(s, dev.agentUp), request: publicRequest(w.requests.get(s.id)), ask: publicAsk(w.asks.get(s.id)), report: sessionReport(w, s.id), needs_you: needsYou(w, s), ...sessionReview(w.reviews, s.id), ...ctlMarks(s), ...(recentFor(s.id).length ? { attachments_recent: recentFor(s.id) } : {}), steer: !!s.steerable && s.status !== 'ended', ...(s.tmux ? { terminal: { host: s.host, tmux: s.tmux }, transcript: true } : {}) }));
 /** The hub's text-free flag: a pending question, or an unread blocked report no new prompt has cleared. */
 function needsYou(w, s) {
   const r = latestReport(w, s.id);
@@ -461,6 +468,8 @@ const server = createServer(async (req, res) => {
     return json(res, 200, out);
   }
   if (p === '/__dev/controller' && req.method === 'GET') return json(res, 200, ctlDump());
+  if (p === '/__dev/attach' && req.method === 'POST') return json(res, 200, attachDevSet(url.searchParams));
+  if (p === '/__dev/attach' && req.method === 'GET') return json(res, 200, attachDump());
   if (p === '/__dev/reviews' && req.method === 'GET') {
     const w = world(url.searchParams.get('scenario') || scenarioOf(req));
     return json(res, 200, { log: reviewLog, reviews: w.reviews.map((r) => ({ ...r, files: r.files.map(({ _bytes, ...f }) => f) })) });
@@ -634,6 +643,12 @@ const server = createServer(async (req, res) => {
       const [st, out] = hd[2] === 'dirs' ? dirs(host, url.searchParams.get('path') || '/') : folders(host);
       return json(res, st, out);
     }
+    // ---- 4.1b attachments ----
+    if (p === '/api/attachments' || p.startsWith('/api/attachments/')) {
+      if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
+      if (p === '/api/attachments' && req.method === 'POST') return uploadAttachment(req, res, json);
+      if (attachRoute(req, res, p, json)) return;
+    }
     // ---- 4.1 the controller ----
     if (p === '/api/controller' || p.startsWith('/api/controller/') || p === `/api/sessions/${CTL_SID}/interrupt`) {
       if (mode !== 'signedin') return json(res, 403, { error: 'sign_in_required' });
@@ -729,6 +744,14 @@ const server = createServer(async (req, res) => {
 });
 
 /** 4.1: `controller` (with a fresh state, the session's status may have moved) or `chat` to every signed-in stream. */
+/** 4.1b: a session fetched an attachment: `attachment` {id} to every signed-in stream, then state. */
+setAttachEmit((id) => {
+  for (const w of worlds.values()) {
+    for (const c of w.clients) if (c.bridgeMode === 'signedin') c.write(`event: attachment\ndata: ${JSON.stringify({ id })}\n\n`);
+    sendState(w);
+  }
+});
+
 function ctlEmit(event) {
   for (const w of worlds.values()) {
     if (event === 'state') {
@@ -790,11 +813,14 @@ async function answer(req, res, w, mode, id) {
   if (askDev.answer === '500') return entry(500), json(res, 500, { error: 'internal' });
   if (askDev.answer === '410' || !a) return entry(410), json(res, 410, { error: 'gone', reason: 'session_ended' });
   if (askDev.answer === '409' || a.answered) return entry(409), json(res, 409, { error: 'already_answered' });
+  if (body && typeof body === 'object' && !checkIds(body.attachments)) return entry(400), json(res, 400, { error: 'bad_attachments' });
+  const withFiles = !!(body && Array.isArray(body.attachments) && body.attachments.length);
   const ok =
-    body && typeof body === 'object' && (Number.isInteger(body.option) || (typeof body.text === 'string' && body.text.trim())) &&
+    body && typeof body === 'object' && (Number.isInteger(body.option) || (typeof body.text === 'string' && body.text.trim()) || withFiles) &&
     (body.option === null || (body.option >= 0 && body.option < a.options.length)) && (body.text === null || String(body.text).length <= 4000);
   if (!ok) return entry(400), json(res, 400, { error: 'bad_answer' });
   a.answered = true; // a session's question stays on it (as "Sent to …") until /__dev/asks?vanish=<sid>
+  if (withFiles) bindAttach(body.attachments, a.host, a.session_id);
   entry(200);
   sendState(w);
   return json(res, 200, { ok: true, state: 'delivered' });

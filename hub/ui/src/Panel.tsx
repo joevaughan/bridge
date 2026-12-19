@@ -10,7 +10,7 @@ import { Decide, inFlight, RequestView } from './RequestCard';
 import { AskPanel, asksInFlight, UndeliveredLine } from './Ask';
 import type { Undelivered } from './reports';
 import type { HostCaps } from './types';
-import { CardMenu, PromptBox, SteerControls } from './Steer';
+import { CardMenu, PromptBox, SentAttachLine, SteerControls } from './Steer';
 import { ReviewBlock, type OpenReview } from './Reviews';
 import { ReportLine } from './Reports';
 import { waitsOnYou } from './reports';
@@ -340,6 +340,11 @@ export function WorkRow({ s, ...c }: { s: Session } & Common) {
       {s.answered_by_controller && (
         <div class="row-undl">
           <CtlAnswered a={s.answered_by_controller} now={c.now} />
+        </div>
+      )}
+      {!steering && (
+        <div class="row-undl row-att">
+          <SentAttachLine s={s} />
         </div>
       )}
       {c.undelivered.get(s.id)?.length ? (

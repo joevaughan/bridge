@@ -1,5 +1,6 @@
 // Phase 2.2: reports and questions from agents (docs/PHASE2.md sections 8 to 10). Pure.
 // Everything an agent wrote is untrusted text: shape is checked here, display escapes it.
+import { parseSent, type SentAttachment } from './attach';
 export type ReportKind = 'done' | 'review' | 'blocked' | 'progress';
 export const KINDS: ReportKind[] = ['blocked', 'review', 'done', 'progress'];
 
@@ -141,6 +142,8 @@ export interface Undelivered {
   answered_by: string;
   answered_at: string;
   reason: string;
+  /** 4.1b: what was attached to the answer. */
+  attachments: SentAttachment[];
 }
 
 export function parseUndelivered(json: unknown): Undelivered[] {
@@ -155,7 +158,7 @@ export function parseUndelivered(json: unknown): Undelivered[] {
     out.push({
       id, host: str(v.host), session_id: typeof v.session_id === 'string' && v.session_id ? v.session_id : null, label: str(v.label),
       question: str(v.question), answer: { text: str(a.text), option: Number.isInteger(a.option) ? (a.option as number) : null },
-      answered_by: str(v.answered_by), answered_at: str(v.answered_at), reason: str(v.reason),
+      answered_by: str(v.answered_by), answered_at: str(v.answered_at), reason: str(v.reason), attachments: parseSent(v.attachments),
     });
   }
   return out;
@@ -305,9 +308,10 @@ export interface AnswerBody {
 }
 
 /** Body of `POST /api/asks/<id>/answer`; null when there is nothing to send. */
-export function answerBody(option: number | null, text: string): AnswerBody | null {
-  const t = text.trim() ? text.slice(0, ANSWER_TEXT_MAX) : '';
-  if (option === null && !t) return null;
+/** `attached`: files go with it (4.1b), so an answer of no words at all may still go; `max` the text's budget. */
+export function answerBody(option: number | null, text: string, attached = 0, max = ANSWER_TEXT_MAX): AnswerBody | null {
+  const t = text.trim() ? text.slice(0, max) : '';
+  if (option === null && !t && !attached) return null;
   return { option, text: t ? t : null };
 }
 

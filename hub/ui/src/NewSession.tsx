@@ -7,6 +7,8 @@ import { CloseButton, DrawerShell } from './Drawer';
 import { projectColour } from './colour';
 import { Exact } from './RequestCard';
 import type { LaunchesState } from './useLaunches';
+import { AttachButton, AttachChips, useAttachments, zoneProps } from './Attach';
+import { textBudget } from './attach';
 import {
   completions,
   folderProblem,
@@ -27,6 +29,7 @@ import {
   splitPath,
   type Folder,
   type Launch,
+  PROMPT_MAX,
 } from './steer';
 
 export interface Form {
@@ -98,6 +101,9 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
   const [refused, setRefused] = useState('');
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
+  // 4.1b: files that go with the first prompt.
+  const att = useAttachments();
+  const promptMax = textBudget(PROMPT_MAX, att.chips.length);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [foldersErr, setFoldersErr] = useState('');
 
@@ -142,16 +148,17 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
     const cwd = tidyPath(f.cwd);
     // What is sent is what is shown: the field takes the tidied path before sending.
     if (cwd !== f.cwd) set({ cwd });
-    const probs = launchProblems({ ...f, cwd, modes, win: plat.win });
+    const probs = launchProblems({ ...f, cwd, modes, win: plat.win, attached: att.chips.length, max: promptMax });
     setShown(probs);
     setRefused('');
-    if (Object.keys(probs).length) return;
+    if (Object.keys(probs).length || !att.ready) return;
     sending.current = true;
     setBusy(true);
-    const r = await launches.start(launchBody({ ...f, cwd }));
+    const r = await launches.start(launchBody({ ...f, cwd }, att.ids, promptMax));
     sending.current = false;
     setBusy(false);
     if ('launch' in r) {
+      att.clear();
       kept = { ...f, prompt: '' };
       onStarted(r.launch.id);
     } else setRefused(launchRefusal(r.code, f.host));
@@ -267,12 +274,20 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
         {shown.mode && <p class="ns-err">{shown.mode}</p>}
       </fieldset>
 
-      <div class="ns-field">
-        <label class="ns-label" for="ns-prompt">
-          First prompt <span class="ns-opt">optional</span>
-        </label>
-        <textarea id="ns-prompt" class="ask-text ns-prompt" rows={3} value={f.prompt} maxLength={8000} onInput={(e) => set({ prompt: (e.currentTarget as HTMLTextAreaElement).value })} />
-        {shown.prompt ? <p class="ns-err">{shown.prompt}</p> : <p class="ns-quiet">Sent once Claude Code is ready, as if typed.</p>}
+      <div {...zoneProps(att, 'ns-field')}>
+        <div class="ns-labelrow">
+          <label class="ns-label" for="ns-prompt">
+            First prompt <span class="ns-opt">optional</span>
+          </label>
+          <AttachButton a={att} label="Attach files to the first prompt" />
+        </div>
+        <textarea id="ns-prompt" class="ask-text ns-prompt" rows={3} value={f.prompt} maxLength={promptMax} onInput={(e) => set({ prompt: (e.currentTarget as HTMLTextAreaElement).value })} />
+        <AttachChips a={att} />
+        {shown.prompt ? (
+          <p class="ns-err">{shown.prompt}</p>
+        ) : (
+          <p class="ns-quiet">{att.wait || (att.chips.length ? 'Sent once Claude Code is ready, with the files; the prompt may be empty.' : 'Sent once Claude Code is ready, as if typed. Paste, drop or attach files to send them too.')}</p>
+        )}
       </div>
 
       <div class="ns-actions">
@@ -281,7 +296,7 @@ function LaunchForm({ hosts, caps, projects, launches, onStarted }: { hosts: str
             {refused}
           </p>
         )}
-        <button type="button" class="dbtn ns-start" data-start="" aria-busy={busy ? 'true' : undefined} onClick={() => void submit()}>
+        <button type="button" class="dbtn ns-start" data-start="" aria-busy={busy ? 'true' : undefined} disabled={!att.ready} onClick={() => void submit()}>
           {busy ? 'Starting…' : `Start on ${f.host}`}
         </button>
       </div>
